@@ -119,3 +119,91 @@ test "framebuffer applies MS-RDPEGFX CreateSurface, MapSurfaceToOutput, SolidFil
     assert fb.rgba[off + 2] == 0x3A
     assert fb.rgba[off + 3] == 0xFF
 }
+
+priv fn make_test_app_state() -> AppState {
+    AppState {
+        host: "127.0.0.1",
+        port: "3389",
+        user: "alice",
+        password: "pw",
+        width_str: "1280",
+        height_str: "720",
+        use_nla: true,
+        insecure: false,
+        enable_rfx: true,
+        enable_compression: true,
+        enable_graphics: true,
+        auto_connect: false,
+        connecting: false,
+        connected: false,
+        display_control_ready: false,
+        desk_w: 1280,
+        desk_h: 720,
+        frames_decoded: 0,
+        codec_label: "idle",
+        status: "Ready",
+        error_msg: "",
+        win_w: 1280.0,
+        win_h: 762.0,
+        fb_image: ui.ImageId.none(),
+        want_connect: false,
+        want_disconnect: false,
+        want_cad: false,
+    }
+}
+
+test "headless UI connect screen renders cleanly and handles Msg transitions" {
+    let sh = ui.Window.headless(.Dark)
+    let app = make_test_app_state()
+    let scene = ui.Scene.open<Msg>(256u64, 1280.0, 762.0)
+    let kind = scene.step_with(app, mut sh, ui.OutlineText { advance: 8.0 }) { a, mut v => draw_app(a, mut v) }
+    assert !(kind is ui.engine.FrameKind.Idle)
+    assert sh.core.gpu.error is .None
+    assert scene.rect_of(ui.key("root").child("card").child("connect-btn")) is .Some(_)
+
+    let cmds = ui.dispatch_prepare(mut scene)
+    cmds = on_msg(mut app, .SetHost("rdp.example.com"), move cmds)
+    cmds = on_msg(mut app, .ToggleNla, move cmds)
+    cmds = on_msg(mut app, .Connect, move cmds)
+    ui.dispatch_commit(mut scene, move cmds)
+    assert app.host == "rdp.example.com"
+    assert !app.use_nla
+    assert app.want_connect
+}
+
+test "headless UI desktop view gates unbound external slot and renders bound GPU texture cleanly" {
+    let slot = ui.ExternalSlot { raw: 1u32 }
+    let app = make_test_app_state()
+    app.connected = true
+    app.frames_decoded = 3
+    app.codec_label = "NSCodec"
+
+    // Before first frame upload, fb_image is ImageId.none(): renders placeholder with zero GPU errors.
+    let sh_wait = ui.Window.headless_with(.Dark, ui.SurfaceMode.Standard {}, ui.Capabilities.from_bits(ui.CAP_UI_SCALE | ui.CAP_EXTERNAL_TEX))
+    let w_wait = ui.Scene.open<Msg>(256u64, 1280.0, 762.0)
+    let _ = w_wait.step_with(app, mut sh_wait, ui.OutlineText { advance: 8.0 }) { a, mut v => draw_app(a, mut v) }
+    assert sh_wait.core.gpu.error is .None
+    assert sh_wait.core.fb.images.len() == 0u64
+
+    // Once external slot is bound, desktop view emits the GPU image quad cleanly and completes a frame.
+    let sh_live = ui.Window.headless_with(.Dark, ui.SurfaceMode.Standard {}, ui.Capabilities.from_bits(ui.CAP_UI_SCALE | ui.CAP_EXTERNAL_TEX))
+    assert sh_live.core.gpu.bind_external(slot) is .Some(_)
+    app.fb_image = ui.ImageId.external(slot)
+    let w_live = ui.Scene.open<Msg>(256u64, 1280.0, 762.0)
+    let _ = w_live.step_with(app, mut sh_live, ui.OutlineText { advance: 8.0 }) { a, mut v => draw_app(a, mut v) }
+    assert sh_live.core.gpu.error is .None
+    assert sh_live.core.fb.images.len() == 1u64
+    assert sh_live.core.fb.images[0u64].image == ui.ImageId.external(slot).raw
+    let .Some(fence) = sh_live.core.begin_frame() else { assert false; return }
+    assert sh_live.core.gpu.complete(fence)
+}
+
+@tag("fuzz", "vm")
+test "fuzz framebuffer untrusted DisplayUpdate and EGFX bytes never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let fb = Framebuffer.new(32, 32)
+    let raw = t.bytes(256)
+    let _ = fb.apply_display_update(raw.view_of())
+    let (_, _) = fb.apply_graphics_pdus(raw.view_of())
+    assert fb.rgba.len() == fb.width * fb.height * 4
+}

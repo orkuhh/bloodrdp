@@ -422,3 +422,17 @@ test "avc420, avc444, avc444v2 demux and annex-b nal scanner" {
     assert nals[1].nal_type == 8
     assert nals[1].start == 10 && nals[1].end == 14
 }
+
+@tag("fuzz", "vm")
+test "fuzz untrusted RDPEGFX and AVC demux bytes never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.bytes(160)
+    let _ = (try next_pdu(raw.view_of())).is_ok()
+    let _ = (try parse_wire_to_surface_1_header(raw.view_of())).is_ok()
+    let _ = (try parse_wire_to_surface_2_header(raw.view_of())).is_ok()
+    let _ = (try parse_avc420_bitmap_stream(raw.view_of())).is_ok()
+    let _ = (try parse_avc444_bitmap_stream(raw.view_of())).is_ok()
+    let _ = (try parse_avc444v2(raw.view_of())).is_ok()
+    let _ = find_annex_b_nals(raw.view_of())
+    assert true
+}

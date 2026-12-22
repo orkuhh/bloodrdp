@@ -1,0 +1,211 @@
+namespace drdynvc
+
+/// Abstract state of `ChannelTable` for two candidate channel IDs (1 and 2) and two names ("a", "b"):
+/// `name_of_1/2`: 0=closed, 1="a", 2="b"; `partial_1/2`: whether an in-flight fragmented message exists.
+@derive(Eq, Hash, Show, Copy)
+priv struct DynvcModelState {
+    priv name1: u8
+    priv name2: u8
+    priv partial1: bool
+    priv partial2: bool
+    priv id0_open: bool
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv enum DynvcAct {
+    OpenId0
+    Open { id: u8, name_code: u8 }
+    PushFirst { id: u8 }
+    FinishData { id: u8 }
+    Close { id: u8 }
+}
+
+@derive(Copy)
+priv struct DynvcModel {}
+
+priv fn code_to_name(code: u8) -> str {
+    if code == 1u8 { "a" } else { "b" }
+}
+
+impl verify.Named<DynvcAct> for DynvcModel {
+    fn action_name(_m: Self, a: DynvcAct) -> str {
+        match a {
+            .OpenId0 => "open_id0"
+            .Open { id, name_code } => "open_${id}_${name_code}"
+            .PushFirst { id } => "push_first_${id}"
+            .FinishData { id } => "finish_data_${id}"
+            .Close { id } => "close_${id}"
+        }
+    }
+}
+
+impl verify.Model<DynvcModelState, DynvcAct> for DynvcModel {
+    fn init(_m: Self, mut out: Vec<DynvcModelState>) {
+        out.push(DynvcModelState { name1: 0, name2: 0, partial1: false, partial2: false, id0_open: false })
+    }
+
+    fn actions(_m: Self, s: DynvcModelState, mut out: Vec<DynvcAct>) {
+        out.push(.OpenId0)
+        out.push(.Open { id: 1, name_code: 1 })
+        out.push(.Open { id: 1, name_code: 2 })
+        out.push(.Open { id: 2, name_code: 1 })
+        out.push(.Open { id: 2, name_code: 2 })
+        if s.name1 != 0 {
+            out.push(.PushFirst { id: 1 })
+            if s.partial1 { out.push(.FinishData { id: 1 }) }
+        }
+        if s.name2 != 0 {
+            out.push(.PushFirst { id: 2 })
+            if s.partial2 { out.push(.FinishData { id: 2 }) }
+        }
+        out.push(.Close { id: 1 })
+        out.push(.Close { id: 2 })
+    }
+
+    fn step(_m: Self, s: DynvcModelState, a: DynvcAct) -> Option<DynvcModelState> {
+        let next = s
+        match a {
+            .OpenId0 => {
+                // Channel ID 0 is always rejected; state unchanged.
+                .Some(next)
+            }
+            .Open { id, name_code } => {
+                // Opening an ID evicts any prior binding on `id` OR on `name_code` (strict bijection)
+                // and discards stale partial reassembly state for both evicted IDs.
+                if id == 1 {
+                    if next.name2 == name_code {
+                        next.name2 = 0
+                        next.partial2 = false
+                    }
+                    next.name1 = name_code
+                    next.partial1 = false
+                } else {
+                    if next.name1 == name_code {
+                        next.name1 = 0
+                        next.partial1 = false
+                    }
+                    next.name2 = name_code
+                    next.partial2 = false
+                }
+                .Some(next)
+            }
+            .PushFirst { id } => {
+                if id == 1 && next.name1 != 0 {
+                    next.partial1 = true
+                    .Some(next)
+                } else if id == 2 && next.name2 != 0 {
+                    next.partial2 = true
+                    .Some(next)
+                } else {
+                    .None
+                }
+            }
+            .FinishData { id } => {
+                if id == 1 && next.name1 != 0 && next.partial1 {
+                    next.partial1 = false
+                    .Some(next)
+                } else if id == 2 && next.name2 != 0 && next.partial2 {
+                    next.partial2 = false
+                    .Some(next)
+                } else {
+                    .None
+                }
+            }
+            .Close { id } => {
+                if id == 1 {
+                    next.name1 = 0
+                    next.partial1 = false
+                } else {
+                    next.name2 = 0
+                    next.partial2 = false
+                }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: DynvcModelState, mut broken: Vec<verify.FailureId>) {
+        if s.id0_open {
+            broken.push(verify.FailureId.invariant("id0_open", .Custom("channel_id_0_opened")))
+        }
+        if s.name1 == 0 && s.partial1 {
+            broken.push(verify.FailureId.invariant("orphan_partial_1", .Custom("partial_without_open_channel")))
+        }
+        if s.name2 == 0 && s.partial2 {
+            broken.push(verify.FailureId.invariant("orphan_partial_2", .Custom("partial_without_open_channel")))
+        }
+        if s.name1 != 0 && s.name1 == s.name2 {
+            broken.push(verify.FailureId.invariant("duplicate_name_binding", .Custom("name_bound_to_two_ids")))
+        }
+    }
+}
+
+priv struct DynvcSut {
+    priv table: ChannelTable
+    priv bug_skip_close_evict: bool
+}
+
+priv fn name_to_code(opt: Option<view str>) -> u8 {
+    match opt {
+        .Some(v) => if v == "a" { 1u8 } else if v == "b" { 2u8 } else { 3u8 }
+        .None => 0u8
+    }
+}
+
+impl verify.Sut<DynvcModelState, DynvcAct> for DynvcSut {
+    fn reset(mut sut: Self) {
+        sut.table = ChannelTable.default()
+    }
+
+    fn apply(mut sut: Self, a: DynvcAct) fails { verify.Refused } {
+        match a {
+            .OpenId0 => {
+                let _ = sut.table.open(0, "a")
+            }
+            .Open { id, name_code } => {
+                let _ = sut.table.open(id.to_u32(), code_to_name(name_code))
+            }
+            .PushFirst { id } => {
+                // DATA_FIRST with 1-byte length = 4, carrying first 2 bytes ([1, 2]).
+                let _ = (try sut.table.receive_data(id.to_u32(), true, 0u8, b"\x04\x01\x02")).is_ok()
+            }
+            .FinishData { id } => {
+                // DATA continuation carrying final 2 bytes ([3, 4]) -> completes message and clears partial.
+                let _ = (try sut.table.receive_data(id.to_u32(), false, 0u8, b"\x03\x04")).is_ok()
+            }
+            .Close { id } => {
+                if sut.bug_skip_close_evict {
+                    // Planted mutant: remove channel entry without evicting reassembler state.
+                    let _ = sut.table.by_id.remove(id.to_u32())
+                } else {
+                    let _ = sut.table.close(id.to_u32())
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> DynvcModelState {
+        DynvcModelState {
+            name1: name_to_code(sut.table.name_of(1)),
+            name2: name_to_code(sut.table.name_of(2)),
+            partial1: sut.table.reassembler.is_active(1),
+            partial2: sut.table.reassembler.is_active(2),
+            id0_open: sut.table.name_of(0).is_some(),
+        }
+    }
+}
+
+test "verify.Model exhaustive exploration, SUT conformance, and mutation gate for DRDYNVC ChannelTable" {
+    let sp = verify.spec<DynvcModel, DynvcModelState, DynvcAct>(DynvcModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "drdynvc_channel_table", deadlock: true })
+
+    let sut = DynvcSut { table: ChannelTable.default(), bug_skip_close_evict: false }
+    sp.conform(space, mut sut, verify.ConformOptions { name: "drdynvc_channel_table" })
+
+    // Fail-first mutation gate: forgetting to evict reassembler state on close MUST be caught.
+    let mutant = DynvcSut { table: ChannelTable.default(), bug_skip_close_evict: true }
+    let mutant_proof = sp.try_conform(space, mut mutant, verify.ConformOptions { name: "drdynvc_channel_table" })
+    verify.assert_all_break([
+        verify.breaks("skip_close_evict", mutant_proof, verify.BreakOptions {}),
+    ])
+}

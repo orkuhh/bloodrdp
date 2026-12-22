@@ -551,3 +551,14 @@ test "property: untrusted DemandActivePDU and ServerUserData bytes never trap" {
         r1 && r2 && r3
     }
 }
+
+@tag("fuzz", "vm")
+test "fuzz untrusted PDU deserializers never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.bytes(160)
+    let _ = (try ServerConnectionConfirm.deserialize(raw.view_of())).is_ok()
+    let _ = (try ServerUserData.deserialize(raw.view_of())).is_ok()
+    let _ = (try DemandActivePDU.deserialize(raw.view_of())).is_ok()
+    let _ = (try DataPDU.deserialize(raw.view_of())).is_ok()
+    assert true
+}

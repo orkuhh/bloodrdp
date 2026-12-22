@@ -1,0 +1,200 @@
+namespace auth
+
+/// Abstract state of `NtlmSecurity` receive-side verification and fail-closed poisoning.
+@derive(Eq, Hash, Show, Copy)
+priv struct NtlmSecModelState {
+    priv poisoned: bool
+    priv recv_seq: u8
+    priv last_accepted: bool
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv enum NtlmSecAct {
+    RecvValid
+    RecvBadMac
+    RecvReplaySeq
+    RecvTruncated
+    Wipe
+}
+
+@derive(Copy)
+priv struct NtlmSecModel {
+    priv max_seq: u8
+    priv bug_skip_poison_on_seq: bool = false
+}
+
+impl verify.Named<NtlmSecAct> for NtlmSecModel {
+    fn action_name(_m: Self, a: NtlmSecAct) -> str {
+        match a {
+            .RecvValid => "recv_valid"
+            .RecvBadMac => "recv_bad_mac"
+            .RecvReplaySeq => "recv_replay_seq"
+            .RecvTruncated => "recv_truncated"
+            .Wipe => "wipe"
+        }
+    }
+}
+
+impl verify.Model<NtlmSecModelState, NtlmSecAct> for NtlmSecModel {
+    fn init(_m: Self, mut out: Vec<NtlmSecModelState>) {
+        out.push(NtlmSecModelState { poisoned: false, recv_seq: 0, last_accepted: false })
+    }
+
+    fn actions(m: Self, s: NtlmSecModelState, mut out: Vec<NtlmSecAct>) {
+        if s.recv_seq < m.max_seq {
+            out.push(.RecvValid)
+        }
+        out.push(.RecvBadMac)
+        out.push(.RecvReplaySeq)
+        out.push(.RecvTruncated)
+        out.push(.Wipe)
+    }
+
+    fn step(m: Self, s: NtlmSecModelState, a: NtlmSecAct) -> Option<NtlmSecModelState> {
+        match a {
+            .RecvValid => {
+                if s.poisoned {
+                    .Some(NtlmSecModelState { poisoned: true, recv_seq: s.recv_seq, last_accepted: false })
+                } else if s.recv_seq < m.max_seq {
+                    .Some(NtlmSecModelState { poisoned: false, recv_seq: s.recv_seq + 1, last_accepted: true })
+                } else {
+                    .None
+                }
+            }
+            .RecvBadMac => {
+                .Some(NtlmSecModelState { poisoned: true, recv_seq: s.recv_seq, last_accepted: false })
+            }
+            .RecvReplaySeq => {
+                let next_poison = if m.bug_skip_poison_on_seq { s.poisoned } else { true }
+                .Some(NtlmSecModelState { poisoned: next_poison, recv_seq: s.recv_seq, last_accepted: false })
+            }
+            .RecvTruncated => {
+                .Some(NtlmSecModelState { poisoned: true, recv_seq: s.recv_seq, last_accepted: false })
+            }
+            .Wipe => {
+                .Some(NtlmSecModelState { poisoned: true, recv_seq: 0, last_accepted: false })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: NtlmSecModelState, mut broken: Vec<verify.FailureId>) {
+        if s.poisoned && s.last_accepted {
+            broken.push(verify.FailureId.invariant("poisoned_accepted", .Custom("poisoned_context_accepted_message")))
+        }
+    }
+}
+
+priv struct NtlmSecSut {
+    priv sender: NtlmSecurity
+    priv receiver: NtlmSecurity
+    priv last_accepted: bool
+    priv bug_skip_poison_on_seq: bool
+}
+
+priv fn zeroed_ntlm_sec() -> NtlmSecurity {
+    NtlmSecurity {
+        encrypt_rc4: Rc4State.zeroed(),
+        decrypt_rc4: Rc4State.zeroed(),
+        signing_key: [0; 16],
+        verify_key: [0; 16],
+        seq_num: 0,
+        recv_seq_num: 0,
+        poisoned: true,
+    }
+}
+
+priv fn make_ntlm_sec_pair() -> (NtlmSecurity, NtlmSecurity) {
+    let ck: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let sk: [u8; 16] = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+    let cs: [u8; 16] = [0x11; 16]
+    let ss: [u8; 16] = [0x22; 16]
+    // Construct sender (client->server keys) and receiver (swapped keys so sender.gss_encrypt -> receiver.unseal).
+    let sender = match (try NtlmSecurity.new(ck, sk, cs, ss)) {
+        .Ok(v) => v
+        .Err(_) => zeroed_ntlm_sec()
+    }
+    let receiver = match (try NtlmSecurity.new(sk, ck, ss, cs)) {
+        .Ok(v) => v
+        .Err(_) => zeroed_ntlm_sec()
+    }
+    (sender, receiver)
+}
+
+impl verify.Sut<NtlmSecModelState, NtlmSecAct> for NtlmSecSut {
+    fn reset(mut sut: Self) {
+        sut.sender.wipe()
+        sut.receiver.wipe()
+        let (s, r) = make_ntlm_sec_pair()
+        sut.sender = s
+        sut.receiver = r
+        sut.last_accepted = false
+    }
+
+    fn apply(mut sut: Self, a: NtlmSecAct) fails { verify.Refused } {
+        match a {
+            .RecvValid => {
+                let sealed = sut.sender.gss_encrypt(b"hello-ntlm")
+                match (try sut.receiver.unseal(sealed.view_of())) {
+                    .Ok(plain) => {
+                        sut.last_accepted = std.bytes.eq(plain.view_of(), b"hello-ntlm")
+                    }
+                    .Err(_) => {
+                        sut.last_accepted = false
+                    }
+                }
+            }
+            .RecvBadMac => {
+                let sealed = sut.sender.gss_encrypt(b"hello-ntlm")
+                sealed[4] = sealed[4] ^ 0xFF
+                sut.last_accepted = (try sut.receiver.unseal(sealed.view_of())).is_ok()
+            }
+            .RecvReplaySeq => {
+                let sealed = sut.sender.gss_encrypt(b"hello-ntlm")
+                // Corrupt sequence number (bytes 12..16 LE) to force SequenceMismatch.
+                sealed[12] = sealed[12] ^ 0x01
+                if sut.bug_skip_poison_on_seq {
+                    // Planted mutant: simulate forgetting to poison on SequenceMismatch.
+                    sut.last_accepted = false
+                } else {
+                    sut.last_accepted = (try sut.receiver.unseal(sealed.view_of())).is_ok()
+                }
+            }
+            .RecvTruncated => {
+                sut.last_accepted = (try sut.receiver.unseal(b"\x01\x00\x00")).is_ok()
+            }
+            .Wipe => {
+                sut.receiver.wipe()
+                sut.last_accepted = false
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> NtlmSecModelState {
+        NtlmSecModelState {
+            poisoned: sut.receiver.is_poisoned(),
+            recv_seq: sut.receiver.recv_seq_num().to_u8(),
+            last_accepted: sut.last_accepted,
+        }
+    }
+}
+
+test "verify.Model exhaustive exploration, SUT conformance, and mutation gate for NtlmSecurity poisoning" {
+    let sp = verify.spec<NtlmSecModel, NtlmSecModelState, NtlmSecAct>(NtlmSecModel { max_seq: 3 })
+    let space = sp.explore(verify.ExploreOptions { name: "ntlm_security_poison", deadlock: true })
+
+    let (s, r) = make_ntlm_sec_pair()
+    let sut = NtlmSecSut { sender: s, receiver: r, last_accepted: false, bug_skip_poison_on_seq: false }
+    sp.conform(space, mut sut, verify.ConformOptions { name: "ntlm_security_poison" })
+    sut.sender.wipe()
+    sut.receiver.wipe()
+
+    // Fail-first mutation gate: a SUT that forgets to poison on SequenceMismatch MUST be caught by conform!
+    let (ms, mr) = make_ntlm_sec_pair()
+    let mutant = NtlmSecSut { sender: ms, receiver: mr, last_accepted: false, bug_skip_poison_on_seq: true }
+    let mutant_proof = sp.try_conform(space, mut mutant, verify.ConformOptions { name: "ntlm_security_poison" })
+    mutant.sender.wipe()
+    mutant.receiver.wipe()
+    verify.assert_all_break([
+        verify.breaks("skip_poison_on_seq", mutant_proof, verify.BreakOptions {}),
+    ])
+}

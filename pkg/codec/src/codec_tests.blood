@@ -583,3 +583,103 @@ test "steady-state pixel conversions, RLE, Planar, NSCodec, and process_bitmap a
     assert process_bitmap_into(mut dst.slice_mut(0, n * 4), w * 4, p_stream.view_of(), w, h, 32, .CompressedNoHdr, pal, mut b_scratch)
     assert zero_alloc_process_bitmap(mut dst.slice_mut(0, n * 4), rle_src, p_stream.view_of(), w, h, pal, mut b_scratch)
 }
+
+test "verify.compare SIMD pixel and color kernels match scalar references" (seed: u64) {
+    verify.compare<Vec<u8>, Vec<u8>>(
+        verify.TrialOptions { seed: seed + 101, trials: 32, name: "bgra32_simd_vs_scalar" },
+        { mut t =>
+            let n8 = t.uint_span(1, 12)
+            t.bytes(n8 * 32)
+        },
+        { src =>
+            let n8 = src.len() / 32
+            let n = n8 * 32
+            let dst = std.Vec.zeroed_u8(n)
+            bgra32_to_rgba_simd(src.view_of()[0..n], mut dst.slice_mut(0, n), n8)
+            dst
+        },
+        { src =>
+            let n8 = src.len() / 32
+            let n = n8 * 32
+            let dst = std.Vec.zeroed_u8(n)
+            bgra32_to_rgba_scalar(src.view_of()[0..n], mut dst.slice_mut(0, n), n8)
+            dst
+        },
+    )
+
+    verify.compare<Vec<u8>, Vec<u8>>(
+        verify.TrialOptions { seed: seed + 102, trials: 32, name: "bgr24_simd_vs_scalar" },
+        { mut t =>
+            let n4 = t.uint_span(1, 16)
+            t.bytes(n4 * 12)
+        },
+        { src =>
+            let n4 = src.len() / 12
+            let dst = std.Vec.zeroed_u8(n4 * 16)
+            bgr24_to_rgba_simd(src.view_of()[0..(n4 * 12)], mut dst.slice_mut(0, n4 * 16), n4)
+            dst
+        },
+        { src =>
+            let n4 = src.len() / 12
+            let dst = std.Vec.zeroed_u8(n4 * 16)
+            bgr24_to_rgba_scalar(src.view_of()[0..(n4 * 12)], mut dst.slice_mut(0, n4 * 16), n4)
+            dst
+        },
+    )
+
+    verify.compare<Vec<u8>, Vec<u8>>(
+        verify.TrialOptions { seed: seed + 103, trials: 32, name: "rgb565_simd_vs_scalar" },
+        { mut t =>
+            let n16 = t.uint_span(1, 8)
+            t.bytes(n16 * 32)
+        },
+        { src =>
+            let n16 = src.len() / 32
+            let dst = std.Vec.zeroed_u8(n16 * 64)
+            rgb565_to_rgba_simd(src.view_of()[0..(n16 * 32)], mut dst.slice_mut(0, n16 * 64), n16)
+            dst
+        },
+        { src =>
+            let n16 = src.len() / 32
+            let dst = std.Vec.zeroed_u8(n16 * 64)
+            rgb565_to_rgba_scalar(src.view_of()[0..(n16 * 32)], mut dst.slice_mut(0, n16 * 64), n16)
+            dst
+        },
+    )
+
+    verify.compare<Vec<u8>, Vec<u8>>(
+        verify.TrialOptions { seed: seed + 104, trials: 32, name: "rgb555_simd_vs_scalar" },
+        { mut t =>
+            let n16 = t.uint_span(1, 8)
+            t.bytes(n16 * 32)
+        },
+        { src =>
+            let n16 = src.len() / 32
+            let dst = std.Vec.zeroed_u8(n16 * 64)
+            rgb555_to_rgba_simd(src.view_of()[0..(n16 * 32)], mut dst.slice_mut(0, n16 * 64), n16)
+            dst
+        },
+        { src =>
+            let n16 = src.len() / 32
+            let dst = std.Vec.zeroed_u8(n16 * 64)
+            rgb555_to_rgba_scalar(src.view_of()[0..(n16 * 32)], mut dst.slice_mut(0, n16 * 64), n16)
+            dst
+        },
+    )
+}
+
+@tag("fuzz", "vm")
+test "fuzz untrusted RLE, Planar, and NSCodec bytes never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w = t.uint_span(1, 16)
+    let h = t.uint_span(1, 16)
+    let raw = t.bytes(128)
+    let dst = std.Vec.zeroed_u8(w * h * 4)
+    let _ = (try decode_planar_into(mut dst.slice_mut(0, dst.len()), w * 4, raw.view_of(), w, h, true)).is_ok()
+    let _ = (try decode_nscodec_into(mut dst.slice_mut(0, dst.len()), w * 4, raw.view_of(), w, h, false)).is_ok()
+    let pal = Palette.default_system()
+    let scratch = BitmapScratch.new()
+    let _ = process_bitmap_into(mut dst.slice_mut(0, dst.len()), w * 4, raw.view_of(), w, h, 16, .Rle, pal, mut scratch)
+    let _ = process_bitmap_into(mut dst.slice_mut(0, dst.len()), w * 4, raw.view_of(), w, h, 24, .Rle, pal, mut scratch)
+    assert dst.len() == w * h * 4
+}

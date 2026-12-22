@@ -1,0 +1,218 @@
+namespace licensing
+
+/// Abstract outcome of the last MS-RDPELE `State.handle_pdu_with_random` step.
+@derive(Eq, Hash, Show, Copy)
+priv enum LicOutcome {
+    Init
+    SentNewRequest
+    SentChallengeResp
+    Completed
+    RejectedNoKeys
+    RejectedBadMac
+    Wiped
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv struct LicModelState {
+    priv has_keys: bool
+    priv last: LicOutcome
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv enum LicAct {
+    RecvLicenseRequest
+    RecvChallengeValid
+    RecvChallengeBadMac
+    RecvValidClientAlert
+    RecvNewLicense
+    Wipe
+}
+
+@derive(Copy)
+priv struct LicModel {}
+
+impl verify.Named<LicAct> for LicModel {
+    fn action_name(_m: Self, a: LicAct) -> str {
+        match a {
+            .RecvLicenseRequest => "recv_license_request"
+            .RecvChallengeValid => "recv_challenge_valid"
+            .RecvChallengeBadMac => "recv_challenge_bad_mac"
+            .RecvValidClientAlert => "recv_valid_client_alert"
+            .RecvNewLicense => "recv_new_license"
+            .Wipe => "wipe"
+        }
+    }
+}
+
+impl verify.Model<LicModelState, LicAct> for LicModel {
+    fn init(_m: Self, mut out: Vec<LicModelState>) {
+        out.push(LicModelState { has_keys: false, last: .Init })
+    }
+
+    fn actions(_m: Self, _s: LicModelState, mut out: Vec<LicAct>) {
+        out.push(.RecvLicenseRequest)
+        out.push(.RecvChallengeValid)
+        out.push(.RecvChallengeBadMac)
+        out.push(.RecvValidClientAlert)
+        out.push(.RecvNewLicense)
+        out.push(.Wipe)
+    }
+
+    fn step(_m: Self, s: LicModelState, a: LicAct) -> Option<LicModelState> {
+        match a {
+            .RecvLicenseRequest => .Some(LicModelState { has_keys: true, last: .SentNewRequest })
+            .RecvChallengeValid => {
+                if s.has_keys {
+                    .Some(LicModelState { has_keys: true, last: .SentChallengeResp })
+                } else {
+                    .Some(LicModelState { has_keys: false, last: .RejectedNoKeys })
+                }
+            }
+            .RecvChallengeBadMac => {
+                if s.has_keys {
+                    .Some(LicModelState { has_keys: true, last: .RejectedBadMac })
+                } else {
+                    .Some(LicModelState { has_keys: false, last: .RejectedNoKeys })
+                }
+            }
+            .RecvValidClientAlert => .Some(LicModelState { has_keys: s.has_keys, last: .Completed })
+            .RecvNewLicense => .Some(LicModelState { has_keys: s.has_keys, last: .Completed })
+            .Wipe => .Some(LicModelState { has_keys: false, last: .Wiped })
+        }
+    }
+
+    fn check(_m: Self, s: LicModelState, mut broken: Vec<verify.FailureId>) {
+        if !s.has_keys && (s.last is .SentChallengeResp) {
+            broken.push(verify.FailureId.invariant("challenge_without_keys", .Custom("accepted_challenge_before_request")))
+        }
+    }
+}
+
+priv struct LicSut {
+    priv st: State
+    priv last: LicOutcome
+    priv req_pdu: Vec<u8>
+    priv ch_ok_pdu: Vec<u8>
+    priv ch_bad_pdu: Vec<u8>
+    priv alert_ok_pdu: Vec<u8>
+    priv new_lic_pdu: Vec<u8>
+    priv bug_allow_challenge_no_keys: bool
+}
+
+priv fn make_lic_sut(bug_allow_challenge_no_keys: bool) -> LicSut fails { Error } {
+    let cert = wrap_v1_cert(CERT_CHAIN_VERSION_1, make_rsa_blob(64, 512, 65537, MOD_512_65537))
+    let req_pdu = encode_licensing_pdu(LICENSE_REQUEST, make_license_request_body(TEST_SERVER_RANDOM, cert))?
+    let challenge: [u8; 16] = [
+        0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+        0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
+    ]
+    let ch_ok_pdu = encode_licensing_pdu(
+        LICENSE_PLATFORM_CHALLENGE,
+        make_platform_challenge_body(EXPECTED_ENC_KEY, EXPECTED_MAC_SALT, challenge, false),
+    )?
+    let ch_bad_pdu = encode_licensing_pdu(
+        LICENSE_PLATFORM_CHALLENGE,
+        make_platform_challenge_body(EXPECTED_ENC_KEY, EXPECTED_MAC_SALT, challenge, true),
+    )?
+    let alert_body = std.bytes.Bytes.with_capacity(12)
+    alert_body.push_u32_le(STATUS_VALID_CLIENT)
+    alert_body.push_u32_le(0)
+    alert_body.push_u16_le(0)
+    alert_body.push_u16_le(0)
+    let alert_ok_pdu = encode_licensing_pdu(LICENSE_ERROR_ALERT, alert_body.view_of())?
+    let new_lic_pdu = encode_licensing_pdu(LICENSE_NEW_LICENSE, b"\x00\x00\x00\x00")?
+    LicSut {
+        st: State.new(),
+        last: .Init,
+        req_pdu,
+        ch_ok_pdu,
+        ch_bad_pdu,
+        alert_ok_pdu,
+        new_lic_pdu,
+        bug_allow_challenge_no_keys,
+    }
+}
+
+impl verify.Sut<LicModelState, LicAct> for LicSut {
+    fn reset(mut sut: Self) {
+        sut.st.wipe()
+        sut.st = State.new()
+        sut.last = .Init
+    }
+
+    fn apply(mut sut: Self, a: LicAct) fails { verify.Refused } {
+        match a {
+            .RecvLicenseRequest => {
+                match (try sut.st.handle_pdu_with_random(sut.req_pdu.view_of(), "alice", "ws-01", TEST_CLIENT_RANDOM, TEST_PREMASTER)) {
+                    .Ok(.SendPdu { msg_type, .. }) if msg_type == LICENSE_NEW_LICENSE_REQUEST => {
+                        sut.last = .SentNewRequest
+                    }
+                    _ => sut.last = .RejectedBadMac
+                }
+            }
+            .RecvChallengeValid => {
+                if sut.bug_allow_challenge_no_keys && !sut.st.has_keys {
+                    // Planted mutant: falsely claim challenge accepted without keys.
+                    sut.last = .SentChallengeResp
+                    return
+                }
+                match (try sut.st.handle_pdu_with_random(sut.ch_ok_pdu.view_of(), "alice", "ws-01", TEST_CLIENT_RANDOM, TEST_PREMASTER)) {
+                    .Ok(.SendPdu { msg_type, .. }) if msg_type == LICENSE_CHALLENGE_RESPONSE => {
+                        sut.last = .SentChallengeResp
+                    }
+                    .Err(.ChallengeBeforeRequest) => sut.last = .RejectedNoKeys
+                    .Err(.BadMac) => sut.last = .RejectedBadMac
+                    _ => sut.last = .RejectedBadMac
+                }
+            }
+            .RecvChallengeBadMac => {
+                match (try sut.st.handle_pdu_with_random(sut.ch_bad_pdu.view_of(), "alice", "ws-01", TEST_CLIENT_RANDOM, TEST_PREMASTER)) {
+                    .Err(.ChallengeBeforeRequest) => sut.last = .RejectedNoKeys
+                    .Err(.BadMac) => sut.last = .RejectedBadMac
+                    .Ok(_) => sut.last = .SentChallengeResp
+                    _ => sut.last = .RejectedBadMac
+                }
+            }
+            .RecvValidClientAlert => {
+                match (try sut.st.handle_pdu_with_random(sut.alert_ok_pdu.view_of(), "alice", "ws-01", TEST_CLIENT_RANDOM, TEST_PREMASTER)) {
+                    .Ok(.Complete) => sut.last = .Completed
+                    _ => sut.last = .RejectedBadMac
+                }
+            }
+            .RecvNewLicense => {
+                match (try sut.st.handle_pdu_with_random(sut.new_lic_pdu.view_of(), "alice", "ws-01", TEST_CLIENT_RANDOM, TEST_PREMASTER)) {
+                    .Ok(.Complete) => sut.last = .Completed
+                    _ => sut.last = .RejectedBadMac
+                }
+            }
+            .Wipe => {
+                sut.st.wipe()
+                sut.last = .Wiped
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> LicModelState {
+        LicModelState {
+            has_keys: sut.st.has_keys,
+            last: sut.last,
+        }
+    }
+}
+
+test "verify.Model exhaustive exploration, SUT conformance, and mutation gate for MS-RDPELE licensing" {
+    let sp = verify.spec<LicModel, LicModelState, LicAct>(LicModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "licensing_state_machine", deadlock: true })
+
+    let sut = make_lic_sut(false)?
+    sp.conform(space, mut sut, verify.ConformOptions { name: "licensing_state_machine" })
+    sut.st.wipe()
+
+    // Fail-first mutation gate: accepting a PlatformChallenge before LicenseRequest MUST be caught.
+    let mutant = make_lic_sut(true)?
+    let mutant_proof = sp.try_conform(space, mut mutant, verify.ConformOptions { name: "licensing_state_machine" })
+    mutant.st.wipe()
+    verify.assert_all_break([
+        verify.breaks("allow_challenge_before_request", mutant_proof, verify.BreakOptions {}),
+    ])
+}

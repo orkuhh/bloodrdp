@@ -707,3 +707,15 @@ test "steady-state decompress_into performs zero heap allocations" {
     run_zero_alloc_steady_state(mut d, mut dst.slice_mut(0, dst.len()), stride, glyph_hit, composite, nscodec_pkt, w, h)?
     assert pixel_eq(dst.view_of(), stride, 3, 3, 4, 4, 4, 0xFF)
 }
+
+@tag("fuzz", "vm")
+test "fuzz untrusted ClearCodec bytes never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w = t.uint_span(1, 16)
+    let h = t.uint_span(1, 16)
+    let raw = t.bytes(160)
+    let dst = std.Vec.zeroed_u8(w * h * 4)
+    let d = Decoder.new()
+    let _ = (try d.decompress_into(mut dst.slice_mut(0, dst.len()), w * 4, raw.view_of(), w, h)).is_ok()
+    assert dst.len() == w * h * 4
+}

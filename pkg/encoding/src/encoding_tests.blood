@@ -218,3 +218,18 @@ test "property ber and per round-trips" {
     }
     assert true
 }
+
+@tag("fuzz", "vm")
+test "fuzz BER and PER decoders on untrusted bytes never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.bytes(64)
+    let r1 = std.bytes.Reader.new(raw.view_of())
+    let _ = (try ber_read_length(mut r1)).is_ok()
+    let r2 = std.bytes.Reader.new(raw.view_of())
+    let _ = (try ber_read_integer(mut r2)).is_ok()
+    let r3 = std.bytes.Reader.new(raw.view_of())
+    let _ = (try per_read_length(mut r3)).is_ok()
+    let r4 = std.bytes.Reader.new(raw.view_of())
+    let _ = (try per_read_integer(mut r4)).is_ok()
+    assert true
+}

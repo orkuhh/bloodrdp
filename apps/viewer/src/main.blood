@@ -569,7 +569,7 @@ priv fn run_gui(move cli: CliConfig) -> u8
     let scene = ui.Scene.open<Msg>(1024, init_w, init_h)
     let text = ui.OutlineText {}
     let slot = ui.ExternalSlot.new(1u32) ?? ui.ExternalSlot { raw: 1u32 }
-    let fb_img = ui.ImageId.external(slot)
+    let use_external = sh.has_cap(ui.CAP_EXTERNAL_TEX)
 
     let app = AppState {
         host: cli.params.host,
@@ -595,7 +595,7 @@ priv fn run_gui(move cli: CliConfig) -> u8
         error_msg: "",
         win_w: init_w,
         win_h: init_h,
-        fb_image: fb_img,
+        fb_image: ui.ImageId.none(),
         want_connect: cli.auto_connect,
         want_disconnect: false,
         want_cad: false,
@@ -680,7 +680,14 @@ priv fn run_gui(move cli: CliConfig) -> u8
                 (s.connected, s.finished, s.display_control_ready, rev_out, s.frames_decoded, s.width, s.height, s.codec_label.clone(), s.error.clone())
             }
             if rev != last_rev && dw > 0 && dh > 0 && upload_buf.len() >= dw * dh * 4 {
-                let _ = sh.upload_external(slot, upload_buf.view_of()[0..(dw * dh * 4)], dw, dh, .Rgba8)
+                let px = upload_buf.view_of()[0..(dw * dh * 4)]
+                if use_external {
+                    if sh.upload_external(slot, px, dw, dh, .Rgba8) {
+                        app.fb_image = ui.ImageId.external(slot)
+                    }
+                } else {
+                    app.fb_image = sh.replace_image(app.fb_image, px, dw, dh)
+                }
                 last_rev = rev
                 app.desk_w = dw
                 app.desk_h = dh
@@ -704,6 +711,12 @@ priv fn run_gui(move cli: CliConfig) -> u8
                 app.connecting = false
                 app.connected = false
                 app.display_control_ready = false
+                if app.fb_image.is_external() {
+                    sh.clear_external(slot)
+                } else if !app.fb_image.is_none() {
+                    sh.release_image(app.fb_image)
+                }
+                app.fb_image = ui.ImageId.none()
                 let _ = sh.set_title("BloodRDP")
                 need_redraw = true
             }

@@ -559,3 +559,14 @@ test "decompress_into performs zero steady-state heap allocations" {
     assert n2 == VEC_RDP5_UNCOMPRESSED.len()
     assert out.view_of().eq(VEC_RDP5_UNCOMPRESSED)
 }
+
+@tag("fuzz", "vm")
+test "fuzz untrusted MPPC decompression never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let flags = t.draw<u8>()
+    let raw = t.bytes(128)
+    let d = Decompressor.new()
+    let out = std.bytes.Bytes.new()
+    let _ = (try d.decompress_into(raw.view_of(), flags, mut out)).is_ok()
+    assert true
+}

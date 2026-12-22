@@ -669,3 +669,13 @@ test "decompress_into performs zero steady-state heap allocations" {
     assert n2 == src.len()
     assert out.view_of().eq(src.view_of())
 }
+
+@tag("fuzz", "vm")
+test "fuzz untrusted ZGFX decompression never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.bytes(128)
+    let z = Decompressor.new()
+    let out = std.bytes.Bytes.new()
+    let _ = (try z.decompress_into(raw.view_of(), mut out)).is_ok()
+    assert true
+}

@@ -407,3 +407,15 @@ test "zero-alloc FastPath input encoding under @budget(max_heap_allocs: 0)" {
     assert std.bytes.load_u16_le(pdu, 15) == (PTRXFLAGS_DOWN | PTRXFLAGS_BUTTON1)
     assert pdu[21] == (FASTPATH_INPUT_EVENT_SYNC | SYNCFLAGS_NUM_LOCK | SYNCFLAGS_CAPS_LOCK)
 }
+
+@tag("fuzz", "vm")
+test "fuzz untrusted FastPath headers and update parsers never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.bytes(160)
+    let _ = (try deserialize_update_pdu_header(raw.view_of())).is_ok()
+    let _ = (try next_update_range(raw.view_of())).is_ok()
+    let _ = (try parse_bitmap_update_spans(raw.view_of())).is_ok()
+    let _ = (try parse_palette_update(raw.view_of())).is_ok()
+    let _ = (try parse_updates(raw.view_of())).is_ok()
+    assert true
+}

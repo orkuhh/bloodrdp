@@ -4,7 +4,7 @@
 
 **A stupidly fast RDP client library written in Blood.**
 
-[Get started](#get-started) · [Examples](#examples) · [Benchmarks](#benchmarks) · [Packages](#packages)
+[Get started](#get-started) · [Examples](#examples) · [Testing](#testing) · [Benchmarks](#benchmarks) · [Packages](#packages)
 
 </div>
 
@@ -17,7 +17,7 @@ BloodRDP is a Remote Desktop Protocol client library written in Blood. It implem
 - **Portable SIMD codecs.** Pixel format conversion, YCoCg/YCbCr transforms, RDP6 planar deltas, and RemoteFX/Progressive inverse DWTs use Blood's `std.simd`, verified bit-for-bit against scalar reference implementations. No hand-written assembly.
 - **Zero-allocation hot paths.** Frame decoders, MPPC/ZGFX bulk decompressors, and Fast-Path input encoders reuse caller-owned buffers and pass `@budget(max_heap_allocs: 0)` tests in steady state.
 - **Easy to test.** Network I/O, certificate verification, clocks, and randomness are Blood services (`wire.Transport`, `wire.CertVerifier`, `std.sys.Clock`, `std.sys.Random`), so handshakes and channel sessions run deterministically in memory without sockets.
-  - **Property-based and differential testing** runs decoders and parsers against scalar references and untrusted byte streams using Blood's `verify` library.
+  - **Formal models, fuzzing, and differential checks.** Stateful security boundaries (`auth.NtlmSecurity`, `drdynvc.ChannelTable`, `licensing.State`) are verified with exhaustive `verify.Model` + `Spec.conform` + fail-first `verify.breaks` mutation gates, decoders are checked against scalar references with `verify.compare` and coverage-guided `@tag("fuzz", "vm")` VM fuzz roots, and the viewer GPU pipeline is tested headlessly via `ui.Window.headless`.
 - **Strict protocol security.** TLS 1.2 and 1.3 with RFC 8446 downgrade-sentinel checks, NTLMv2 + CredSSP v6 with RFC 5929 channel bindings, constant-time MAC verification, fail-closed NTLM receive poisoning, bounded dynamic channel maps, and volatile zeroization of secrets.
 - **Modern RDP features.** Fast-Path output and input, MPPC 8K/64K and ZGFX bulk compression, RLE, Planar, NSCodec, ClearCodec, RemoteFX (RLGR1/RLGR3), Progressive RFX, MS-RDPEGFX (including AVC420/AVC444 demux), MS-RDPEDISP display resize, RDPSND audio, MS-RDPELE licensing, and Network Auto-Detect.
 
@@ -117,6 +117,29 @@ fn decode_frame(
 ) fails { codec_clear.Error } {
     dec.decompress_into(mut rgba, stride, packet, width, height)
 }
+```
+
+## Testing
+
+BloodRDP runs 272 tests across unit suites, exhaustive `verify.Model` state-machine proofs with fail-first `verify.breaks` mutation gates, `verify.compare` SIMD-vs-scalar differential checks, headless `pkg/ui` GPU frame tests, `@budget(max_heap_allocs: 0)` allocation budgets, and 9 coverage-guided `@tag("fuzz", "vm")` parser/decoder fuzz roots.
+
+```sh
+# Default suite (dev native + VM fuzz roots) and lint gate
+blood test
+blood check && blood lint pkg/ examples/ apps/
+
+# Native release (-O3), guard pages, and Clang sanitizers
+blood test --release --skip-tag vm
+blood test --guard=underflow --skip-tag vm
+blood test --release --ubsan --skip-tag vm
+blood test --release --asan --skip-tag vm
+
+# Runtime memory scrubbing on crypto, TLS, and licensing suites
+BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 BLOOD_NO_VERDICT_CACHE=1 blood test pkg/auth pkg/tls_rdp pkg/licensing
+
+# Coverage-guided VM fuzzing and multi-seed SIMD differential sweeps
+blood test --tag fuzz --engine vm --fuzz 50
+blood test -k 'verify.compare SIMD pixel' --seeds 0:16
 ```
 
 ## Benchmarks
