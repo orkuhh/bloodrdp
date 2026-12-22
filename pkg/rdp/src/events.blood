@@ -1,0 +1,105 @@
+namespace rdp
+
+/// Default static virtual channel chunk length (MS-RDPBCGR 3.1.5.2.1).
+pub const CHANNEL_CHUNK_LENGTH: u64 = 1600
+
+/// Dynamic virtual channel name for the MS-RDPEGFX graphics pipeline.
+pub const GRAPHICS_CHANNEL_NAME: str = rdpegfx.CHANNEL_NAME
+
+/// Maximum size for NLA/CredSSP `TSRequest` messages (64 KiB).
+pub const MAX_NLA_MESSAGE_SIZE: u64 = 64 * 1024
+
+/// Maximum number of PDUs processed during connection finalization.
+pub const MAX_FINALIZATION_PDUS: u64 = 64
+
+/// Maximum size of a reassembled dynamic or static virtual channel message (64 MiB).
+pub const MAX_DYNAMIC_MESSAGE: u64 = 64 * 1024 * 1024
+
+/// Maximum capacity retained for reusable channel reassembly buffers (256 KiB).
+pub const MAX_CHANNEL_BUF_RETAIN: u64 = 256 * 1024
+
+/// Maximum capacity retained for reusable bulk decompression buffers (256 KiB).
+pub const MAX_DECOMPRESS_BUF_RETAIN: u64 = 256 * 1024
+
+/// Maximum capacity retained for reusable EGFX ZGFX output buffers (4 MiB).
+pub const MAX_GRAPHICS_BUF_RETAIN: u64 = 4 * 1024 * 1024
+
+/// Combined `TS_SHARECONTROLHEADER` (6 B) + `TS_SHAREDATAHEADER` body (12 B) length.
+pub const SHARE_DATA_HEADER_LEN: u64 = 18
+
+/// Default read coalescing buffer capacity (64 KiB).
+pub const READ_BUFFER_SIZE: u64 = 65536
+
+/// Slow-path graphics update types (MS-RDPBCGR 2.2.9.1.1.3).
+pub const SLOW_PATH_UPDATE_TYPE_ORDERS: u16 = 0x0000
+pub const SLOW_PATH_UPDATE_TYPE_BITMAP: u16 = 0x0001
+pub const SLOW_PATH_UPDATE_TYPE_PALETTE: u16 = 0x0002
+pub const SLOW_PATH_UPDATE_TYPE_SYNCHRONIZE: u16 = 0x0003
+
+/// Fast-Path update codes used when normalizing slow-path updates.
+pub const FASTPATH_UPDATE_CODE_BITMAP: u8 = 0x01
+pub const FASTPATH_UPDATE_CODE_PALETTE: u8 = 0x02
+pub const FASTPATH_UPDATE_CODE_SYNCHRONIZE: u8 = 0x03
+
+/// Static virtual channel PDU flags (MS-RDPBCGR 2.2.6.1).
+pub const CHANNEL_FLAG_FIRST: u32 = 0x00000001
+pub const CHANNEL_FLAG_LAST: u32 = 0x00000002
+pub const CHANNEL_FLAG_SHOW_PROTOCOL: u32 = 0x00000010
+pub const CHANNEL_FLAG_SUSPEND: u32 = 0x00000020
+pub const CHANNEL_FLAG_RESUME: u32 = 0x00000040
+pub const CHANNEL_FLAG_SHADOW_PERSISTENT: u32 = 0x00000080
+pub const CHANNEL_FLAG_COMPRESSED: u32 = 0x00200000
+pub const CHANNEL_FLAG_AT_FRONT: u32 = 0x00400000
+pub const CHANNEL_FLAG_FLUSHED: u32 = 0x00800000
+
+/// First byte of an RDP PDU used to distinguish Fast-Path from X.224/TPKT framing.
+@derive(Copy, Eq, Show)
+pub struct ProtocolCode {
+    pub value: u8
+}
+
+pub fn ProtocolCode.is_fastpath(code: ProtocolCode) -> bool {
+    (code.value & 0x03) == 0
+}
+
+pub fn ProtocolCode.is_x224(code: ProtocolCode) -> bool {
+    code.value == 0x03
+}
+
+/// Latest network characteristics reported via MS-RDPBCGR 2.2.14.1.4 auto-detect PDUs.
+@derive(Copy, Eq, Show)
+pub struct NetMetrics {
+    pub base_rtt_ns: u64 = 0
+    pub rtt_ns: u64 = 0
+    pub bandwidth_kbps: u32 = 0
+    pub has_base_rtt: bool = false
+    pub has_rtt: bool = false
+    pub has_bandwidth: bool = false
+}
+
+/// Screen update returned by `Client.read_update`.
+@derive(Eq, Show)
+pub struct Update {
+    pub data: Vec<u8> = []
+    pub reactivated: bool = false
+}
+
+/// Typed events emitted by `rdp.Client` instead of storing closures in client state.
+@derive(Eq, Show)
+pub enum Event {
+    DisplayUpdate(Vec<u8>)
+    Reactivated { width: u16, height: u16 }
+    GraphicsOpened
+    GraphicsData(Vec<u8>)
+    GraphicsClosed
+    DisplayControlReady
+    AudioFormats(Vec<audio.Format>)
+    AudioWave { data: Vec<u8>, format: audio.Format, timestamp: u16 }
+    AudioVolume { left: u16, right: u16 }
+    AudioClose
+    StaticChannelData { name: str, data: Vec<u8> }
+    DynamicChannelOpened { name: str, channel_id: u32 }
+    DynamicChannelData { name: str, channel_id: u32, data: Vec<u8> }
+    DynamicChannelClosed { name: str, channel_id: u32 }
+    NetMetricsUpdated(NetMetrics)
+}

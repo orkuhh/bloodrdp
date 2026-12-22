@@ -1,0 +1,173 @@
+namespace auth
+
+// RC4 is cryptographically broken and is implemented solely because NTLMv2
+// (MS-NLMP) requires RC4 for key exchange and GSS seal/unseal.
+
+/// RC4 stream cipher state. Non-`Copy`; call `wipe` when finished.
+pub struct Rc4State {
+    priv s: [u8; 256]
+    priv i: u8
+    priv j: u8
+}
+
+@overflow(wrap)
+priv fn rc4_add_u8(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+/// Initializes an RC4 cipher state from a 1..=256 byte key.
+pub fn Rc4State.new(key: [u8]) -> Rc4State fails { Error } {
+    if key.len() == 0 || key.len() > 256 {
+        fail .InvalidKeyLength { len: key.len() }
+    }
+    let s: [u8; 256] = [0; 256]
+    for k in 0..256 {
+        s[k] = k.to_u8()
+    }
+    let j: u8 = 0
+    for k in 0..256 {
+        j = rc4_add_u8(rc4_add_u8(j, s[k]), key[k % key.len()])
+        let tmp = s[k]
+        s[k] = s[j.to_u64()]
+        s[j.to_u64()] = tmp
+    }
+    Rc4State { s, i: 0, j: 0 }
+}
+
+/// Returns an inert zeroed RC4 state (used only after wiping or poisoning).
+pub fn Rc4State.zeroed() -> Rc4State {
+    Rc4State { s: [0; 256], i: 0, j: 0 }
+}
+
+/// XORs `src` with the continuing RC4 keystream and writes the result into `dst`.
+pub fn Rc4State.xor_key_stream(mut st: Rc4State, src: [u8], mut dst: [u8]) requires dst.len() == src.len() {
+    let i = st.i
+    let j = st.j
+    for idx in 0..src.len() {
+        i = rc4_add_u8(i, 1)
+        let ii = i.to_u64()
+        j = rc4_add_u8(j, st.s[ii])
+        let jj = j.to_u64()
+        let si = st.s[ii]
+        let sj = st.s[jj]
+        st.s[ii] = sj
+        st.s[jj] = si
+        let ks = st.s[rc4_add_u8(si, sj).to_u64()]
+        dst[idx] = src[idx] ^ ks
+    }
+    st.i = i
+    st.j = j
+}
+
+/// XORs `data` in place with the continuing RC4 keystream.
+pub fn Rc4State.xor_in_place(mut st: Rc4State, mut data: [u8]) {
+    let i = st.i
+    let j = st.j
+    for elem in mut data {
+        i = rc4_add_u8(i, 1)
+        let ii = i.to_u64()
+        j = rc4_add_u8(j, st.s[ii])
+        let jj = j.to_u64()
+        let si = st.s[ii]
+        let sj = st.s[jj]
+        st.s[ii] = sj
+        st.s[jj] = si
+        let ks = st.s[rc4_add_u8(si, sj).to_u64()]
+        elem = elem ^ ks
+    }
+    st.i = i
+    st.j = j
+}
+
+/// Zeroizes the RC4 S-box and indices using a volatile clear.
+pub fn Rc4State.wipe(mut st: Rc4State) {
+    std.mem.volatile_zero(mut st.s)
+    st.i = 0
+    st.j = 0
+}
+
+/// Computes RFC 2104 HMAC-MD5 over `p0 || p1 || p2`, zeroizing intermediate key buffers.
+priv fn hmac_md5_parts(key: [u8], p0: [u8], p1: [u8], p2: [u8]) -> [u8; 16] {
+    let k_block: [u8; 64] = [0; 64]
+    if key.len() > 64 {
+        let hashed = std.crypto.md5(key)
+        for i in 0..16 {
+            k_block[i] = hashed[i]
+        }
+        std.mem.volatile_zero(mut hashed)
+    } else {
+        for i in 0..key.len() {
+            k_block[i] = key[i]
+        }
+    }
+
+    let inner = std.bytes.Bytes.with_capacity(64 + p0.len() + p1.len() + p2.len())
+    for i in 0..64 {
+        inner.push_byte(k_block[i] ^ 0x36)
+    }
+    inner.push_bytes(p0)
+    inner.push_bytes(p1)
+    inner.push_bytes(p2)
+    let inner_hash = std.crypto.md5(inner)
+    inner.zeroize()
+
+    let outer: [u8; 80] = [0; 80]
+    for i in 0..64 {
+        outer[i] = k_block[i] ^ 0x5C
+    }
+    for i in 0..16 {
+        outer[64 + i] = inner_hash[i]
+    }
+    let out = std.crypto.md5(outer)
+
+    std.mem.volatile_zero(mut k_block)
+    std.mem.volatile_zero(mut inner_hash)
+    std.mem.volatile_zero(mut outer)
+    out
+}
+
+/// Computes RFC 2104 HMAC-MD5 over `data` under `key` using `std.crypto.md5`.
+pub fn hmac_md5(key: [u8], data: [u8]) -> [u8; 16] {
+    hmac_md5_parts(key, data, b"", b"")
+}
+
+/// Computes RFC 2104 HMAC-MD5 over `a || b || c || d` under `key`.
+priv fn hmac_md5_4(key: [u8], a: [u8], b: [u8], c: [u8], d: [u8]) -> [u8; 16] {
+    let k_block: [u8; 64] = [0; 64]
+    if key.len() > 64 {
+        let hashed = std.crypto.md5(key)
+        for i in 0..16 {
+            k_block[i] = hashed[i]
+        }
+        std.mem.volatile_zero(mut hashed)
+    } else {
+        for i in 0..key.len() {
+            k_block[i] = key[i]
+        }
+    }
+
+    let inner = std.bytes.Bytes.with_capacity(64 + a.len() + b.len() + c.len() + d.len())
+    for i in 0..64 {
+        inner.push_byte(k_block[i] ^ 0x36)
+    }
+    inner.push_bytes(a)
+    inner.push_bytes(b)
+    inner.push_bytes(c)
+    inner.push_bytes(d)
+    let inner_hash = std.crypto.md5(inner)
+    inner.zeroize()
+
+    let outer: [u8; 80] = [0; 80]
+    for i in 0..64 {
+        outer[i] = k_block[i] ^ 0x5C
+    }
+    for i in 0..16 {
+        outer[64 + i] = inner_hash[i]
+    }
+    let out = std.crypto.md5(outer)
+
+    std.mem.volatile_zero(mut k_block)
+    std.mem.volatile_zero(mut inner_hash)
+    std.mem.volatile_zero(mut outer)
+    out
+}

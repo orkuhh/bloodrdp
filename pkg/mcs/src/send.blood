@@ -1,0 +1,239 @@
+namespace mcs
+
+/// Appends an MCS Send Data Request header (7 bytes for short payloads, 8 bytes for long payloads)
+/// into `out`.
+pub fn encode_send_data_header_into(
+    user_id: u16,
+    channel_id: u16,
+    payload_len: u64,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if user_id < USER_ID_BASE {
+        fail .InvalidUserId { user_id }
+    }
+    if payload_len > MAX_SEND_DATA_LEN {
+        fail .PayloadTooLarge { length: payload_len }
+    }
+    out.push_byte(APP_SEND_DATA_REQUEST << 2)
+    out.push_u16_be(user_id - USER_ID_BASE)
+    out.push_u16_be(channel_id)
+    out.push_byte(0x70)
+    if payload_len > 0x7F {
+        out.push_u16_be(payload_len.to_u16() | 0x8000)
+    } else {
+        out.push_byte(payload_len.to_u8())
+    }
+}
+
+/// Encodes an MCS Send Data Request header followed by `payload` into a new `Vec<u8>`.
+pub fn encode_send_data_request(
+    user_id: u16,
+    channel_id: u16,
+    payload: [u8],
+) -> Vec<u8> fails { Error } {
+    let hdr_len: u64 = if payload.len() > 0x7F { 8 } else { 7 }
+    let out = std.bytes.Bytes.with_capacity(hdr_len + payload.len())
+    encode_send_data_header_into(user_id, channel_id, payload.len(), mut out)?
+    if payload.len() > 0 {
+        out.push_bytes(payload)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes an MCS Send Data Indication header from `pkt`, returning
+/// `(channel_id, payload_offset, payload_len)`. Detects `DisconnectProviderUltimatum`.
+pub fn decode_send_data_indication(pkt: [u8]) -> (u16, u64, u64) fails { Error } {
+    if pkt.len() < 1 {
+        fail .Encoding(encoding.Error.UnexpectedEof)
+    }
+    let app = pkt[0] >> 2
+    if app == APP_DISCONNECT_PROVIDER_ULTIMATUM {
+        fail .DisconnectUltimatum
+    }
+    if app != APP_SEND_DATA_INDICATION {
+        fail .UnknownDomainApplication { application: app }
+    }
+    if pkt.len() < 7 {
+        fail .Encoding(encoding.Error.UnexpectedEof)
+    }
+    let channel_id: u16 = (pkt[3].to_u16() << 8) | pkt[4].to_u16()
+    let len_byte = pkt[6]
+    let off: u64 = 0
+    let length: u64 = 0
+    if (len_byte & 0x80) == 0 {
+        off = 7
+        length = len_byte.to_u64()
+    } else if (len_byte & 0xC0) == 0x80 {
+        if pkt.len() < 8 {
+            fail .Encoding(encoding.Error.UnexpectedEof)
+        }
+        off = 8
+        length = ((len_byte & 0x3F).to_u64() << 8) | pkt[7].to_u64()
+    } else {
+        fail .Encoding(encoding.Error.FragmentedPerLength)
+    }
+    if off + length > pkt.len() {
+        fail .Malformed { msg: "mcs: send data indication payload exceeds packet length" }
+    }
+    (channel_id, off, length)
+}
+
+priv fn write_send_data_hdr_arr(
+    user_id: u16,
+    channel_id: u16,
+    payload_len: u64,
+    mut hdr: [u8; 8],
+) -> u64 fails { Error } {
+    if user_id < USER_ID_BASE {
+        fail .InvalidUserId { user_id }
+    }
+    if payload_len > MAX_SEND_DATA_LEN {
+        fail .PayloadTooLarge { length: payload_len }
+    }
+    let init = user_id - USER_ID_BASE
+    hdr[0] = APP_SEND_DATA_REQUEST << 2
+    hdr[1] = (init >> 8).to_u8()
+    hdr[2] = init.to_u8()
+    hdr[3] = (channel_id >> 8).to_u8()
+    hdr[4] = channel_id.to_u8()
+    hdr[5] = 0x70
+    if payload_len > 0x7F {
+        let len_word = payload_len.to_u16() | 0x8000
+        hdr[6] = (len_word >> 8).to_u8()
+        hdr[7] = len_word.to_u8()
+        8
+    } else {
+        hdr[6] = payload_len.to_u8()
+        7
+    }
+}
+
+/// Sends `data` on `channel_id` as an MCS Send Data Request without steady-state allocations.
+pub fn Protocol.send(
+    mut p: Protocol,
+    user_id: u16,
+    channel_id: u16,
+    data: [u8],
+) needs { wire.Transport } fails { Error } {
+    let hdr: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let n = write_send_data_hdr_arr(user_id, channel_id, data.len(), mut hdr)?
+    if (try p.x224.send_fixed_headers(hdr[0..n], b"", data)) is .Err(e) {
+        fail .X224(e)
+    }
+}
+
+/// Sends an MCS Send Data Request wrapping `extra_hdr` followed by `payload`.
+pub fn Protocol.send_with_header(
+    mut p: Protocol,
+    user_id: u16,
+    channel_id: u16,
+    extra_hdr: [u8],
+    payload: [u8],
+) needs { wire.Transport } fails { Error } {
+    if extra_hdr.len() > MAX_SEND_DATA_LEN || payload.len() > MAX_SEND_DATA_LEN {
+        fail .PayloadTooLarge { length: MAX_SEND_DATA_LEN + 1 }
+    }
+    let pdu_len = extra_hdr.len() + payload.len()
+    let hdr: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let n = write_send_data_hdr_arr(user_id, channel_id, pdu_len, mut hdr)?
+    if extra_hdr.len() <= 18 {
+        if (try p.x224.send_fixed_headers(hdr[0..n], extra_hdr, payload)) is .Err(e) {
+            fail .X224(e)
+        }
+        return
+    }
+    let total = 4 + x224.DATA_HEADER_LEN + n + pdu_len
+    p.x224.tpkt.tx_buf.clear()
+    p.x224.tpkt.tx_buf.push_byte(3)
+    p.x224.tpkt.tx_buf.push_byte(0)
+    p.x224.tpkt.tx_buf.push_u16_be(total.to_u16())
+    p.x224.tpkt.tx_buf.push_bytes(x224.DATA_HEADER_BYTES)
+    p.x224.tpkt.tx_buf.push_bytes(hdr[0..n])
+    p.x224.tpkt.tx_buf.push_bytes(extra_hdr)
+    if payload.len() > 0 {
+        p.x224.tpkt.tx_buf.push_bytes(payload)
+    }
+    if (try wire.Transport.send_all(p.x224.tpkt.tx_buf.view_of())) is .Err(e) {
+        fail .X224(x224.Error.Transport(e))
+    }
+}
+
+/// Sends a static virtual channel chunk (8-byte LE header + optional <=10-byte prefix + payload)
+/// in a single zero-allocation TPKT/X.224/MCS write.
+pub fn Protocol.send_svc_chunk(
+    mut p: Protocol,
+    user_id: u16,
+    channel_id: u16,
+    total_len: u32,
+    flags: u32,
+    prefix: [u8],
+    payload: [u8],
+) needs { wire.Transport } fails { Error } {
+    if prefix.len() > 10 {
+        fail .InvalidLength { length: prefix.len() }
+    }
+    if payload.len() > MAX_SEND_DATA_LEN {
+        fail .PayloadTooLarge { length: payload.len() }
+    }
+    let pdu_len = 8 + prefix.len() + payload.len()
+    let hdr: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let n = write_send_data_hdr_arr(user_id, channel_id, pdu_len, mut hdr)?
+    let extra: [u8; 18] = [
+        total_len.to_u8(),
+        (total_len >> 8).to_u8(),
+        (total_len >> 16).to_u8(),
+        (total_len >> 24).to_u8(),
+        flags.to_u8(),
+        (flags >> 8).to_u8(),
+        (flags >> 16).to_u8(),
+        (flags >> 24).to_u8(),
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    for i in 0..prefix.len() {
+        extra[8 + i] = prefix[i]
+    }
+    let extra_len = 8 + prefix.len()
+    if (try p.x224.send_fixed_headers(hdr[0..n], extra[0..extra_len], payload)) is .Err(e) {
+        fail .X224(e)
+    }
+}
+
+/// Reads one MCS Send Data Indication directly from `wire.Transport`, returning
+/// `(channel_id, borrowed_payload)`.
+pub fn Protocol.receive_bytes(
+    mut p: Protocol,
+) -> (u16, [u8]) from { p } needs { wire.Transport } fails { Error } {
+    let pkt = match (try p.x224.receive_bytes()) {
+        .Ok(v) => v,
+        .Err(e) => fail .X224(e),
+    }
+    let (ch, off, length) = decode_send_data_indication(pkt)?
+    (ch, pkt[off..(off + length)])
+}
+
+/// Reads one MCS Send Data Indication via `r`, returning `(channel_id, borrowed_payload)`.
+pub fn Protocol.receive_bytes_with_reader(
+    mut p: Protocol,
+    mut r: wire.ByteBufReader,
+) -> (u16, [u8]) from { p } needs { wire.Transport } fails { Error } {
+    let pkt = match (try p.x224.receive_bytes_with_reader(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .X224(e),
+    }
+    let (ch, off, length) = decode_send_data_indication(pkt)?
+    (ch, pkt[off..(off + length)])
+}
+
+/// Reads one MCS Send Data Indication via `r`, appending its payload into `out` and
+/// returning the channel ID.
+pub fn Protocol.receive_into(
+    mut p: Protocol,
+    mut r: wire.ByteBufReader,
+    mut out: std.bytes.Bytes,
+) -> u16 needs { wire.Transport } fails { Error } {
+    let (ch, payload) = p.receive_bytes_with_reader(mut r)?
+    if payload.len() > 0 {
+        out.push_bytes(payload)
+    }
+    ch
+}

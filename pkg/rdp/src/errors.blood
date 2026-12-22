@@ -1,0 +1,92 @@
+namespace rdp
+
+/// Typed errors returned by `rdp` configuration, negotiation, security, framing,
+/// virtual channels, and transport operations.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidConfig { msg: str }
+    InvalidDimensions(wire.DimensionError)
+    AlreadyConnected
+    Closed
+    ProtocolDowngrade { msg: str }
+    UnsupportedProtocol { code: u32, msg: str }
+    NegotiationFailed { code: u32, msg: str }
+    Tls(tls_rdp.Error)
+    Auth(auth.Error)
+    NlaRefused { code: u32, msg: str }
+    NlaFailed { msg: str }
+    Licensing(licensing.Error)
+    Mcs(mcs.Error)
+    X224(x224.Error)
+    Tpkt(tpkt.Error)
+    Pdu(pdu.Error)
+    FastPath(fastpath.Error)
+    Mppc(mppc.Error)
+    Zgfx(codec_zgfx.ZgfxError)
+    Drdynvc(drdynvc.Error)
+    DisplayControl { msg: str }
+    ChannelNotOpen { name: str }
+    ChannelError { msg: str }
+    InvalidInput { msg: str }
+    Transport(wire.TransportError)
+}
+
+/// Formats a `u32` as an uppercase 8-digit hex literal (`0xDEADBEEF`).
+priv fn format_hex_u32(code: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(10)
+    b.push_str("0x")
+    b.push_hex(code.to_u64(), 8, .Upper)
+    b.into_str() ?? "0x00000000"
+}
+
+/// Maps a CredSSP NTSTATUS/HRESULT `errorCode` to a human-readable `Error.NlaRefused`.
+pub fn nla_error(code: u32) -> Error {
+    let msg = match code {
+        0xC000006D | 0x8009030C | 0xC000006A | 0xC0000064 => {
+            "NLA: the user name or password is incorrect"
+        }
+        0xC000006E => "NLA: the account may not sign in now (account restrictions)",
+        0xC000006F => "NLA: the account may not sign in at this time of day",
+        0xC0000070 => "NLA: the account may not sign in from this computer",
+        0xC0000071 => "NLA: the password has expired",
+        0xC0000224 => "NLA: the password must be changed before signing in",
+        0xC0000072 => "NLA: the account is disabled",
+        0xC0000193 => "NLA: the account has expired",
+        0xC0000234 => "NLA: the account is locked out",
+        0xC000015B => "NLA: the account is not allowed to sign in through Remote Desktop",
+        0xC0000413 => "NLA: the account is not allowed to sign in to this computer (authentication firewall)",
+        _ => "NLA: the server refused the sign-in (error ${format_hex_u32(code)})",
+    }
+    Error.NlaRefused { code, msg }
+}
+
+/// Returns a concise human-readable description of `e`.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InvalidConfig { msg } => msg.clone(),
+        .InvalidDimensions(err) => err.msg.clone(),
+        .AlreadyConnected => "rdp: connect already called",
+        .Closed => "rdp: connection closed",
+        .ProtocolDowngrade { msg } => msg.clone(),
+        .UnsupportedProtocol { msg, .. } => msg.clone(),
+        .NegotiationFailed { msg, .. } => msg.clone(),
+        .Tls(err) => "tls: ${std.text.show(err)}",
+        .Auth(err) => err.message(),
+        .NlaRefused { msg, .. } => msg.clone(),
+        .NlaFailed { msg } => msg.clone(),
+        .Licensing(err) => "licensing: ${std.text.show(err)}",
+        .Mcs(err) => "mcs: ${std.text.show(err)}",
+        .X224(err) => "x224: ${std.text.show(err)}",
+        .Tpkt(err) => "tpkt: ${std.text.show(err)}",
+        .Pdu(err) => err.message(),
+        .FastPath(err) => err.message(),
+        .Mppc(err) => "mppc: ${std.text.show(err)}",
+        .Zgfx(err) => "zgfx: ${std.text.show(err)}",
+        .Drdynvc(err) => "drdynvc: ${std.text.show(err)}",
+        .DisplayControl { msg } => msg.clone(),
+        .ChannelNotOpen { name } => "channel $name is not open",
+        .ChannelError { msg } => msg.clone(),
+        .InvalidInput { msg } => msg.clone(),
+        .Transport(err) => err.msg.clone(),
+    }
+}

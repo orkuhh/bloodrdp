@@ -1,0 +1,603 @@
+namespace codec_progressive
+
+priv fn abs_i32(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn round_f64_to_i32(x: f64) -> i32 {
+    if x >= 0.0 {
+        (x + 0.5).to_i32()
+    } else {
+        (x - 0.5).to_i32()
+    }
+}
+
+/// Deterministic smooth triangle-wave helper (avoids requiring trig functions in test fixtures).
+priv fn smooth_wave(x: u64, y: u64) -> f64 {
+    let xi = x.to_i32() - 32
+    let yi = y.to_i32() - 32
+    let r2 = (xi * xi + yi * yi).to_f64()
+    128.0 + 60.0 * (1.0 - r2 / 1024.0)
+}
+
+test "TILE_SIMPLE without extrapolate matches codec_rfx bit-exactly" {
+    let rng = new_test_rng(1)
+    let q = codec_rfx.Quant { values: [6, 7, 7, 8, 7, 7, 8, 8, 8, 9] }
+    let c0 = encode_component(rand_coeffs(mut rng, BANDS_CLASSIC, 40), false)
+    let c1 = encode_component(rand_coeffs(mut rng, BANDS_CLASSIC, 40), false)
+    let c2 = encode_component(rand_coeffs(mut rng, BANDS_CLASSIC, 40), false)
+
+    let d = Decoder.new()
+    d.create_surface(7, 128, 64)?
+    let s = new_surface_buf(128, 64)
+    let rects: [Rect; 1] = [Rect { x: 0, y: 0, width: 128, height: 64 }]
+    let quants: [codec_rfx.Quant; 1] = [q]
+    let progs: [ProgQuant; 0] = []
+    let tile = build_simple_tile([0, 0, 0], 1, 0, 0, c0, c1, c2)
+    let msg = build_message(build_region_block(rects, quants, progs, 0, [tile]))
+    d.decompress_into(7, msg, mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+
+    let up = d.updated_rects()
+    assert up.len() == 1
+    assert up[0] == Rect { x: 64, y: 0, width: 64, height: 64 }
+
+    // Decode the exact same tile through codec_rfx.decode_tile_into.
+    let scratch = codec_rfx.TileScratch.new()
+    let rfx_out = zero_u8_vec(TILE_RGBA_SIZE)
+    codec_rfx.decode_tile_into(
+        codec_rfx.RLGR1,
+        q,
+        q,
+        q,
+        c0,
+        c1,
+        c2,
+        mut rfx_out.slice_mut(0, TILE_RGBA_SIZE),
+        mut scratch,
+    )?
+
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            let so = y * s.stride + (64 + x) * 4
+            let ro = (y * 64 + x) * 4
+            assert s.pix[so] == rfx_out[ro]
+            assert s.pix[so + 1] == rfx_out[ro + 1]
+            assert s.pix[so + 2] == rfx_out[ro + 2]
+            assert s.pix[so + 3] == rfx_out[ro + 3]
+        }
+    }
+    assert pixel_eq(s, 0, 0, 1, 2, 3, 4)
+}
+
+priv fn check_extrapolate_pic(kind: u64) fails { Error } {
+    let pix = Vec.with_capacity<i32>(TILE_PIXELS)
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            let f: f64 = if kind == 0 {
+                30.0 + 1.5 * x.to_f64() + 1.4 * y.to_f64()
+            } else if kind == 1 {
+                smooth_wave(x, y)
+            } else if x + y > 70 {
+                200.0
+            } else {
+                50.0
+            }
+            pix.push(round_f64_to_i32((f - 128.0) * 32.0))
+        }
+    }
+    let coef = forward_dwt_extrapolate(pix.view_of())
+    let yq = zero_i16_vec(TILE_PIXELS)
+    for i in 0..TILE_PIXELS {
+        yq[i] = round_f64_to_i32(coef[i].to_f64() / 32.0).to_i16()
+    }
+    let zero = encode_component(zero_i16_vec(TILE_PIXELS), true)
+    let y_enc = encode_component(yq, true)
+
+    let d = Decoder.new()
+    d.create_surface(1, 64, 64)?
+    let s = new_surface_buf(64, 64)
+    let rects: [Rect; 1] = [Rect { x: 0, y: 0, width: 64, height: 64 }]
+    let quants: [codec_rfx.Quant; 1] = [uniform_quant(6)]
+    let progs: [ProgQuant; 0] = []
+    let msg = build_message(build_region_block(
+        rects,
+        quants,
+        progs,
+        FLAG_DWT_REDUCE_EXTRAPOLATE,
+        [build_simple_tile([0, 0, 0], 0, 0, 0, y_enc, zero, zero)],
+    ))
+    d.decompress_into(1, msg, mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+
+    let worst: i32 = 0
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            let f: f64 = if kind == 0 {
+                30.0 + 1.5 * x.to_f64() + 1.4 * y.to_f64()
+            } else if kind == 1 {
+                smooth_wave(x, y)
+            } else if x + y > 70 {
+                200.0
+            } else {
+                50.0
+            }
+            let clamped = if f < 0.0 { 0.0 } else if f > 255.0 { 255.0 } else { f }
+            let want = round_f64_to_i32(clamped)
+            let off = y * s.stride + x * 4
+            for ch in 0..3u64 {
+                let err = abs_i32(s.pix[off + ch].to_i32() - want)
+                if err > worst {
+                    worst = err
+                }
+            }
+            assert s.pix[off + 3] == 255
+        }
+    }
+    assert worst <= 4
+}
+
+test "extrapolate forward and inverse DWT round-trip" {
+    check_extrapolate_pic(0)?
+    check_extrapolate_pic(1)?
+    check_extrapolate_pic(2)?
+}
+
+test "TILE_FIRST and TILE_UPGRADE passes converge bit-exactly to TILE_SIMPLE" {
+    for seed in 0..20u64 {
+        let ur = new_test_rng(seed + 100)
+        let u = new_upgrade_sequence(mut ur, 1, 1, 0)
+        let ds = Decoder.new()
+        ds.create_surface(3, 200, 150)?
+        let ss = new_surface_buf(200, 150)
+        let simple_msg = build_message(seq_region(u, [coder_copy_vec(u.simple.view_of())]))
+        ds.decompress_into(3, simple_msg, mut ss.pix.slice_mut(0, ss.pix.len()), ss.stride)?
+
+        let dp = Decoder.new()
+        dp.create_surface(3, 200, 150)?
+        let sp = new_surface_buf(200, 150)
+        for i in 0..u.passes.len() {
+            let pmsg = build_message(seq_region(u, [coder_copy_vec(u.passes[i].view_of())]))
+            dp.decompress_into(3, pmsg, mut sp.pix.slice_mut(0, sp.pix.len()), sp.stride)?
+            let up = dp.updated_rects()
+            assert up.len() == 1
+            assert up[0] == Rect { x: 64, y: 64, width: 64, height: 64 }
+        }
+
+        let .Some(sv) = ds.surface_view(3) else { assert false; return }
+        let .Some(pv) = dp.surface_view(3) else { assert false; return }
+        let .Some(ts) = sv.tile_at(1, 1) else { assert false; return }
+        let .Some(tp) = pv.tile_at(1, 1) else { assert false; return }
+        assert ts.current.view_of().eq(tp.current.view_of())
+        assert ss.pix.view_of().eq(sp.pix.view_of())
+        assert tp.pass == u.passes.len().to_u16()
+    }
+}
+
+test "all progressive passes in one region across many tiles" {
+    let gw: u64 = 8
+    let gh: u64 = 5
+    let br = new_test_rng(99)
+    let base = new_upgrade_sequence(mut br, 0, 0, 0)
+    let simple_tiles: Vec<Vec<u8>> = []
+    let prog_tiles: Vec<Vec<u8>> = []
+
+    for i in 0..(gw * gh) {
+        let tx = (i % gw).to_u16()
+        let ty = (i / gw).to_u16()
+        let r = new_test_rng(i + 1)
+        let c0 = new_progressive_coder(rand_coeffs(mut r, BANDS_EXTRAPOLATE, 100))
+        let c1 = new_progressive_coder(rand_coeffs(mut r, BANDS_EXTRAPOLATE, 100))
+        let c2 = new_progressive_coder(rand_coeffs(mut r, BANDS_EXTRAPOLATE, 100))
+        let s0 = encode_component(c0.target.view_of(), true)
+        let s1 = encode_component(c1.target.view_of(), true)
+        let s2 = encode_component(c2.target.view_of(), true)
+        let f0 = coder_first(mut c0, base.progs[0].q[0])
+        let f1 = coder_first(mut c1, base.progs[0].q[1])
+        let f2 = coder_first(mut c2, base.progs[0].q[2])
+        simple_tiles.push(build_simple_tile([0, 0, 0], tx, ty, 0, s0, s1, s2))
+        prog_tiles.push(build_first_tile([0, 0, 0], tx, ty, 0, 0, f0, f1, f2))
+        for p in 1..=base.progs.len() {
+            let quality: u8 = if p < base.progs.len() { p.to_u8() } else { 0xFF }
+            let pq = if p < base.progs.len() { base.progs[p].q } else { FULL_QUALITY.q }
+            let (u0_s, u0_r) = coder_upgrade(mut c0, pq[0])
+            let (u1_s, u1_r) = coder_upgrade(mut c1, pq[1])
+            let (u2_s, u2_r) = coder_upgrade(mut c2, pq[2])
+            prog_tiles.push(build_upgrade_tile([0, 0, 0], tx, ty, quality, u0_s, u0_r, u1_s, u1_r, u2_s, u2_r))
+        }
+    }
+
+    let w = gw * 64 - 10
+    let h = gh * 64 - 20
+    let ds = Decoder.new()
+    let dp = Decoder.new()
+    ds.create_surface(0, w, h)?
+    dp.create_surface(0, w, h)?
+    let ss = new_surface_buf(w, h)
+    let sp = new_surface_buf(w, h)
+    let smsg = build_message(seq_region(base, simple_tiles.view_of()))
+    let pmsg = build_message(seq_region(base, prog_tiles.view_of()))
+    ds.decompress_into(0, smsg, mut ss.pix.slice_mut(0, ss.pix.len()), ss.stride)?
+    dp.decompress_into(0, pmsg, mut sp.pix.slice_mut(0, sp.pix.len()), sp.stride)?
+    assert dp.updated_rects().len() == gw * gh
+    assert ss.pix.view_of().eq(sp.pix.view_of())
+}
+
+test "difference tile adds coefficients to current state" {
+    let rng = new_test_rng(5)
+    let a = rand_coeffs(mut rng, BANDS_EXTRAPOLATE, 50)
+    let b = rand_coeffs(mut rng, BANDS_EXTRAPOLATE, 50)
+    let sum = zero_i16_vec(TILE_PIXELS)
+    for i in 0..TILE_PIXELS {
+        sum[i] = a[i] + b[i]
+    }
+    let ea = encode_component(a.view_of(), true)
+    let eb = encode_component(b.view_of(), true)
+    let es = encode_component(sum.view_of(), true)
+    let rects: [Rect; 1] = [Rect { x: 0, y: 0, width: 64, height: 64 }]
+    let quants: [codec_rfx.Quant; 1] = [uniform_quant(6)]
+    let progs: [ProgQuant; 0] = []
+
+    let d1 = Decoder.new()
+    d1.create_surface(0, 64, 64)?
+    let s1 = new_surface_buf(64, 64)
+    let m1a = build_message(build_region_block(rects, quants, progs, FLAG_DWT_REDUCE_EXTRAPOLATE, [build_simple_tile([0, 0, 0], 0, 0, 0, ea, ea, ea)]))
+    let m1b = build_message(build_region_block(rects, quants, progs, FLAG_DWT_REDUCE_EXTRAPOLATE, [build_simple_tile([0, 0, 0], 0, 0, FLAG_TILE_DIFFERENCE, eb, eb, eb)]))
+    d1.decompress_into(0, m1a, mut s1.pix.slice_mut(0, s1.pix.len()), s1.stride)?
+    d1.decompress_into(0, m1b, mut s1.pix.slice_mut(0, s1.pix.len()), s1.stride)?
+
+    let d2 = Decoder.new()
+    d2.create_surface(0, 64, 64)?
+    let s2 = new_surface_buf(64, 64)
+    let m2 = build_message(build_region_block(rects, quants, progs, FLAG_DWT_REDUCE_EXTRAPOLATE, [build_simple_tile([0, 0, 0], 0, 0, 0, es, es, es)]))
+    d2.decompress_into(0, m2, mut s2.pix.slice_mut(0, s2.pix.len()), s2.stride)?
+    assert s1.pix.view_of().eq(s2.pix.view_of())
+}
+
+priv fn in_rect(x: u32, y: u32, rx: u32, ry: u32, rw: u32, rh: u32) -> bool {
+    x >= rx && x < rx + rw && y >= ry && y < ry + rh
+}
+
+test "clipping unions overlapping rects and clips to surface bounds" {
+    let d = Decoder.new()
+    d.create_surface(2, 100, 70)?
+    let s = new_surface_buf(100, 70)
+    let rects: [Rect; 3] = [
+        Rect { x: 10, y: 5, width: 20, height: 10 },
+        Rect { x: 20, y: 10, width: 30, height: 10 },
+        Rect { x: 60, y: 60, width: 100, height: 100 },
+    ]
+    let quants: [codec_rfx.Quant; 1] = [uniform_quant(6)]
+    let progs: [ProgQuant; 0] = []
+    let tiles: Vec<Vec<u8>> = [solid_tile(0, 0), solid_tile(1, 1)]
+    let msg = build_message(build_region_block(rects, quants, progs, FLAG_DWT_REDUCE_EXTRAPOLATE, tiles))
+    d.decompress_into(2, msg, mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+
+    let covered = zero_u8_vec(100 * 70)
+    let up = d.updated_rects()
+    for i in 0..up.len() {
+        let r = up[i]
+        for y in r.y..(r.y + r.height) {
+            for x in r.x..(r.x + r.width) {
+                covered[y.to_u64() * 100 + x.to_u64()] += 1
+            }
+        }
+    }
+
+    for y in 0..70u32 {
+        for x in 0..100u32 {
+            let in_rects = in_rect(x, y, 10, 5, 20, 10)
+                || in_rect(x, y, 20, 10, 30, 10)
+                || in_rect(x, y, 60, 60, 100, 100)
+            let in_tiles = (x < 64 && y < 64) || (x >= 64 && y >= 64)
+            let inside = in_rects && in_tiles
+            if inside {
+                assert pixel_eq(s, x.to_u64(), y.to_u64(), 128, 128, 128, 255)
+                assert covered[y.to_u64() * 100 + x.to_u64()] == 1
+            } else {
+                assert pixel_eq(s, x.to_u64(), y.to_u64(), 1, 2, 3, 4)
+                assert covered[y.to_u64() * 100 + x.to_u64()] == 0
+            }
+        }
+    }
+}
+
+test "error paths reject malformed surfaces, blocks, quants, and tiles" {
+    let quants: [codec_rfx.Quant; 1] = [uniform_quant(6)]
+    let progs: [ProgQuant; 0] = []
+    let rects: [Rect; 1] = [Rect { x: 0, y: 0, width: 64, height: 64 }]
+
+    let d = Decoder.new()
+    d.create_surface(1, 128, 64)?
+    let s = new_surface_buf(128, 64)
+
+    // Unknown surface.
+    let e_surf: Result<(), Error> = try {
+        d.decompress_into(9, build_message(build_region_block(rects, quants, progs, FLAG_DWT_REDUCE_EXTRAPOLATE, [solid_tile(0, 0)])), mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert e_surf is .Err(.UnknownSurface { id: 9 })
+
+    // Destination too small.
+    let empty: [u8; 0] = []
+    let e_dst: Result<(), Error> = try {
+        d.decompress_into(1, empty, mut s.pix.slice_mut(0, 100), s.stride)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert e_dst is .Err(.DestinationTooSmall { .. })
+
+    // Tile outside grid (128x64 has grid 3x2 including FreeRDP's +1 edge pad).
+    let e_oob: Result<(), Error> = try {
+        d.decompress_into(1, build_message(build_region_block(rects, quants, progs, FLAG_DWT_REDUCE_EXTRAPOLATE, [solid_tile(3, 0)])), mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert e_oob is .Err(.TileIndexOutOfBounds { x: 3, y: 0, .. })
+
+    // Extra pad tile (2, 1) is accepted and draws nothing.
+    d.decompress_into(1, build_message(build_region_block(rects, quants, progs, FLAG_DWT_REDUCE_EXTRAPOLATE, [solid_tile(2, 1)])), mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+    assert d.updated_rects().len() == 0
+
+    // Upgrade without first fails that tile only; sibling tile still draws.
+    let z = encode_component(zero_i16_vec(TILE_PIXELS), true)
+    let empty_raw: [u8; 0] = []
+    let upg = build_upgrade_tile([0, 0, 0], 1, 0, 0xFF, z, empty_raw, z, empty_raw, z, empty_raw)
+    let e_upg: Result<(), Error> = try {
+        d.decompress_into(1, build_message(build_region_block(rects, quants, progs, FLAG_DWT_REDUCE_EXTRAPOLATE, [upg, solid_tile(0, 0)])), mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert e_upg is .Err(.TileDecode { x: 1, y: 0, cause: .Upgrade })
+    assert d.updated_rects().len() == 1
+    assert d.updated_rects()[0] == Rect { x: 0, y: 0, width: 64, height: 64 }
+
+    // Bad quant index.
+    let bad_qi = build_simple_tile([0, 1, 0], 0, 0, 0, z, z, z)
+    let e_qi: Result<(), Error> = try {
+        d.decompress_into(1, build_message(build_region_block(rects, quants, progs, FLAG_DWT_REDUCE_EXTRAPOLATE, [bad_qi])), mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert e_qi is .Err(.TileDecode { cause: .QuantIndex { index: 1 }, .. })
+
+    // Quant value below 6.
+    let bad_q: [codec_rfx.Quant; 1] = [uniform_quant(5)]
+    let empty_tiles: [Vec<u8>; 0] = []
+    let e_qv: Result<(), Error> = try {
+        d.decompress_into(1, build_message(build_region_block(rects, bad_q, progs, 0, empty_tiles)), mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert e_qv is .Err(.InvalidQuantValue { value: 5 })
+
+    // Region outside frame is skipped cleanly.
+    let reg_only = build_region_block(rects, quants, progs, FLAG_DWT_REDUCE_EXTRAPOLATE, [solid_tile(0, 0)])
+    d.decompress_into(1, reg_only, mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+    assert d.updated_rects().len() == 0
+
+    // Unknown block type.
+    let unk = std.bytes.Bytes.new()
+    push_block(mut unk, 0xCCCF, empty)
+    let e_unk: Result<(), Error> = try {
+        d.decompress_into(1, unk, mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert e_unk is .Err(.InvalidBlockType { block_type: 0xCCCF })
+
+    // Invalid sync magic.
+    let bad_sync = std.bytes.Bytes.new()
+    let bs_body = std.bytes.Bytes.new()
+    bs_body.push_u32_le(1)
+    bs_body.push_u16_le(0x0100)
+    push_block(mut bad_sync, BLOCK_SYNC, bs_body.view_of())
+    let e_sync: Result<(), Error> = try {
+        d.decompress_into(1, bad_sync, mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert e_sync is .Err(.InvalidSync)
+
+    // Duplicate frame begin.
+    let dup_fb = std.bytes.Bytes.new()
+    build_frame_begin_block(mut dup_fb, 1, 1)
+    build_frame_begin_block(mut dup_fb, 2, 1)
+    let e_fb: Result<(), Error> = try {
+        d.decompress_into(1, dup_fb, mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert e_fb is .Err(.DuplicateFrameBegin)
+
+    // Truncated trailing bytes.
+    let trunc: [u8; 3] = [0xC0, 0xCC, 0x0C]
+    let e_tr: Result<(), Error> = try {
+        d.decompress_into(1, trunc, mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert e_tr is .Err(.TruncatedBlock { remaining: 3 })
+
+    // Delete and reset drop surfaces cleanly.
+    d.delete_surface(1)
+    assert d.surface_count() == 0
+    let e_del: Result<(), Error> = try {
+        d.decompress_into(1, empty, mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert e_del is .Err(.UnknownSurface { id: 1 })
+    d.create_surface(2, 64, 64)?
+    d.create_surface(3, 64, 64)?
+    assert d.surface_count() == 2
+    d.reset()
+    assert d.surface_count() == 0
+}
+
+test "create_surface enforces wire dimension bounds and evicts on invalid resize" {
+    let d = Decoder.new()
+    d.create_surface(5, 64, 64)?
+    assert d.surface_view(5) is .Some(_)
+
+    let bad_dims: [[u64; 2]; 6] = [
+        [0, 64],
+        [64, 0],
+        [MAX_SURFACE_SIDE + 1, 1],
+        [1, MAX_SURFACE_SIDE + 1],
+        [1u64 << 30, 1],
+        [1, 1u64 << 30],
+    ]
+    for i in 0..6u64 {
+        let w = bad_dims[i][0]
+        let h = bad_dims[i][1]
+        let res: Result<(), Error> = try {
+            d.create_surface(5, w, h)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        assert res is .Err(.InvalidDimensions { .. })
+        assert d.surface_view(5) is .None
+    }
+}
+
+test "partial component failure leaves target tile state intact" {
+    let quants: [codec_rfx.Quant; 1] = [uniform_quant(6)]
+    let rects: [Rect; 1] = [Rect { x: 0, y: 0, width: 64, height: 64 }]
+    let progs_empty: [ProgQuant; 0] = []
+    let z = encode_component(zero_i16_vec(TILE_PIXELS), true)
+    let empty_u8: [u8; 0] = []
+
+    let d = Decoder.new()
+    d.create_surface(1, 64, 64)?
+    let s = new_surface_buf(64, 64)
+
+    // Failing component 2 on a brand-new tile must leave pass == 0.
+    let bad_first = build_simple_tile([0, 0, 0], 0, 0, 0, z, z, empty_u8)
+    let e1: Result<(), Error> = try {
+        d.decompress_into(1, build_message(build_region_block(rects, quants, progs_empty, FLAG_DWT_REDUCE_EXTRAPOLATE, [bad_first.clone()])), mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert e1 is .Err(.TileDecode { cause: .RlgrDecode, .. })
+    let .Some(sv) = d.surface_view(1) else { assert false; return }
+    let .Some(tl) = sv.tile_at(0, 0) else { assert false; return }
+    assert tl.pass == 0
+
+    // Decode a valid first pass, then inject an LL3 overflow trigger on component 2.
+    let pq0 = uniform_quant(2)
+    let pq1 = uniform_quant(1)
+    let progs: [ProgQuant; 2] = [
+        ProgQuant { quality: 0, q: [pq0, pq0, pq0] },
+        ProgQuant { quality: 1, q: [pq1, pq1, pq1] },
+    ]
+    let d2 = Decoder.new()
+    d2.create_surface(1, 64, 64)?
+    let first_msg = build_message(build_region_block(rects, quants, progs, FLAG_DWT_REDUCE_EXTRAPOLATE, [build_first_tile([0, 0, 0], 0, 0, 0, 0, z, z, z)]))
+    d2.decompress_into(1, first_msg, mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+
+    // Mutate component 2 LL3[0] directly (internal test access) to trigger CoefficientOverflow.
+    let .Some(s_idx) = find_surface(d2, 1) else { assert false; return }
+    let .Some(t_idx) = surface_tile_mut_idx(mut d2.surfaces[s_idx].surface, 0, 0) else { assert false; return }
+    d2.surfaces[s_idx].surface.tiles[t_idx].current[2 * TILE_PIXELS + 4015] = 32767
+    let saved_pass = d2.surfaces[s_idx].surface.tiles[t_idx].pass
+    let saved_sign = coder_copy_vec(d2.surfaces[s_idx].surface.tiles[t_idx].sign.view_of())
+    let saved_cur = zero_i16_vec(3 * TILE_PIXELS)
+    let _ = std.slice.copy_from(
+        mut saved_cur.slice_mut(0, 3 * TILE_PIXELS),
+        d2.surfaces[s_idx].surface.tiles[t_idx].current.view_of(),
+    )
+
+    // Failing replacement decodeFirst preserves existing valid tile state.
+    let e2: Result<(), Error> = try {
+        d2.decompress_into(1, build_message(build_region_block(rects, quants, progs_empty, FLAG_DWT_REDUCE_EXTRAPOLATE, [bad_first])), mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert e2 is .Err(.TileDecode { cause: .RlgrDecode, .. })
+    assert d2.surfaces[s_idx].surface.tiles[t_idx].pass == saved_pass
+    assert d2.surfaces[s_idx].surface.tiles[t_idx].sign.view_of().eq(saved_sign.view_of())
+    assert d2.surfaces[s_idx].surface.tiles[t_idx].current.view_of().eq(saved_cur.view_of())
+
+    // Failing decodeUpgrade on component 2 after component 0 SRL succeeds leaves tile untouched.
+    let srl0: [u8; 1] = [0x80]
+    let raw_zero = zero_u8_vec(16)
+    let raw_ones = std.bytes.Bytes.with_capacity(16)
+    for _ in 0..16u64 { raw_ones.push_byte(0xFF) }
+    let bad_upg = build_upgrade_tile(
+        [0, 0, 0],
+        0,
+        0,
+        1,
+        srl0,
+        raw_zero,
+        raw_zero,
+        raw_zero,
+        raw_zero,
+        raw_ones.view_of(),
+    )
+    let e3: Result<(), Error> = try {
+        d2.decompress_into(1, build_message(build_region_block(rects, quants, progs, FLAG_DWT_REDUCE_EXTRAPOLATE, [bad_upg])), mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert e3 is .Err(.TileDecode { cause: .CoefficientOverflow, .. })
+    assert d2.surfaces[s_idx].surface.tiles[t_idx].pass == saved_pass
+    assert d2.surfaces[s_idx].surface.tiles[t_idx].sign.view_of().eq(saved_sign.view_of())
+    assert d2.surfaces[s_idx].surface.tiles[t_idx].current.view_of().eq(saved_cur.view_of())
+}
+
+test "truncated and mutated streams never panic" {
+    let ur = new_test_rng(3)
+    let u = new_upgrade_sequence(mut ur, 1, 0, 0)
+    let vr = new_test_rng(4)
+    let v = new_upgrade_sequence(mut vr, 0, 1, FLAG_TILE_DIFFERENCE)
+    let msg_simple = build_message(seq_region(u, [coder_copy_vec(u.simple.view_of()), coder_copy_vec(v.simple.view_of())]))
+    let msg_first = build_message(seq_region(u, [coder_copy_vec(u.passes[0].view_of()), coder_copy_vec(v.passes[0].view_of())]))
+    let msg_upg = build_message(seq_region(u, [coder_copy_vec(u.passes[1].view_of()), coder_copy_vec(v.passes[1].view_of())]))
+
+    let s = new_surface_buf(130, 130)
+    let d = Decoder.new()
+    d.create_surface(0, 130, 130)?
+    // Every prefix of msg_simple, msg_first, msg_upg must return cleanly (Ok or Err, never trap).
+    let truncated_errors: u64 = 0
+    for n in 0..msg_simple.len() {
+        let res: Result<(), Error> = try {
+            d.decompress_into(0, msg_simple.view_of()[0..n], mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        if res is .Err(_) { truncated_errors += 1 }
+    }
+    assert truncated_errors > 0
+
+    // Deterministic mutation sweep across valid progressive streams.
+    let rng = new_test_rng(11)
+    let streams: Vec<Vec<u8>> = [msg_simple, msg_first, msg_upg]
+    let d2 = Decoder.new()
+    d2.create_surface(0, 130, 130)?
+    let mut_ok: u64 = 0
+    let mut_err: u64 = 0
+    for iter in 0..500u64 {
+        let src = streams[rng_intn(mut rng, 3)].view_of()
+        let buf = coder_copy_vec(src)
+        let flips = 1 + rng_intn(mut rng, 6)
+        for _ in 0..flips {
+            let p = rng_intn(mut rng, buf.len())
+            let mode = rng_intn(mut rng, 4)
+            if mode == 0 {
+                buf[p] ^= 1u8 << rng_intn(mut rng, 8).to_u8()
+            } else if mode == 1 {
+                buf[p] = rng_intn(mut rng, 256).to_u8()
+            } else if mode == 2 {
+                buf[p] = 0xFF
+            } else {
+                buf[p] = 0
+            }
+        }
+        let res: Result<(), Error> = try {
+            d2.decompress_into(0, buf.view_of(), mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        if res is .Ok(_) { mut_ok += 1 } else { mut_err += 1 }
+        if iter % 50 == 0 {
+            d2.create_surface(0, 130, 130)?
+        }
+    }
+    assert mut_ok + mut_err == 500
+}
+
+test "decompress convenience wrapper allocates RGBA framebuffer" {
+    let d = Decoder.new()
+    d.create_surface(4, 64, 64)?
+    let rects: [Rect; 1] = [Rect { x: 0, y: 0, width: 64, height: 64 }]
+    let quants: [codec_rfx.Quant; 1] = [uniform_quant(6)]
+    let progs: [ProgQuant; 0] = []
+    let msg = build_message(build_region_block(rects, quants, progs, FLAG_DWT_REDUCE_EXTRAPOLATE, [solid_tile(0, 0)]))
+    let rgba = d.decompress(4, msg)?
+    assert rgba.len() == 64 * 64 * 4
+    assert rgba[0] == 128 && rgba[1] == 128 && rgba[2] == 128 && rgba[3] == 255
+}

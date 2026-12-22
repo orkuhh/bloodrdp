@@ -1,0 +1,187 @@
+namespace mcs
+
+// MCS Connect PDU application tags (T.125).
+pub const CONNECT_INITIAL: u8 = 101
+pub const CONNECT_RESPONSE: u8 = 102
+pub const CONNECT_ADDITIONAL: u8 = 103
+pub const CONNECT_RESULT: u8 = 104
+
+// MCS Domain PDU choice tags (T.125).
+pub const APP_PLUMB_DOMAIN_INDICATION: u8 = 0
+pub const APP_ERECT_DOMAIN_REQUEST: u8 = 1
+pub const APP_DISCONNECT_PROVIDER_ULTIMATUM: u8 = 8
+pub const APP_ATTACH_USER_REQUEST: u8 = 10
+pub const APP_ATTACH_USER_CONFIRM: u8 = 11
+pub const APP_CHANNEL_JOIN_REQUEST: u8 = 14
+pub const APP_CHANNEL_JOIN_CONFIRM: u8 = 15
+pub const APP_SEND_DATA_REQUEST: u8 = 25
+pub const APP_SEND_DATA_INDICATION: u8 = 26
+
+// MCS result codes (T.125 section 10.1).
+pub const RT_SUCCESSFUL: u8 = 0
+pub const RT_DOMAIN_MERGING: u8 = 1
+pub const RT_DOMAIN_NOT_HIERARCHICAL: u8 = 2
+pub const RT_NO_SUCH_CHANNEL: u8 = 3
+pub const RT_NO_SUCH_DOMAIN: u8 = 4
+pub const RT_NO_SUCH_USER: u8 = 5
+pub const RT_NOT_ADMITTED: u8 = 6
+pub const RT_OTHER_USER_ID: u8 = 7
+pub const RT_PARAMETERS_UNACCEPTABLE: u8 = 8
+pub const RT_TOKEN_NOT_AVAILABLE: u8 = 9
+pub const RT_TOKEN_NOT_POSSESSED: u8 = 10
+pub const RT_TOO_MANY_CHANNELS: u8 = 11
+pub const RT_TOO_MANY_TOKENS: u8 = 12
+pub const RT_TOO_MANY_USERS: u8 = 13
+pub const RT_UNSPECIFIED_FAILURE: u8 = 14
+pub const RT_USER_REJECTED: u8 = 15
+
+// MCS reason codes (T.125 section 10.1).
+pub const RN_DOMAIN_DISCONNECTED: u8 = 0
+pub const RN_PROVIDER_INITIATED: u8 = 1
+pub const RN_TOKEN_PURGED: u8 = 2
+pub const RN_USER_REQUESTED: u8 = 3
+pub const RN_CHANNEL_PURGED: u8 = 4
+
+/// Base user channel ID offset used by T.125 PER encoding.
+pub const USER_ID_BASE: u16 = 1001
+
+/// Maximum payload length for an unfragmented MCS Send Data Request/Indication.
+pub const MAX_SEND_DATA_LEN: u64 = 0x3FFF
+
+/// Errors returned by MCS (T.125) framing and handshake operations.
+@derive(Eq, Show)
+pub enum Error {
+    ChannelNotFound { name: str }
+    UnknownConnectApplication { application: u8 }
+    UnknownDomainApplication { application: u8 }
+    UnknownChannel { channel_id: u16 }
+    DisconnectUltimatum
+    Malformed { msg: str }
+    UnsuccessfulConnect { result: u8 }
+    UnsuccessfulAttachUser { result: u8 }
+    UnsuccessfulChannelJoin { channel_name: str, channel_id: u16, result: u8 }
+    UnexpectedChannelJoin { channel_id: u16 }
+    DuplicateChannelJoin { channel_name: str, channel_id: u16 }
+    InvalidUserId { user_id: u16 }
+    PayloadTooLarge { length: u64 }
+    InvalidLength { length: u64 }
+    Encoding(encoding.Error)
+    Gcc(gcc.Error)
+    X224(x224.Error)
+}
+
+/// T.125 MCS domain parameters negotiated during Connect Initial/Response.
+@derive(Copy, Eq, Show)
+pub struct DomainParameters {
+    pub max_channel_ids: i64
+    pub max_user_ids: i64
+    pub max_token_ids: i64
+    pub num_priorities: i64
+    pub min_throughput: i64
+    pub max_height: i64
+    pub max_mcs_pdu_size: i64
+    pub protocol_version: i64
+}
+
+pub fn DomainParameters.target_default() -> DomainParameters {
+    DomainParameters {
+        max_channel_ids: 34,
+        max_user_ids: 2,
+        max_token_ids: 0,
+        num_priorities: 1,
+        min_throughput: 0,
+        max_height: 1,
+        max_mcs_pdu_size: 65535,
+        protocol_version: 2,
+    }
+}
+
+pub fn DomainParameters.minimum_default() -> DomainParameters {
+    DomainParameters {
+        max_channel_ids: 1,
+        max_user_ids: 1,
+        max_token_ids: 1,
+        num_priorities: 1,
+        min_throughput: 0,
+        max_height: 1,
+        max_mcs_pdu_size: 1056,
+        protocol_version: 2,
+    }
+}
+
+pub fn DomainParameters.maximum_default() -> DomainParameters {
+    DomainParameters {
+        max_channel_ids: 65535,
+        max_user_ids: 65535,
+        max_token_ids: 65535,
+        num_priorities: 1,
+        min_throughput: 0,
+        max_height: 1,
+        max_mcs_pdu_size: 65535,
+        protocol_version: 2,
+    }
+}
+
+/// Appends the 8 BER-encoded integer fields of `params` into `out`.
+pub fn DomainParameters.encode_into(params: DomainParameters, mut out: std.bytes.Bytes) {
+    encoding.ber_write_integer_into(params.max_channel_ids, mut out)
+    encoding.ber_write_integer_into(params.max_user_ids, mut out)
+    encoding.ber_write_integer_into(params.max_token_ids, mut out)
+    encoding.ber_write_integer_into(params.num_priorities, mut out)
+    encoding.ber_write_integer_into(params.min_throughput, mut out)
+    encoding.ber_write_integer_into(params.max_height, mut out)
+    encoding.ber_write_integer_into(params.max_mcs_pdu_size, mut out)
+    encoding.ber_write_integer_into(params.protocol_version, mut out)
+}
+
+priv fn read_ber_int(mut r: std.bytes.Reader) -> i64 fails { Error } {
+    match (try encoding.ber_read_integer(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+}
+
+/// Decodes the 8 BER-encoded integer fields of `DomainParameters` from `r`.
+pub fn DomainParameters.decode(mut r: std.bytes.Reader) -> DomainParameters fails { Error } {
+    let max_channel_ids = read_ber_int(mut r)?
+    let max_user_ids = read_ber_int(mut r)?
+    let max_token_ids = read_ber_int(mut r)?
+    let num_priorities = read_ber_int(mut r)?
+    let min_throughput = read_ber_int(mut r)?
+    let max_height = read_ber_int(mut r)?
+    let max_mcs_pdu_size = read_ber_int(mut r)?
+    let protocol_version = read_ber_int(mut r)?
+    DomainParameters {
+        max_channel_ids,
+        max_user_ids,
+        max_token_ids,
+        num_priorities,
+        min_throughput,
+        max_height,
+        max_mcs_pdu_size,
+        protocol_version,
+    }
+}
+
+/// Stateful T.125 MCS protocol layer over `x224.Protocol`.
+pub struct Protocol {
+    pub x224: x224.Protocol
+}
+
+/// Creates a new MCS protocol handler wrapping a fresh `x224.Protocol`.
+pub fn Protocol.new() -> Protocol {
+    Protocol { x224: x224.Protocol.new() }
+}
+
+/// Wraps an existing `x224.Protocol`.
+pub fn Protocol.from_x224(move x: x224.Protocol) -> Protocol {
+    Protocol { x224: x }
+}
+
+priv fn copy_bytes_to_vec(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0 {
+        out.push_bytes(src)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

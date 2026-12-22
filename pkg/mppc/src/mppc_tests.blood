@@ -1,0 +1,561 @@
+namespace mppc
+
+// Reference scalar decompressor kept strictly to validate the fast path.
+@derive(Copy)
+priv struct RefBitReader {
+    priv bit: u64
+    priv bad: bool
+}
+
+priv fn ref_bits_left(r: RefBitReader, data: [u8]) -> i64 {
+    (data.len() * 8).to_i64() - r.bit.to_i64()
+}
+
+priv fn ref_bits_peek(r: RefBitReader, data: [u8], n: u64) -> u32 {
+    let v: u32 = 0
+    let total_bits = data.len() * 8
+    for i in 0..n {
+        v <<= 1
+        let b = r.bit + i
+        if b < total_bits {
+            let shift = (7 - (b & 7)).to_u8()
+            v |= ((data[b >> 3] >> shift) & 1u8).to_u32()
+        }
+    }
+    v
+}
+
+priv fn ref_bits_read(mut r: RefBitReader, data: [u8], n: u64) -> u32 {
+    if n.to_i64() > ref_bits_left(r, data) {
+        r.bad = true
+    }
+    let v = ref_bits_peek(r, data, n)
+    r.bit += n
+    v
+}
+
+priv struct RefDecompressor {
+    priv history: std.bytes.Bytes
+    priv pos: u64
+    priv big: bool
+}
+
+priv fn ref_new() -> RefDecompressor {
+    RefDecompressor {
+        history: std.bytes.Bytes.new(),
+        pos: 0,
+        big: false,
+    }
+}
+
+priv fn ref_set_type(mut d: RefDecompressor, big: bool) {
+    let size = if big { HISTORY_64K } else { HISTORY_8K }
+    if d.history.len() != size || d.big != big {
+        d.history = std.bytes.Bytes.zeroed(size)
+        d.pos = 0
+        d.big = big
+    }
+}
+
+priv fn ref_read_offset(mut r: RefBitReader, data: [u8], big: bool) -> u64 fails { Error } {
+    if ref_bits_left(r, data) < 3 {
+        fail .Corrupt
+    }
+    let off: u64 = if big {
+        if ref_bits_peek(r, data, 5) == 0b11111 {
+            (ref_bits_read(mut r, data, 11) & 0x3F).to_u64()
+        } else if ref_bits_peek(r, data, 5) == 0b11110 {
+            (ref_bits_read(mut r, data, 13) & 0xFF).to_u64() + 64
+        } else if ref_bits_peek(r, data, 4) == 0b1110 {
+            (ref_bits_read(mut r, data, 15) & 0x7FF).to_u64() + 320
+        } else {
+            (ref_bits_read(mut r, data, 19) & 0xFFFF).to_u64() + 2368
+        }
+    } else if ref_bits_peek(r, data, 4) == 0b1111 {
+        (ref_bits_read(mut r, data, 10) & 0x3F).to_u64()
+    } else if ref_bits_peek(r, data, 4) == 0b1110 {
+        (ref_bits_read(mut r, data, 12) & 0xFF).to_u64() + 64
+    } else {
+        (ref_bits_read(mut r, data, 16) & 0x1FFF).to_u64() + 320
+    }
+    if r.bad {
+        fail .Corrupt
+    }
+    off
+}
+
+priv fn ref_read_match_length(mut r: RefBitReader, data: [u8], big: bool) -> u64 fails { Error } {
+    let max_ones: u64 = if big { 14 } else { 11 }
+    let k: u64 = 0
+    while ref_bits_read(mut r, data, 1) == 1 {
+        k += 1
+        if k > max_ones || r.bad {
+            fail .Corrupt
+        }
+    }
+    if r.bad {
+        fail .Corrupt
+    }
+    if k == 0 {
+        return 3
+    }
+    let extra = ref_bits_read(mut r, data, k + 1).to_u64()
+    if r.bad {
+        fail .Corrupt
+    }
+    (1u64 << (k + 1)) + extra
+}
+
+priv fn ref_decompress(mut d: RefDecompressor, data: [u8], flags: u8) -> Vec<u8> fails { Error } {
+    if (flags & (PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_FLUSHED)) == 0 {
+        let out = std.bytes.Bytes.with_capacity(data.len())
+        out.push_bytes(data)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let t = flags & PACKET_COMPR_TYPE_MASK
+    if t == PACKET_COMPR_TYPE_8K {
+        ref_set_type(mut d, false)
+    } else if t == PACKET_COMPR_TYPE_64K {
+        ref_set_type(mut d, true)
+    } else {
+        if (flags & (PACKET_COMPRESSED | PACKET_FLUSHED)) == 0 {
+            let out = std.bytes.Bytes.with_capacity(data.len())
+            out.push_bytes(data)
+            return std.bytes.Bytes.into_vec(move out)
+        }
+        fail .UnsupportedType
+    }
+    if (flags & PACKET_AT_FRONT) != 0 {
+        d.pos = 0
+    }
+    if (flags & PACKET_FLUSHED) != 0 {
+        d.pos = 0
+        zero_bytes(mut d.history)
+    }
+    if (flags & PACKET_COMPRESSED) == 0 {
+        let out = std.bytes.Bytes.with_capacity(data.len())
+        out.push_bytes(data)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    let start = d.pos
+    let pos = start
+    let h_len = d.history.len()
+    let mask = h_len - 1
+    let r = RefBitReader { bit: 0, bad: false }
+    while ref_bits_left(r, data) >= 8 {
+        if ref_bits_peek(r, data, 1) == 0 {
+            let lit = ref_bits_read(mut r, data, 8).to_u8()
+            if pos >= h_len {
+                fail .Corrupt
+            }
+            d.history.set(pos, lit)
+            pos += 1
+            continue
+        }
+        if ref_bits_peek(r, data, 2) == 0b10 {
+            let raw = ref_bits_read(mut r, data, 9)
+            if r.bad {
+                fail .Corrupt
+            }
+            if pos >= h_len {
+                fail .Corrupt
+            }
+            d.history.set(pos, (raw & 0x7F).to_u8() | 0x80)
+            pos += 1
+            continue
+        }
+        let offset = ref_read_offset(mut r, data, d.big)?
+        if offset == 0 {
+            fail .Corrupt
+        }
+        let length = ref_read_match_length(mut r, data, d.big)?
+        if length > h_len - pos {
+            fail .Corrupt
+        }
+        let base = pos + h_len - (offset & mask)
+        for i in 0..length {
+            let b = d.history.byte((base + i) & mask)
+            d.history.set(pos + i, b)
+        }
+        pos += length
+    }
+    d.pos = pos
+    let out = std.bytes.Bytes.with_capacity(pos - start)
+    if pos > start {
+        out.push_bytes(d.history.view_range(start, pos))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Greedy MPPC 64K encoder and UI-like test data generator shared by tests.
+priv struct BitWriter {
+    priv out: std.bytes.Bytes
+    priv acc: u64
+    priv nacc: u64
+}
+
+priv fn bw_new() -> BitWriter {
+    BitWriter { out: std.bytes.Bytes.new(), acc: 0, nacc: 0 }
+}
+
+priv fn bw_put(mut w: BitWriter, v: u32, n: u64) {
+    let i = n
+    while i > 0 {
+        i -= 1
+        w.acc = (w.acc << 1) | ((v >> i.to_u32()) & 1).to_u64()
+        w.nacc += 1
+        if w.nacc == 8 {
+            w.out.push_byte(w.acc.to_u8())
+            w.acc = 0
+            w.nacc = 0
+        }
+    }
+}
+
+priv fn bw_flush(move w: BitWriter) -> Vec<u8> {
+    if w.nacc > 0 {
+        w.out.push_byte((w.acc << (8 - w.nacc)).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move w.out)
+}
+
+priv fn encode_64k_test(src: [u8]) -> Vec<u8> {
+    let w = bw_new()
+    let head: Map<u32, u64> = Map.new()
+    let i: u64 = 0
+    while i < src.len() {
+        let best_len: u64 = 0
+        let best_off: u64 = 0
+        if i + 3 <= src.len() {
+            let k = src[i].to_u32() | (src[i + 1].to_u32() << 8) | (src[i + 2].to_u32() << 16)
+            if head.get_view(k) is .Some(j) {
+                let off = i - j
+                if off > 0 && off < 65536 {
+                    let n: u64 = 0
+                    while i + n < src.len() && src[j + n] == src[i + n] && n < 65535 {
+                        n += 1
+                    }
+                    if n >= 3 {
+                        best_len = n
+                        best_off = off
+                    }
+                }
+            }
+            head.insert(k, i)
+        }
+        if best_len < 3 {
+            let c = src[i]
+            if c < 0x80 {
+                bw_put(mut w, c.to_u32(), 8)
+            } else {
+                bw_put(mut w, 0b10, 2)
+                bw_put(mut w, (c & 0x7F).to_u32(), 7)
+            }
+            i += 1
+            continue
+        }
+        if best_off < 64 {
+            bw_put(mut w, 0b11111, 5)
+            bw_put(mut w, best_off.to_u32(), 6)
+        } else if best_off < 320 {
+            bw_put(mut w, 0b11110, 5)
+            bw_put(mut w, (best_off - 64).to_u32(), 8)
+        } else if best_off < 2368 {
+            bw_put(mut w, 0b1110, 4)
+            bw_put(mut w, (best_off - 320).to_u32(), 11)
+        } else {
+            bw_put(mut w, 0b110, 3)
+            bw_put(mut w, (best_off - 2368).to_u32(), 16)
+        }
+        let n = best_len
+        if n == 3 {
+            bw_put(mut w, 0, 1)
+        } else {
+            let k: u64 = 0
+            while (1u64 << (k + 2)) <= n {
+                k += 1
+            }
+            for _ in 0..k {
+                bw_put(mut w, 1, 1)
+            }
+            bw_put(mut w, 0, 1)
+            bw_put(mut w, (n - (1u64 << (k + 1))).to_u32(), k + 1)
+        }
+        let p = i + 1
+        while p < i + n && p + 3 <= src.len() {
+            let kp = src[p].to_u32() | (src[p + 1].to_u32() << 8) | (src[p + 2].to_u32() << 16)
+            head.insert(kp, p)
+            p += 1
+        }
+        i += n
+    }
+    bw_flush(move w)
+}
+
+@overflow(wrap)
+priv fn rng_next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005u64 + 1442695040888963407u64
+    state
+}
+
+priv fn ui_like_test(n: u64, seed: u64) -> Vec<u8> {
+    let s = seed + 0x9E3779B97F4A7C15u64
+    let out = std.bytes.Bytes.with_capacity(n)
+    while out.len() < n {
+        let mode = rng_next(mut s) & 3
+        if mode == 0 {
+            let b0 = (rng_next(mut s) >> 32).to_u8()
+            let b1 = (rng_next(mut s) >> 32).to_u8()
+            let b2 = (rng_next(mut s) >> 32).to_u8()
+            let reps = 4 + ((rng_next(mut s) >> 32) % 200)
+            for _ in 0..reps {
+                if out.len() >= n {
+                    break
+                }
+                out.push_byte(b0)
+                if out.len() < n { out.push_byte(b1) }
+                if out.len() < n { out.push_byte(b2) }
+                if out.len() < n { out.push_byte(0xFF) }
+            }
+        } else if mode == 1 && out.len() > 64 {
+            let span = if out.len() - 1 < 60000 { out.len() - 1 } else { 60000 }
+            let src_idx = out.len() - 1 - ((rng_next(mut s) >> 32) % span)
+            let l = 4 + ((rng_next(mut s) >> 32) % 500)
+            for k in 0..l {
+                if out.len() >= n || src_idx + k >= out.len() {
+                    break
+                }
+                let ch = out.byte(src_idx + k)
+                out.push_byte(ch)
+            }
+        } else {
+            let cnt = 1 + ((rng_next(mut s) >> 32) % 40)
+            for _ in 0..cnt {
+                if out.len() >= n {
+                    break
+                }
+                out.push_byte((rng_next(mut s) >> 32).to_u8())
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "decompress freerdp vectors 8K and 64K" {
+    let d1 = Decompressor.new()
+    assert d1.decompress(VEC_BELLS_RDP4, PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_8K)?.view_of().eq(VEC_BELLS)
+
+    let d2 = Decompressor.new()
+    assert d2.decompress(VEC_BELLS_RDP5, PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K)?.view_of().eq(VEC_BELLS)
+
+    let d3 = Decompressor.new()
+    assert d3.decompress(VEC_ISLAND_RDP5, PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K)?.view_of().eq(VEC_ISLAND)
+
+    let d4 = Decompressor.new()
+    assert d4.decompress(VEC_RDP5_COMPRESSED, PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K)?.view_of().eq(VEC_RDP5_UNCOMPRESSED)
+}
+
+test "history carryover, flags 0, and flush" {
+    let d = Decompressor.new()
+    assert d.decompress(b"raw", PACKET_COMPR_TYPE_64K)?.view_of().eq(b"raw")
+    let _ = d.decompress(VEC_BELLS_RDP5, PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K)?
+    assert d.decompress(VEC_BELLS_RDP5, PACKET_COMPRESSED | PACKET_COMPR_TYPE_64K)?.view_of().eq(VEC_BELLS)
+
+    assert d.decompress(b"raw", 0)?.view_of().eq(b"raw")
+    assert d.is_64k()
+    assert d.pos() == 2 * VEC_BELLS.len()
+
+    let _ = d.decompress(VEC_BELLS_RDP5, PACKET_COMPRESSED | PACKET_FLUSHED | PACKET_COMPR_TYPE_64K)?
+    assert d.pos() == VEC_BELLS.len()
+
+    d.reset()
+    assert d.pos() == 0
+}
+
+test "wrapped match reads from end of ring buffer" {
+    let d = Decompressor.new()
+    d.set_type(true)
+    d.history.copy_from_slice(HISTORY_64K - 4, b"wxyz", 0, 4)
+    let got = d.decompress([0xF8, 0x80], PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K)?
+    assert got.view_of().eq(b"wxy")
+}
+
+test "corrupt packets, unsupported types, offset 0, and truncation safety" {
+    let d = Decompressor.new()
+    d.set_type(false)
+    d.pos = HISTORY_8K
+    let past_err: Option<Error> = try {
+        let _ = d.decompress([0x41], PACKET_COMPRESSED | PACKET_COMPR_TYPE_8K)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert past_err == .Some(.Corrupt)
+
+    let t1_err: Option<Error> = try {
+        let _ = d.decompress([1], PACKET_COMPRESSED | 2)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert t1_err == .Some(.UnsupportedType)
+
+    let t2_err: Option<Error> = try {
+        let _ = d.decompress([1], PACKET_FLUSHED | 2)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert t2_err == .Some(.UnsupportedType)
+
+    // Offset 0 is corrupt and must not mutate d.pos.
+    let z = Decompressor.new()
+    z.set_type(true)
+    z.pos = 10
+    let off0_err: Option<Error> = try {
+        let _ = z.decompress([0xF8, 0x00], PACKET_COMPRESSED | PACKET_COMPR_TYPE_64K)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert off0_err == .Some(.Corrupt)
+    assert z.pos() == 10
+
+    // Truncated input never traps.
+    let e = Decompressor.new()
+    for i in 0..VEC_ISLAND_RDP5.len() {
+        let _ = try e.decompress(VEC_ISLAND_RDP5[0..i], PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K)
+    }
+}
+
+test "ui-like roundtrip matches source" {
+    let src = ui_like_test(8000, 1)
+    let enc = encode_64k_test(src)
+    let d = Decompressor.new()
+    let got = d.decompress(enc, PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K)?
+    assert got.view_of().eq(src.view_of())
+}
+
+@derive(Eq, Show)
+priv enum DiffOutcome {
+    Ok { bytes: Vec<u8> }
+    Err { kind: Error }
+}
+
+test "verify.compare fast decompressor matches scalar reference" {
+    verify.compare(
+        verify.TrialOptions { seed: 7, trials: 120, name: "mppc_fast_vs_ref" },
+        { mut t =>
+            let kind = t.pick(4)
+            let flags: u8 = if kind == 0 {
+                PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K
+            } else if kind == 1 {
+                PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_8K
+            } else if kind == 2 {
+                PACKET_COMPRESSED | PACKET_FLUSHED | PACKET_COMPR_TYPE_64K
+            } else {
+                PACKET_COMPRESSED | PACKET_COMPR_TYPE_64K
+            }
+            let data = t.vec(48, { mut t2 => t2.draw<u8>() })
+            (flags, data)
+        },
+        { pair =>
+            let (flags, data) = pair
+            let d = Decompressor.new()
+            try {
+                DiffOutcome.Ok { bytes: d.decompress(data, flags)? }
+            } catch {
+                e => DiffOutcome.Err { kind: e }
+            }
+        },
+        { pair =>
+            let (flags, data) = pair
+            let r = ref_new()
+            try {
+                DiffOutcome.Ok { bytes: ref_decompress(mut r, data, flags)? }
+            } catch {
+                e => DiffOutcome.Err { kind: e }
+            }
+        },
+    )
+}
+
+test "stateful multi-packet differential check against scalar reference" {
+    let rng: u64 = 7
+    let a = Decompressor.new()
+    let b = ref_new()
+    let ui_big = encode_64k_test(ui_like_test(16000, 3))
+    let ui_small = encode_64k_test(ui_like_test(4000, 4))
+
+    for _ in 0..500 {
+        let pick = (rng_next(mut rng) >> 32) % 6
+        let src: [u8] = if pick == 0 {
+            VEC_RDP5_COMPRESSED
+        } else if pick == 1 {
+            VEC_ISLAND_RDP5
+        } else if pick == 2 {
+            VEC_BELLS_RDP5
+        } else if pick == 3 {
+            VEC_BELLS_RDP4
+        } else if pick == 4 {
+            ui_big.view_of()
+        } else {
+            ui_small.view_of()
+        }
+        let cut = (rng_next(mut rng) >> 32) % (src.len() + 1)
+        let buf = std.bytes.Bytes.with_capacity(cut)
+        if cut > 0 {
+            buf.push_bytes(src[0..cut])
+        }
+        let flips = (rng_next(mut rng) >> 32) % 3
+        for _ in 0..flips {
+            if buf.len() > 0 {
+                let idx = (rng_next(mut rng) >> 32) % buf.len()
+                let bit = (rng_next(mut rng) >> 32) & 7
+                let cur = buf.byte(idx)
+                buf.set(idx, cur ^ (1u8 << bit.to_u8()))
+            }
+        }
+        let flags: u8 = PACKET_COMPRESSED | ((rng_next(mut rng) >> 32) & 1).to_u8()
+        if ((rng_next(mut rng) >> 32) % 3) == 0 {
+            flags |= PACKET_AT_FRONT
+        }
+        let x: DiffOutcome = try {
+            DiffOutcome.Ok { bytes: a.decompress(buf, flags)? }
+        } catch {
+            e => DiffOutcome.Err { kind: e }
+        }
+        let y: DiffOutcome = try {
+            DiffOutcome.Ok { bytes: ref_decompress(mut b, buf, flags)? }
+        } catch {
+            e => DiffOutcome.Err { kind: e }
+        }
+        assert x == y
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_mppc(
+    mut d: Decompressor,
+    mut out: std.bytes.Bytes,
+    data: [u8],
+    flags: u8,
+) -> u64 fails { Error } {
+    out.clear()
+    d.decompress_into(data, flags, mut out)?
+}
+
+test "decompress_into performs zero steady-state heap allocations" {
+    let d = Decompressor.new()
+    let out = std.bytes.Bytes.with_capacity(VEC_RDP5_UNCOMPRESSED.len())
+    let flags = PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K
+    // Warm up history buffer allocation.
+    let n1 = d.decompress_into(VEC_RDP5_COMPRESSED, flags, mut out)?
+    assert n1 == VEC_RDP5_UNCOMPRESSED.len()
+    assert out.view_of().eq(VEC_RDP5_UNCOMPRESSED)
+    // Repeated calls must allocate 0 bytes on the heap.
+    let n2 = run_zero_alloc_mppc(mut d, mut out, VEC_RDP5_COMPRESSED, flags)?
+    assert n2 == VEC_RDP5_UNCOMPRESSED.len()
+    assert out.view_of().eq(VEC_RDP5_UNCOMPRESSED)
+}

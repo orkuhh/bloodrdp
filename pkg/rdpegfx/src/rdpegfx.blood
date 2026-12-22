@@ -1,0 +1,918 @@
+namespace rdpegfx
+
+/// Dynamic virtual channel name for MS-RDPEGFX.
+pub const CHANNEL_NAME: str = "Microsoft::Windows::RDS::Graphics"
+
+/// Fixed byte size of an `RDPGFX_HEADER` (MS-RDPEGFX 2.2.2.1).
+pub const HEADER_SIZE: u64 = 8
+
+// Command IDs (MS-RDPEGFX 2.2.2.1).
+pub const CMD_WIRE_TO_SURFACE_1: u16 = 0x0001
+pub const CMD_WIRE_TO_SURFACE_2: u16 = 0x0002
+pub const CMD_DELETE_ENCODING_CONTEXT: u16 = 0x0003
+pub const CMD_SOLID_FILL: u16 = 0x0004
+pub const CMD_SURFACE_TO_SURFACE: u16 = 0x0005
+pub const CMD_SURFACE_TO_CACHE: u16 = 0x0006
+pub const CMD_CACHE_TO_SURFACE: u16 = 0x0007
+pub const CMD_EVICT_CACHE_ENTRY: u16 = 0x0008
+pub const CMD_CREATE_SURFACE: u16 = 0x0009
+pub const CMD_DELETE_SURFACE: u16 = 0x000A
+pub const CMD_START_FRAME: u16 = 0x000B
+pub const CMD_END_FRAME: u16 = 0x000C
+pub const CMD_FRAME_ACKNOWLEDGE: u16 = 0x000D
+pub const CMD_RESET_GRAPHICS: u16 = 0x000E
+pub const CMD_MAP_SURFACE_TO_OUTPUT: u16 = 0x000F
+pub const CMD_CACHE_IMPORT_OFFER: u16 = 0x0010
+pub const CMD_CACHE_IMPORT_REPLY: u16 = 0x0011
+pub const CMD_CAPS_ADVERTISE: u16 = 0x0012
+pub const CMD_CAPS_CONFIRM: u16 = 0x0013
+pub const CMD_MAP_SURFACE_TO_WINDOW: u16 = 0x0015
+pub const CMD_QOE_FRAME_ACKNOWLEDGE: u16 = 0x0016
+pub const CMD_MAP_SURFACE_TO_SCALED_OUTPUT: u16 = 0x0017
+pub const CMD_MAP_SURFACE_TO_SCALED_WINDOW: u16 = 0x0018
+
+// Codec IDs (MS-RDPEGFX 2.2.2.1 / 2.2.2.2).
+pub const CODEC_UNCOMPRESSED: u16 = 0x0000
+pub const CODEC_REMOTE_FX: u16 = 0x0003
+pub const CODEC_CLEAR: u16 = 0x0008
+pub const CODEC_PROGRESSIVE: u16 = 0x0009
+pub const CODEC_PLANAR: u16 = 0x000A
+pub const CODEC_AVC420: u16 = 0x000B
+pub const CODEC_ALPHA: u16 = 0x000C
+pub const CODEC_PROGRESSIVE_V2: u16 = 0x000D
+pub const CODEC_AVC444: u16 = 0x000E
+pub const CODEC_AVC444_V2: u16 = 0x000F
+
+// Pixel formats (MS-RDPEGFX 2.2.1.1).
+pub const PIXEL_FORMAT_XRGB8888: u8 = 0x20
+pub const PIXEL_FORMAT_ARGB8888: u8 = 0x21
+
+// Capability set versions (MS-RDPEGFX 2.2.3.1).
+pub const CAP_VERSION_8: u32 = 0x00080004
+pub const CAP_VERSION_81: u32 = 0x00080105
+pub const CAP_VERSION_10: u32 = 0x000A0002
+pub const CAP_VERSION_102: u32 = 0x000A0200
+pub const CAP_VERSION_103: u32 = 0x000A0301
+pub const CAP_VERSION_104: u32 = 0x000A0400
+pub const CAP_VERSION_105: u32 = 0x000A0502
+pub const CAP_VERSION_106: u32 = 0x000A0600
+pub const CAP_VERSION_106_ERR: u32 = 0x000A0601
+pub const CAP_VERSION_107: u32 = 0x000A0701
+
+// Capability flags (MS-RDPEGFX 2.2.3.1–2.2.3.10).
+pub const CAP_FLAG_THIN_CLIENT: u32 = 0x00000001
+pub const CAP_FLAG_SMALL_CACHE: u32 = 0x00000002
+pub const CAP_FLAG_AVC420_ENABLED: u32 = 0x00000010
+pub const CAP_FLAG_AVC_DISABLED: u32 = 0x00000020
+pub const CAP_FLAG_AVC_THIN_CLIENT: u32 = 0x00000040
+pub const CAP_FLAG_SCALED_MAP_DISABLE: u32 = 0x00000080
+
+/// Failure returned by MS-RDPEGFX wire PDU and AVC stream parsers.
+@derive(Copy, Eq, Show)
+pub enum GfxError {
+    ShortHeader
+    InvalidPduLen { len: u32 }
+    TruncatedPdu { need: u64, have: u64 }
+    ShortPayload { need: u64, got: u64 }
+    ExcessiveCount { count: u64, remaining: u64 }
+    LengthExceedsPayload { length: u64, remaining: u64 }
+    InvalidAvc444Lc { lc: u8 }
+}
+
+/// Common 8-byte `RDPGFX_HEADER` (MS-RDPEGFX 2.2.2.1).
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub cmd_id: u16
+    pub flags: u16
+    pub pdu_len: u32
+}
+
+/// Splits the next MS-RDPEGFX PDU from `stream` without copying.
+/// Returns `(header, payload, rest)`.
+pub fn next_pdu(stream: [u8]) -> (Header, [u8], [u8]) fails { GfxError } {
+    if stream.len() < HEADER_SIZE {
+        fail .ShortHeader
+    }
+    let hdr = Header {
+        cmd_id: std.bytes.load_u16_le(stream, 0),
+        flags: std.bytes.load_u16_le(stream, 2),
+        pdu_len: std.bytes.load_u32_le(stream, 4),
+    }
+    let pdu_len = hdr.pdu_len.to_u64()
+    if pdu_len < HEADER_SIZE {
+        fail .InvalidPduLen { len: hdr.pdu_len }
+    }
+    if pdu_len > stream.len() {
+        fail .TruncatedPdu { need: pdu_len, have: stream.len() }
+    }
+    (hdr, stream[HEADER_SIZE..pdu_len], stream[pdu_len..stream.len()])
+}
+
+/// `RDPGFX_RECT16` (MS-RDPEGFX 2.2.1.2).
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub left: u16
+    pub top: u16
+    pub right: u16
+    pub bottom: u16
+}
+
+/// `RDPGFX_POINT16` (MS-RDPEGFX 2.2.1.1).
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: u16
+    pub y: u16
+}
+
+/// `RDPGFX_COLOR32` (MS-RDPEGFX 2.2.1.4).
+@derive(Copy, Eq, Show)
+pub struct Color32 {
+    pub b: u8
+    pub g: u8
+    pub r: u8
+    pub xa: u8
+}
+
+/// `RDPGFX_AVC420_QUANT_QUALITY` (MS-RDPEGFX 2.2.4.4.1).
+@derive(Copy, Eq, Show)
+pub struct QuantQuality {
+    pub quant: u8
+    pub quality: u8
+}
+
+/// `MONITOR_DEF` (MS-RDPBCGR 2.2.1.3.6.1) used in `ResetGraphics`.
+@derive(Copy, Eq, Show)
+pub struct MonitorDef {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+    pub flags: u32
+}
+
+/// `RDPGFX_CAPSET` (MS-RDPEGFX 2.2.2.1).
+@derive(Eq, Show)
+pub struct CapSet {
+    pub version: u32
+    pub data: Vec<u8>
+}
+
+/// Constructs a `CapSet` with a 4-byte little-endian flags payload.
+pub fn CapSet.new(version: u32, flags: u32) -> CapSet {
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_u32_le(flags)
+    CapSet {
+        version,
+        data: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+/// Decodes a 4-byte little-endian flags field from `data` when present.
+pub fn CapSet.flags(c: CapSet) -> Option<u32> {
+    if c.data.len() < 4 {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(c.data.view_of(), 0))
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, cmd_id: u16, flags: u16, pdu_len: u32) {
+    out.push_u16_le(cmd_id)
+    out.push_u16_le(flags)
+    out.push_u32_le(pdu_len)
+}
+
+priv fn read_rect(b: [u8], off: u64) -> Rect {
+    Rect {
+        left: std.bytes.load_u16_le(b, off),
+        top: std.bytes.load_u16_le(b, off + 2),
+        right: std.bytes.load_u16_le(b, off + 4),
+        bottom: std.bytes.load_u16_le(b, off + 6),
+    }
+}
+
+priv fn read_point(b: [u8], off: u64) -> Point {
+    Point {
+        x: std.bytes.load_u16_le(b, off),
+        y: std.bytes.load_u16_le(b, off + 2),
+    }
+}
+
+priv fn push_rect(mut out: std.bytes.Bytes, r: Rect) {
+    out.push_u16_le(r.left)
+    out.push_u16_le(r.top)
+    out.push_u16_le(r.right)
+    out.push_u16_le(r.bottom)
+}
+
+priv fn push_point(mut out: std.bytes.Bytes, p: Point) {
+    out.push_u16_le(p.x)
+    out.push_u16_le(p.y)
+}
+
+/// Appends an `RDPGFX_CAPS_ADVERTISE_PDU` (MS-RDPEGFX 2.2.2.18) to `out`.
+pub fn append_caps_advertise(mut out: std.bytes.Bytes, caps: [CapSet]) {
+    let body_len: u64 = 2
+    for c in caps {
+        body_len += 8 + c.data.len()
+    }
+    push_header(mut out, CMD_CAPS_ADVERTISE, 0, (HEADER_SIZE + body_len).to_u32())
+    out.push_u16_le(caps.len().to_u16())
+    for c in caps {
+        out.push_u32_le(c.version)
+        out.push_u32_le(c.data.len().to_u32())
+        out.push_bytes(c.data.view_of())
+    }
+}
+
+/// Encodes an `RDPGFX_CAPS_ADVERTISE_PDU`.
+pub fn build_caps_advertise(caps: [CapSet]) -> Vec<u8> {
+    let size = HEADER_SIZE + 2
+    for c in caps {
+        size += 8 + c.data.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(size)
+    append_caps_advertise(mut out, caps)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Appends an `RDPGFX_FRAME_ACKNOWLEDGE_PDU` (MS-RDPEGFX 2.2.2.13) to `out`.
+pub fn append_frame_acknowledge(
+    mut out: std.bytes.Bytes,
+    queue_depth: u32,
+    frame_id: u32,
+    total_frames_decoded: u32,
+) {
+    push_header(mut out, CMD_FRAME_ACKNOWLEDGE, 0, (HEADER_SIZE + 12).to_u32())
+    out.push_u32_le(queue_depth)
+    out.push_u32_le(frame_id)
+    out.push_u32_le(total_frames_decoded)
+}
+
+/// Encodes an `RDPGFX_FRAME_ACKNOWLEDGE_PDU`.
+pub fn build_frame_acknowledge(
+    queue_depth: u32,
+    frame_id: u32,
+    total_frames_decoded: u32,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEADER_SIZE + 12)
+    append_frame_acknowledge(mut out, queue_depth, frame_id, total_frames_decoded)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes an `RDPGFX_CACHE_IMPORT_REPLY_PDU` (MS-RDPEGFX 2.2.2.17).
+pub fn build_cache_import_reply(entries: [u16]) -> Vec<u8> {
+    let total = HEADER_SIZE + 2 + entries.len() * 2
+    let out = std.bytes.Bytes.with_capacity(total)
+    push_header(mut out, CMD_CACHE_IMPORT_REPLY, 0, total.to_u32())
+    out.push_u16_le(entries.len().to_u16())
+    for slot in entries {
+        out.push_u16_le(slot)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU` (MS-RDPEGFX 2.2.2.20).
+@derive(Copy, Eq, Show)
+pub struct QoeFrameAcknowledgePdu {
+    pub frame_id: u32
+    pub timestamp: u32
+    pub time_diff_se: u16
+    pub time_diff_dr: u16
+}
+
+/// Appends an `RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU` to `out`.
+pub fn append_qoe_frame_acknowledge(mut out: std.bytes.Bytes, pdu: QoeFrameAcknowledgePdu) {
+    push_header(mut out, CMD_QOE_FRAME_ACKNOWLEDGE, 0, (HEADER_SIZE + 12).to_u32())
+    out.push_u32_le(pdu.frame_id)
+    out.push_u32_le(pdu.timestamp)
+    out.push_u16_le(pdu.time_diff_se)
+    out.push_u16_le(pdu.time_diff_dr)
+}
+
+/// Encodes an `RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU`.
+pub fn build_qoe_frame_acknowledge(pdu: QoeFrameAcknowledgePdu) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEADER_SIZE + 12)
+    append_qoe_frame_acknowledge(mut out, pdu)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses an `RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU` payload.
+pub fn parse_qoe_frame_acknowledge(payload: [u8]) -> QoeFrameAcknowledgePdu fails { GfxError } {
+    if payload.len() < 12 {
+        fail .ShortPayload { need: 12, got: payload.len() }
+    }
+    QoeFrameAcknowledgePdu {
+        frame_id: std.bytes.load_u32_le(payload, 0),
+        timestamp: std.bytes.load_u32_le(payload, 4),
+        time_diff_se: std.bytes.load_u16_le(payload, 8),
+        time_diff_dr: std.bytes.load_u16_le(payload, 10),
+    }
+}
+
+/// Parses an `RDPGFX_CAPS_CONFIRM_PDU` payload (MS-RDPEGFX 2.2.2.19).
+pub fn parse_caps_confirm(payload: [u8]) -> CapSet fails { GfxError } {
+    if payload.len() < 8 {
+        fail .ShortPayload { need: 8, got: payload.len() }
+    }
+    let version = std.bytes.load_u32_le(payload, 0)
+    let data_len = std.bytes.load_u32_le(payload, 4).to_u64()
+    let rem = payload.len() - 8
+    if data_len > rem {
+        fail .LengthExceedsPayload { length: data_len, remaining: rem }
+    }
+    let out = std.bytes.Bytes.with_capacity(data_len)
+    out.push_bytes(payload[8..8 + data_len])
+    CapSet {
+        version,
+        data: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+/// `RDPGFX_RESET_GRAPHICS_PDU` (MS-RDPEGFX 2.2.2.14).
+@derive(Eq, Show)
+pub struct ResetGraphicsPdu {
+    pub width: u32
+    pub height: u32
+    pub monitors: Vec<MonitorDef>
+}
+
+/// Parses an `RDPGFX_RESET_GRAPHICS_PDU` payload, ignoring trailing padding bytes.
+pub fn parse_reset_graphics(payload: [u8]) -> ResetGraphicsPdu fails { GfxError } {
+    if payload.len() < 12 {
+        fail .ShortPayload { need: 12, got: payload.len() }
+    }
+    let width = std.bytes.load_u32_le(payload, 0)
+    let height = std.bytes.load_u32_le(payload, 4)
+    let count = std.bytes.load_u32_le(payload, 8).to_u64()
+    let rem = payload[12..payload.len()]
+    if count > rem.len() / 20 {
+        fail .ExcessiveCount { count, remaining: rem.len() }
+    }
+    let monitors: Vec<MonitorDef> = Vec.with_capacity(count)
+    for i in 0..count {
+        let off = i * 20
+        monitors.push(MonitorDef {
+            left: std.bytes.load_u32_le(rem, off).to_i32(),
+            top: std.bytes.load_u32_le(rem, off + 4).to_i32(),
+            right: std.bytes.load_u32_le(rem, off + 8).to_i32(),
+            bottom: std.bytes.load_u32_le(rem, off + 12).to_i32(),
+            flags: std.bytes.load_u32_le(rem, off + 16),
+        })
+    }
+    ResetGraphicsPdu { width, height, monitors }
+}
+
+/// `RDPGFX_CREATE_SURFACE_PDU` (MS-RDPEGFX 2.2.2.9).
+@derive(Copy, Eq, Show)
+pub struct CreateSurfacePdu {
+    pub surface_id: u16
+    pub width: u16
+    pub height: u16
+    pub pixel_format: u8
+}
+
+/// Parses an `RDPGFX_CREATE_SURFACE_PDU` payload.
+pub fn parse_create_surface(payload: [u8]) -> CreateSurfacePdu fails { GfxError } {
+    if payload.len() < 7 {
+        fail .ShortPayload { need: 7, got: payload.len() }
+    }
+    CreateSurfacePdu {
+        surface_id: std.bytes.load_u16_le(payload, 0),
+        width: std.bytes.load_u16_le(payload, 2),
+        height: std.bytes.load_u16_le(payload, 4),
+        pixel_format: payload[6],
+    }
+}
+
+/// `RDPGFX_DELETE_SURFACE_PDU` (MS-RDPEGFX 2.2.2.10).
+@derive(Copy, Eq, Show)
+pub struct DeleteSurfacePdu {
+    pub surface_id: u16
+}
+
+/// Parses an `RDPGFX_DELETE_SURFACE_PDU` payload.
+pub fn parse_delete_surface(payload: [u8]) -> DeleteSurfacePdu fails { GfxError } {
+    if payload.len() < 2 {
+        fail .ShortPayload { need: 2, got: payload.len() }
+    }
+    DeleteSurfacePdu {
+        surface_id: std.bytes.load_u16_le(payload, 0),
+    }
+}
+
+/// `RDPGFX_MAP_SURFACE_TO_OUTPUT_PDU` (MS-RDPEGFX 2.2.2.15).
+@derive(Copy, Eq, Show)
+pub struct MapSurfaceToOutputPdu {
+    pub surface_id: u16
+    pub reserved: u16
+    pub output_origin_x: u32
+    pub output_origin_y: u32
+}
+
+/// Parses an `RDPGFX_MAP_SURFACE_TO_OUTPUT_PDU` payload.
+pub fn parse_map_surface_to_output(payload: [u8]) -> MapSurfaceToOutputPdu fails { GfxError } {
+    if payload.len() < 12 {
+        fail .ShortPayload { need: 12, got: payload.len() }
+    }
+    MapSurfaceToOutputPdu {
+        surface_id: std.bytes.load_u16_le(payload, 0),
+        reserved: std.bytes.load_u16_le(payload, 2),
+        output_origin_x: std.bytes.load_u32_le(payload, 4),
+        output_origin_y: std.bytes.load_u32_le(payload, 8),
+    }
+}
+
+/// `RDPGFX_MAP_SURFACE_TO_SCALED_OUTPUT_PDU` (MS-RDPEGFX 2.2.2.21).
+@derive(Copy, Eq, Show)
+pub struct MapSurfaceToScaledOutputPdu {
+    pub surface_id: u16
+    pub reserved: u16
+    pub output_origin_x: u32
+    pub output_origin_y: u32
+    pub target_width: u32
+    pub target_height: u32
+}
+
+/// Parses an `RDPGFX_MAP_SURFACE_TO_SCALED_OUTPUT_PDU` payload.
+pub fn parse_map_surface_to_scaled_output(
+    payload: [u8],
+) -> MapSurfaceToScaledOutputPdu fails { GfxError } {
+    if payload.len() < 20 {
+        fail .ShortPayload { need: 20, got: payload.len() }
+    }
+    MapSurfaceToScaledOutputPdu {
+        surface_id: std.bytes.load_u16_le(payload, 0),
+        reserved: std.bytes.load_u16_le(payload, 2),
+        output_origin_x: std.bytes.load_u32_le(payload, 4),
+        output_origin_y: std.bytes.load_u32_le(payload, 8),
+        target_width: std.bytes.load_u32_le(payload, 12),
+        target_height: std.bytes.load_u32_le(payload, 16),
+    }
+}
+
+/// `RDPGFX_MAP_SURFACE_TO_WINDOW_PDU` (MS-RDPEGFX 2.2.2.16).
+@derive(Copy, Eq, Show)
+pub struct MapSurfaceToWindowPdu {
+    pub surface_id: u16
+    pub window_id: u64
+    pub mapped_width: u32
+    pub mapped_height: u32
+}
+
+/// Parses an `RDPGFX_MAP_SURFACE_TO_WINDOW_PDU` payload.
+pub fn parse_map_surface_to_window(payload: [u8]) -> MapSurfaceToWindowPdu fails { GfxError } {
+    if payload.len() < 18 {
+        fail .ShortPayload { need: 18, got: payload.len() }
+    }
+    MapSurfaceToWindowPdu {
+        surface_id: std.bytes.load_u16_le(payload, 0),
+        window_id: std.bytes.load_u64_le(payload, 2),
+        mapped_width: std.bytes.load_u32_le(payload, 10),
+        mapped_height: std.bytes.load_u32_le(payload, 14),
+    }
+}
+
+/// `RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU` (MS-RDPEGFX 2.2.2.22).
+@derive(Copy, Eq, Show)
+pub struct MapSurfaceToScaledWindowPdu {
+    pub surface_id: u16
+    pub window_id: u64
+    pub mapped_width: u32
+    pub mapped_height: u32
+    pub target_width: u32
+    pub target_height: u32
+}
+
+/// Parses an `RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU` payload.
+pub fn parse_map_surface_to_scaled_window(
+    payload: [u8],
+) -> MapSurfaceToScaledWindowPdu fails { GfxError } {
+    if payload.len() < 26 {
+        fail .ShortPayload { need: 26, got: payload.len() }
+    }
+    MapSurfaceToScaledWindowPdu {
+        surface_id: std.bytes.load_u16_le(payload, 0),
+        window_id: std.bytes.load_u64_le(payload, 2),
+        mapped_width: std.bytes.load_u32_le(payload, 10),
+        mapped_height: std.bytes.load_u32_le(payload, 14),
+        target_width: std.bytes.load_u32_le(payload, 18),
+        target_height: std.bytes.load_u32_le(payload, 22),
+    }
+}
+
+/// `RDPGFX_START_FRAME_PDU` (MS-RDPEGFX 2.2.2.11).
+@derive(Copy, Eq, Show)
+pub struct StartFramePdu {
+    pub timestamp: u32
+    pub frame_id: u32
+}
+
+/// Parses an `RDPGFX_START_FRAME_PDU` payload.
+pub fn parse_start_frame(payload: [u8]) -> StartFramePdu fails { GfxError } {
+    if payload.len() < 8 {
+        fail .ShortPayload { need: 8, got: payload.len() }
+    }
+    StartFramePdu {
+        timestamp: std.bytes.load_u32_le(payload, 0),
+        frame_id: std.bytes.load_u32_le(payload, 4),
+    }
+}
+
+/// `RDPGFX_END_FRAME_PDU` (MS-RDPEGFX 2.2.2.12).
+@derive(Copy, Eq, Show)
+pub struct EndFramePdu {
+    pub frame_id: u32
+}
+
+/// Parses an `RDPGFX_END_FRAME_PDU` payload.
+pub fn parse_end_frame(payload: [u8]) -> EndFramePdu fails { GfxError } {
+    if payload.len() < 4 {
+        fail .ShortPayload { need: 4, got: payload.len() }
+    }
+    EndFramePdu {
+        frame_id: std.bytes.load_u32_le(payload, 0),
+    }
+}
+
+/// `RDPGFX_SOLIDFILL_PDU` (MS-RDPEGFX 2.2.2.4).
+@derive(Eq, Show)
+pub struct SolidFillPdu {
+    pub surface_id: u16
+    pub fill_pixel: Color32
+    pub fill_rects: Vec<Rect>
+}
+
+/// Parses an `RDPGFX_SOLIDFILL_PDU` payload.
+pub fn parse_solid_fill(payload: [u8]) -> SolidFillPdu fails { GfxError } {
+    if payload.len() < 8 {
+        fail .ShortPayload { need: 8, got: payload.len() }
+    }
+    let surface_id = std.bytes.load_u16_le(payload, 0)
+    let fill_pixel = Color32 { b: payload[2], g: payload[3], r: payload[4], xa: payload[5] }
+    let count = std.bytes.load_u16_le(payload, 6).to_u64()
+    let rem = payload[8..payload.len()]
+    if count > rem.len() / 8 {
+        fail .ExcessiveCount { count, remaining: rem.len() }
+    }
+    let fill_rects: Vec<Rect> = Vec.with_capacity(count)
+    for i in 0..count {
+        fill_rects.push(read_rect(rem, i * 8))
+    }
+    SolidFillPdu { surface_id, fill_pixel, fill_rects }
+}
+
+/// `RDPGFX_SURFACE_TO_SURFACE_PDU` (MS-RDPEGFX 2.2.2.5).
+@derive(Eq, Show)
+pub struct SurfaceToSurfacePdu {
+    pub surface_id_src: u16
+    pub surface_id_dest: u16
+    pub rect_src: Rect
+    pub dest_pts: Vec<Point>
+}
+
+/// Parses an `RDPGFX_SURFACE_TO_SURFACE_PDU` payload.
+pub fn parse_surface_to_surface(payload: [u8]) -> SurfaceToSurfacePdu fails { GfxError } {
+    if payload.len() < 14 {
+        fail .ShortPayload { need: 14, got: payload.len() }
+    }
+    let count = std.bytes.load_u16_le(payload, 12).to_u64()
+    let rem = payload[14..payload.len()]
+    if count > rem.len() / 4 {
+        fail .ExcessiveCount { count, remaining: rem.len() }
+    }
+    let dest_pts: Vec<Point> = Vec.with_capacity(count)
+    for i in 0..count {
+        dest_pts.push(read_point(rem, i * 4))
+    }
+    SurfaceToSurfacePdu {
+        surface_id_src: std.bytes.load_u16_le(payload, 0),
+        surface_id_dest: std.bytes.load_u16_le(payload, 2),
+        rect_src: read_rect(payload, 4),
+        dest_pts,
+    }
+}
+
+/// `RDPGFX_SURFACE_TO_CACHE_PDU` (MS-RDPEGFX 2.2.2.6).
+@derive(Copy, Eq, Show)
+pub struct SurfaceToCachePdu {
+    pub surface_id: u16
+    pub cache_key: u64
+    pub cache_slot: u16
+    pub rect_src: Rect
+}
+
+/// Parses an `RDPGFX_SURFACE_TO_CACHE_PDU` payload.
+pub fn parse_surface_to_cache(payload: [u8]) -> SurfaceToCachePdu fails { GfxError } {
+    if payload.len() < 20 {
+        fail .ShortPayload { need: 20, got: payload.len() }
+    }
+    SurfaceToCachePdu {
+        surface_id: std.bytes.load_u16_le(payload, 0),
+        cache_key: std.bytes.load_u64_le(payload, 2),
+        cache_slot: std.bytes.load_u16_le(payload, 10),
+        rect_src: read_rect(payload, 12),
+    }
+}
+
+/// `RDPGFX_CACHE_TO_SURFACE_PDU` (MS-RDPEGFX 2.2.2.7).
+@derive(Eq, Show)
+pub struct CacheToSurfacePdu {
+    pub cache_slot: u16
+    pub surface_id: u16
+    pub dest_pts: Vec<Point>
+}
+
+/// Parses an `RDPGFX_CACHE_TO_SURFACE_PDU` payload.
+pub fn parse_cache_to_surface(payload: [u8]) -> CacheToSurfacePdu fails { GfxError } {
+    if payload.len() < 6 {
+        fail .ShortPayload { need: 6, got: payload.len() }
+    }
+    let count = std.bytes.load_u16_le(payload, 4).to_u64()
+    let rem = payload[6..payload.len()]
+    if count > rem.len() / 4 {
+        fail .ExcessiveCount { count, remaining: rem.len() }
+    }
+    let dest_pts: Vec<Point> = Vec.with_capacity(count)
+    for i in 0..count {
+        dest_pts.push(read_point(rem, i * 4))
+    }
+    CacheToSurfacePdu {
+        cache_slot: std.bytes.load_u16_le(payload, 0),
+        surface_id: std.bytes.load_u16_le(payload, 2),
+        dest_pts,
+    }
+}
+
+/// `RDPGFX_CACHE_ENTRY_METADATA` (MS-RDPEGFX 2.2.2.16.1).
+@derive(Copy, Eq, Show)
+pub struct CacheEntryMetadata {
+    pub cache_key: u64
+    pub bitmap_length: u32
+}
+
+/// `RDPGFX_CACHE_IMPORT_OFFER_PDU` (MS-RDPEGFX 2.2.2.16).
+@derive(Eq, Show)
+pub struct CacheImportOfferPdu {
+    pub entries: Vec<CacheEntryMetadata>
+}
+
+/// Parses an `RDPGFX_CACHE_IMPORT_OFFER_PDU` payload.
+pub fn parse_cache_import_offer(payload: [u8]) -> CacheImportOfferPdu fails { GfxError } {
+    if payload.len() < 2 {
+        fail .ShortPayload { need: 2, got: payload.len() }
+    }
+    let count = std.bytes.load_u16_le(payload, 0).to_u64()
+    let rem = payload[2..payload.len()]
+    if count > rem.len() / 12 {
+        fail .ExcessiveCount { count, remaining: rem.len() }
+    }
+    let entries: Vec<CacheEntryMetadata> = Vec.with_capacity(count)
+    for i in 0..count {
+        let off = i * 12
+        entries.push(CacheEntryMetadata {
+            cache_key: std.bytes.load_u64_le(rem, off),
+            bitmap_length: std.bytes.load_u32_le(rem, off + 8),
+        })
+    }
+    CacheImportOfferPdu { entries }
+}
+
+/// Encodes an `RDPGFX_CACHE_IMPORT_OFFER_PDU`.
+pub fn build_cache_import_offer(entries: [CacheEntryMetadata]) -> Vec<u8> {
+    let total = HEADER_SIZE + 2 + entries.len() * 12
+    let out = std.bytes.Bytes.with_capacity(total)
+    push_header(mut out, CMD_CACHE_IMPORT_OFFER, 0, total.to_u32())
+    out.push_u16_le(entries.len().to_u16())
+    for e in entries {
+        out.push_u64_le(e.cache_key)
+        out.push_u32_le(e.bitmap_length)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `RDPGFX_EVICT_CACHE_ENTRY_PDU` (MS-RDPEGFX 2.2.2.8).
+@derive(Copy, Eq, Show)
+pub struct EvictCacheEntryPdu {
+    pub cache_slot: u16
+}
+
+/// Parses an `RDPGFX_EVICT_CACHE_ENTRY_PDU` payload.
+pub fn parse_evict_cache_entry(payload: [u8]) -> EvictCacheEntryPdu fails { GfxError } {
+    if payload.len() < 2 {
+        fail .ShortPayload { need: 2, got: payload.len() }
+    }
+    EvictCacheEntryPdu {
+        cache_slot: std.bytes.load_u16_le(payload, 0),
+    }
+}
+
+/// `RDPGFX_DELETE_ENCODING_CONTEXT_PDU` (MS-RDPEGFX 2.2.2.3).
+@derive(Copy, Eq, Show)
+pub struct DeleteEncodingContextPdu {
+    pub surface_id: u16
+    pub codec_context_id: u32
+}
+
+/// Parses an `RDPGFX_DELETE_ENCODING_CONTEXT_PDU` payload.
+pub fn parse_delete_encoding_context(
+    payload: [u8],
+) -> DeleteEncodingContextPdu fails { GfxError } {
+    if payload.len() < 6 {
+        fail .ShortPayload { need: 6, got: payload.len() }
+    }
+    DeleteEncodingContextPdu {
+        surface_id: std.bytes.load_u16_le(payload, 0),
+        codec_context_id: std.bytes.load_u32_le(payload, 2),
+    }
+}
+
+/// Header fields of `RDPGFX_WIRE_TO_SURFACE_PDU_1` (MS-RDPEGFX 2.2.2.1), without copying bitmap bytes.
+@derive(Copy, Eq, Show)
+pub struct WireToSurface1Header {
+    pub surface_id: u16
+    pub codec_id: u16
+    pub pixel_format: u8
+    pub dest_rect: Rect
+    pub bitmap_len: u32
+}
+
+/// `RDPGFX_WIRE_TO_SURFACE_PDU_1` (MS-RDPEGFX 2.2.2.1).
+@derive(Eq, Show)
+pub struct WireToSurface1Pdu {
+    pub surface_id: u16
+    pub codec_id: u16
+    pub pixel_format: u8
+    pub dest_rect: Rect
+    pub bitmap_data: Vec<u8>
+}
+
+/// Parses a `WireToSurface1` header and validates the bitmap length without copying.
+/// Bitmap bytes lie at `payload[17..17 + hdr.bitmap_len]`.
+pub fn parse_wire_to_surface_1_header(
+    payload: [u8],
+) -> WireToSurface1Header fails { GfxError } {
+    if payload.len() < 17 {
+        fail .ShortPayload { need: 17, got: payload.len() }
+    }
+    let bitmap_len = std.bytes.load_u32_le(payload, 13)
+    let rem = payload.len() - 17
+    if bitmap_len.to_u64() > rem {
+        fail .LengthExceedsPayload { length: bitmap_len.to_u64(), remaining: rem }
+    }
+    WireToSurface1Header {
+        surface_id: std.bytes.load_u16_le(payload, 0),
+        codec_id: std.bytes.load_u16_le(payload, 2),
+        pixel_format: payload[4],
+        dest_rect: read_rect(payload, 5),
+        bitmap_len,
+    }
+}
+
+/// Parses an `RDPGFX_WIRE_TO_SURFACE_PDU_1` payload (copying bitmap bytes into an owned `Vec<u8>`).
+pub fn parse_wire_to_surface_1(payload: [u8]) -> WireToSurface1Pdu fails { GfxError } {
+    let hdr = parse_wire_to_surface_1_header(payload)?
+    let n = hdr.bitmap_len.to_u64()
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(payload[17..17 + n])
+    WireToSurface1Pdu {
+        surface_id: hdr.surface_id,
+        codec_id: hdr.codec_id,
+        pixel_format: hdr.pixel_format,
+        dest_rect: hdr.dest_rect,
+        bitmap_data: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+/// Encodes an `RDPGFX_WIRE_TO_SURFACE_PDU_1` PDU including its 8-byte header.
+pub fn build_wire_to_surface_1(
+    surface_id: u16,
+    codec_id: u16,
+    pixel_format: u8,
+    dest_rect: Rect,
+    bitmap_data: [u8],
+) -> Vec<u8> {
+    let total = HEADER_SIZE + 17 + bitmap_data.len()
+    let out = std.bytes.Bytes.with_capacity(total)
+    push_header(mut out, CMD_WIRE_TO_SURFACE_1, 0, total.to_u32())
+    out.push_u16_le(surface_id)
+    out.push_u16_le(codec_id)
+    out.push_byte(pixel_format)
+    push_rect(mut out, dest_rect)
+    out.push_u32_le(bitmap_data.len().to_u32())
+    out.push_bytes(bitmap_data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Header fields of `RDPGFX_WIRE_TO_SURFACE_PDU_2` (MS-RDPEGFX 2.2.2.2), without copying bitmap bytes.
+@derive(Copy, Eq, Show)
+pub struct WireToSurface2Header {
+    pub surface_id: u16
+    pub codec_id: u16
+    pub codec_context_id: u32
+    pub pixel_format: u8
+    pub bitmap_len: u32
+}
+
+/// `RDPGFX_WIRE_TO_SURFACE_PDU_2` (MS-RDPEGFX 2.2.2.2).
+@derive(Eq, Show)
+pub struct WireToSurface2Pdu {
+    pub surface_id: u16
+    pub codec_id: u16
+    pub codec_context_id: u32
+    pub pixel_format: u8
+    pub bitmap_data: Vec<u8>
+}
+
+/// Parses a `WireToSurface2` header and validates the bitmap length without copying.
+/// Bitmap bytes lie at `payload[13..13 + hdr.bitmap_len]`.
+pub fn parse_wire_to_surface_2_header(
+    payload: [u8],
+) -> WireToSurface2Header fails { GfxError } {
+    if payload.len() < 13 {
+        fail .ShortPayload { need: 13, got: payload.len() }
+    }
+    let bitmap_len = std.bytes.load_u32_le(payload, 9)
+    let rem = payload.len() - 13
+    if bitmap_len.to_u64() > rem {
+        fail .LengthExceedsPayload { length: bitmap_len.to_u64(), remaining: rem }
+    }
+    WireToSurface2Header {
+        surface_id: std.bytes.load_u16_le(payload, 0),
+        codec_id: std.bytes.load_u16_le(payload, 2),
+        codec_context_id: std.bytes.load_u32_le(payload, 4),
+        pixel_format: payload[8],
+        bitmap_len,
+    }
+}
+
+/// Parses an `RDPGFX_WIRE_TO_SURFACE_PDU_2` payload (copying bitmap bytes into an owned `Vec<u8>`).
+pub fn parse_wire_to_surface_2(payload: [u8]) -> WireToSurface2Pdu fails { GfxError } {
+    let hdr = parse_wire_to_surface_2_header(payload)?
+    let n = hdr.bitmap_len.to_u64()
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(payload[13..13 + n])
+    WireToSurface2Pdu {
+        surface_id: hdr.surface_id,
+        codec_id: hdr.codec_id,
+        codec_context_id: hdr.codec_context_id,
+        pixel_format: hdr.pixel_format,
+        bitmap_data: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+/// Encodes an `RDPGFX_WIRE_TO_SURFACE_PDU_2` PDU including its 8-byte header.
+pub fn build_wire_to_surface_2(
+    surface_id: u16,
+    codec_id: u16,
+    codec_context_id: u32,
+    pixel_format: u8,
+    bitmap_data: [u8],
+) -> Vec<u8> {
+    let total = HEADER_SIZE + 13 + bitmap_data.len()
+    let out = std.bytes.Bytes.with_capacity(total)
+    push_header(mut out, CMD_WIRE_TO_SURFACE_2, 0, total.to_u32())
+    out.push_u16_le(surface_id)
+    out.push_u16_le(codec_id)
+    out.push_u32_le(codec_context_id)
+    out.push_byte(pixel_format)
+    out.push_u32_le(bitmap_data.len().to_u32())
+    out.push_bytes(bitmap_data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes an `RDPGFX_SOLIDFILL_PDU` including its 8-byte header.
+pub fn build_solid_fill(surface_id: u16, fill_pixel: Color32, fill_rects: [Rect]) -> Vec<u8> {
+    let total = HEADER_SIZE + 8 + fill_rects.len() * 8
+    let out = std.bytes.Bytes.with_capacity(total)
+    push_header(mut out, CMD_SOLID_FILL, 0, total.to_u32())
+    out.push_u16_le(surface_id)
+    out.push_byte(fill_pixel.b)
+    out.push_byte(fill_pixel.g)
+    out.push_byte(fill_pixel.r)
+    out.push_byte(fill_pixel.xa)
+    out.push_u16_le(fill_rects.len().to_u16())
+    for r in fill_rects {
+        push_rect(mut out, r)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes an `RDPGFX_SURFACE_TO_SURFACE_PDU` including its 8-byte header.
+pub fn build_surface_to_surface(
+    surface_id_src: u16,
+    surface_id_dest: u16,
+    rect_src: Rect,
+    dest_pts: [Point],
+) -> Vec<u8> {
+    let total = HEADER_SIZE + 14 + dest_pts.len() * 4
+    let out = std.bytes.Bytes.with_capacity(total)
+    push_header(mut out, CMD_SURFACE_TO_SURFACE, 0, total.to_u32())
+    out.push_u16_le(surface_id_src)
+    out.push_u16_le(surface_id_dest)
+    push_rect(mut out, rect_src)
+    out.push_u16_le(dest_pts.len().to_u16())
+    for p in dest_pts {
+        push_point(mut out, p)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

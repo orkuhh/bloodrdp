@@ -1,0 +1,807 @@
+namespace rdp
+
+priv const MAX_CHANNEL_CHUNK_PADDING: u64 = 4096
+priv const MAX_GFX_POOL_LEN: u64 = 8
+
+/// Registers a static virtual channel before connecting.
+pub fn Client.add_channel(mut c: Client, name: str) {
+    add_unique_channel(mut c.channels, name)
+    c.static_channels.insert(name.clone(), StaticChannelState {
+        name: name.clone(),
+        buf: std.bytes.Bytes.new(),
+    })
+}
+
+/// Registers a custom DRDYNVC dynamic virtual channel and enables DRDYNVC.
+pub fn Client.add_dynamic_channel(mut c: Client, name: str) fails { Error } {
+    if name.is_empty() {
+        fail Error.InvalidConfig { msg: "dynamic channel name must not be empty" }
+    }
+    if name == rdpedisp.CHANNEL_NAME || name == GRAPHICS_CHANNEL_NAME {
+        fail Error.InvalidConfig { msg: "dynamic channel '$name' is reserved" }
+    }
+    let _ = c.display_control.custom_registered.insert(name.clone())
+    c.display_control.enabled = true
+    c.add_channel(drdynvc.CHANNEL_NAME)
+}
+
+/// Enables dynamic display control (MS-RDPEDISP) over DRDYNVC.
+pub fn Client.enable_display_control(mut c: Client) {
+    c.display_control.enabled = true
+    c.add_channel(drdynvc.CHANNEL_NAME)
+}
+
+/// Enables the MS-RDPEGFX graphics pipeline and automatically enables DRDYNVC.
+pub fn Client.enable_graphics(mut c: Client) {
+    let slot = std.mem.replace(mut c.graphics, .None)
+    match move slot {
+        .Some(g) => {
+            g.enabled = true
+            c.graphics = .Some(g)
+        }
+        .None => {
+            c.graphics = .Some(GraphicsState {
+                enabled: true,
+                zgfx: codec_zgfx.Decompressor.new(),
+                out_buf: std.bytes.Bytes.new(),
+                buf_pool: [],
+            })
+        }
+    }
+    c.display_control.enabled = true
+    c.add_channel(drdynvc.CHANNEL_NAME)
+}
+
+/// Rebuilds the MCS channel ID -> static channel name lookup table and cached `rdpsnd_ch`.
+pub fn Client.rebuild_static_by_id(mut c: Client) {
+    c.static_by_id = Map.new()
+    c.rdpsnd_ch = c.channel_id_map.get_cloned(audio.CHANNEL_RDPSND) ?? 0
+    c.channel_id_map.for_each { name, id =>
+        if name != "global" && name != "user" {
+            if c.static_channels.contains(name) {
+                c.static_by_id.insert(id, name.clone())
+            }
+        }
+    }
+}
+
+priv fn lookup_static_channel_name(mut c: Client, channel_id: u16) -> Option<str> {
+    if c.static_channels.len() > 0 && c.static_by_id.len() == 0 {
+        c.rebuild_static_by_id()
+    }
+    c.static_by_id.get_cloned(channel_id)
+}
+
+/// Sends a PDU on an open static virtual channel, chunking at `vc_chunk_size()`
+/// and setting `CHANNEL_FLAG_SHOW_PROTOCOL` for channels requiring it (e.g. `cliprdr`).
+pub fn Client.send_channel(mut c: Client, name: str, data: [u8])
+    needs { wire.Transport }
+    fails { Error } {
+    let .Some(ch_id) = c.channel_id_map.get_cloned(name) else {
+        fail Error.ChannelNotOpen { name: name.clone() }
+    }
+    if ch_id == 0 {
+        fail Error.ChannelNotOpen { name: name.clone() }
+    }
+    let chunk_len = c.vc_chunk_size()
+    let show: u32 = if pdu.shows_protocol(pdu.channel_options(name)) {
+        CHANNEL_FLAG_SHOW_PROTOCOL
+    } else {
+        0
+    }
+    c.send_svc_chunks(ch_id, data, chunk_len, show)?
+}
+
+priv fn Client.send_svc_chunks(
+    mut c: Client,
+    ch_id: u16,
+    data: [u8],
+    chunk_len: u64,
+    base_flags: u32,
+) needs { wire.Transport } fails { Error } {
+    if data.len() == 0 {
+        let flags = base_flags | CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST
+        c.send_svc_chunk(ch_id, 0, flags, b"", b"")?
+        return
+    }
+    let off: u64 = 0
+    while off < data.len() {
+        let rem = data.len() - off
+        let take = if rem < chunk_len { rem } else { chunk_len }
+        let end = off + take
+        let flags = base_flags
+        if off == 0 {
+            flags |= CHANNEL_FLAG_FIRST
+        }
+        if end == data.len() {
+            flags |= CHANNEL_FLAG_LAST
+        }
+        c.send_svc_chunk(ch_id, data.len().to_u32(), flags, b"", data[off..end])?
+        off = end
+    }
+}
+
+/// Processes raw bytes received on a static virtual channel ID.
+/// Returns `true` when the channel ID belongs to a registered static channel.
+pub fn Client.handle_static_channel_data(mut c: Client, channel_id: u16, data: [u8]) -> bool
+    needs { wire.Transport, std.Log }
+    fails { Error } {
+    let .Some(ch_name) = lookup_static_channel_name(mut c, channel_id) else {
+        return false
+    }
+    if data.len() < 8 {
+        fail Error.ChannelError { msg: "short virtual channel PDU" }
+    }
+    let raw_total = std.bytes.load_u32_le(data, 0).to_u64()
+    if raw_total > MAX_DYNAMIC_MESSAGE {
+        if c.static_channels.remove(ch_name) is .Some(st) {
+            st.buf = std.bytes.Bytes.new()
+            st.total = 0
+            st.active = false
+            c.static_channels.insert(ch_name.clone(), st)
+        }
+        fail Error.ChannelError { msg: "channel $ch_name: PDU length $raw_total exceeds limit" }
+    }
+    let flags = std.bytes.load_u32_le(data, 4)
+    let cf = ((flags >> 16) & 0xFF).to_u8()
+    let raw_chunk = data[8..data.len()]
+    let decomp_chunk: Vec<u8> = []
+    let has_decomp = false
+    if cf != 0 {
+        decomp_chunk = match (try c.channel_bulk.decompress(raw_chunk, cf)) {
+            .Ok(v) => v
+            .Err(err) => fail Error.Mppc(err)
+        }
+        has_decomp = true
+    }
+    let chunk: [u8] = if has_decomp { decomp_chunk.view_of() } else { raw_chunk }
+
+    let .Some(st) = c.static_channels.remove(ch_name) else {
+        return false
+    }
+
+    let first = (flags & CHANNEL_FLAG_FIRST) != 0
+    let last = (flags & CHANNEL_FLAG_LAST) != 0
+
+    if first && last {
+        st.buf.clear()
+        st.total = 0
+        st.active = false
+        c.static_channels.insert(ch_name.clone(), st)
+        if chunk.len() < raw_total {
+            fail Error.ChannelError {
+                msg: "channel $ch_name: truncated PDU (got ${chunk.len()}, want $raw_total)",
+            }
+        }
+        let pdu_bytes = chunk[0..raw_total]
+        if ch_name == drdynvc.CHANNEL_NAME {
+            if (try c.handle_drdynvc(pdu_bytes)) is .Err(err) {
+                std.Log.debug("DRDYNVC: ${err.message()}")
+            }
+        } else {
+            push_event(mut c, .StaticChannelData {
+                name: ch_name,
+                data: copy_slice_vec(pdu_bytes),
+            })
+        }
+        return true
+    }
+
+    if first {
+        st.total = raw_total
+        st.active = true
+        let init_cap = if raw_total < MAX_CHANNEL_BUF_RETAIN { raw_total } else { MAX_CHANNEL_BUF_RETAIN }
+        st.buf.clear()
+        st.buf.reserve(init_cap)
+    } else if !st.active {
+        c.static_channels.insert(ch_name.clone(), st)
+        std.Log.debug("Virtual channel $ch_name: ignoring orphan chunk (flags=$flags)")
+        return true
+    }
+
+    let buf_limit = if st.total > 0 {
+        let with_pad = st.total + MAX_CHANNEL_CHUNK_PADDING
+        if with_pad < MAX_DYNAMIC_MESSAGE { with_pad } else { MAX_DYNAMIC_MESSAGE }
+    } else {
+        MAX_DYNAMIC_MESSAGE
+    }
+    if chunk.len() > buf_limit - st.buf.len() {
+        st.buf = std.bytes.Bytes.new()
+        st.total = 0
+        st.active = false
+        c.static_channels.insert(ch_name.clone(), st)
+        fail Error.ChannelError {
+            msg: "channel $ch_name: reassembled PDU exceeds limit $buf_limit bytes",
+        }
+    }
+    if chunk.len() > 0 {
+        st.buf.push_bytes(chunk)
+    }
+
+    if last {
+        if st.buf.len() < st.total {
+            let got = st.buf.len()
+            let want = st.total
+            if st.buf.cap() > MAX_CHANNEL_BUF_RETAIN {
+                st.buf = std.bytes.Bytes.new()
+            } else {
+                st.buf.clear()
+            }
+            st.total = 0
+            st.active = false
+            c.static_channels.insert(ch_name.clone(), st)
+            fail Error.ChannelError {
+                msg: "channel $ch_name: truncated reassembled PDU (got $got, want $want)",
+            }
+        }
+        let completed = copy_slice_vec(st.buf.view_range(0, st.total))
+        if st.buf.cap() > MAX_CHANNEL_BUF_RETAIN {
+            st.buf = std.bytes.Bytes.new()
+        } else {
+            st.buf.clear()
+        }
+        st.total = 0
+        st.active = false
+        c.static_channels.insert(ch_name.clone(), st)
+        if ch_name == drdynvc.CHANNEL_NAME {
+            if (try c.handle_drdynvc(completed)) is .Err(err) {
+                std.Log.debug("DRDYNVC: ${err.message()}")
+            }
+        } else {
+            push_event(mut c, .StaticChannelData {
+                name: ch_name,
+                data: completed,
+            })
+        }
+        return true
+    }
+
+    c.static_channels.insert(ch_name, st)
+    true
+}
+
+// DRDYNVC dynamic virtual channels (MS-RDPEDYC), MS-RDPEDISP, and MS-RDPEGFX.
+
+/// Initializes DRDYNVC state with its negotiated static virtual channel ID.
+pub fn Client.init_display_control(mut c: Client, drdynvc_channel_id: u16) {
+    c.display_control.enabled = true
+    c.display_control.drdynvc_channel_id = drdynvc_channel_id
+    c.display_control.ready = false
+}
+
+/// Processes a reassembled DRDYNVC PDU payload.
+pub fn Client.handle_drdynvc(mut c: Client, data: [u8])
+    needs { wire.Transport, std.Log }
+    fails { Error } {
+    if data.len() == 0 {
+        fail Error.Drdynvc(drdynvc.Error.TooShort)
+    }
+    let (hdr, remaining) = match (try drdynvc.parse_pdu(data)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Drdynvc(err)
+    }
+    let cmd = hdr.cmd
+    if cmd == drdynvc.CMD_CAPS {
+        c.handle_drdynvc_caps(data)?
+    } else if cmd == drdynvc.CMD_CREATE {
+        c.handle_drdynvc_create(hdr.cb_ch_id, remaining)?
+    } else if cmd == drdynvc.CMD_DATA {
+        c.handle_drdynvc_data(hdr.cb_ch_id, remaining, false, hdr.sp)?
+    } else if cmd == drdynvc.CMD_DATA_FIRST {
+        c.handle_drdynvc_data(hdr.cb_ch_id, remaining, true, hdr.sp)?
+    } else if cmd == drdynvc.CMD_CLOSE {
+        c.handle_drdynvc_close(hdr.cb_ch_id, remaining)?
+    }
+}
+
+priv fn Client.handle_drdynvc_caps(mut c: Client, data: [u8])
+    needs { wire.Transport }
+    fails { Error } {
+    let caps = match (try drdynvc.parse_caps(data)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Drdynvc(err)
+    }
+    if caps.version < drdynvc.CAPS_VERSION_2 {
+        fail Error.DisplayControl {
+            msg: "unsupported DRDYNVC version ${caps.version} (need >= 2)",
+        }
+    }
+    let ver = if caps.version > drdynvc.CAPS_VERSION_2 {
+        drdynvc.CAPS_VERSION_2
+    } else {
+        caps.version
+    }
+    let resp = drdynvc.CapsPdu { version: ver }.encode()
+    c.send_drdynvc(resp)?
+}
+
+priv fn Client.evict_dynamic_channel_id(mut c: Client, channel_id: u32) {
+    if c.display_control.disp_channel_id == channel_id {
+        c.display_control.disp_channel_id = 0
+        c.display_control.ready = false
+        c.display_control.caps = .None
+        c.display_control.has_pending = false
+    }
+    if c.display_control.gfx_channel_id == channel_id {
+        c.display_control.gfx_channel_id = 0
+        c.display_control.gfx_active = false
+        c.display_control.gfx_total = 0
+        c.display_control.gfx_reasm.clear()
+    }
+    if c.display_control.custom_by_id.remove(channel_id) is .Some(prev_name) {
+        if c.display_control.custom_by_name.get_cloned(prev_name) is .Some(bound) && bound == channel_id {
+            let _ = c.display_control.custom_by_name.remove(prev_name)
+        }
+    }
+    let _ = c.display_control.partial.remove(channel_id)
+}
+
+priv fn Client.handle_drdynvc_create(mut c: Client, cb_ch_id: u8, data: [u8])
+    needs { wire.Transport }
+    fails { Error } {
+    let req = match (try drdynvc.parse_create_request(cb_ch_id, data)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Drdynvc(err)
+    }
+    let ch_id = req.channel_id
+    let name = req.channel_name
+    let status = drdynvc.CREATE_RESULT_NO_LISTENER
+    let emit_gfx_opened = false
+    let emit_custom_opened = false
+
+    if ch_id != 0 {
+        if name == rdpedisp.CHANNEL_NAME {
+            status = drdynvc.CREATE_RESULT_OK
+            c.evict_dynamic_channel_id(ch_id)
+            c.display_control.disp_channel_id = ch_id
+        } else if name == GRAPHICS_CHANNEL_NAME && c.graphics.is_some() {
+            status = drdynvc.CREATE_RESULT_OK
+            c.evict_dynamic_channel_id(ch_id)
+            c.display_control.gfx_channel_id = ch_id
+            let need_reset = c.display_control.gfx_opened_once
+            c.display_control.gfx_opened_once = true
+            c.display_control.gfx_active = false
+            c.display_control.gfx_total = 0
+            c.display_control.gfx_reasm.clear()
+            if need_reset {
+                c.reset_graphics()
+            }
+            emit_gfx_opened = true
+        } else if c.display_control.custom_registered.contains(name) {
+            status = drdynvc.CREATE_RESULT_OK
+            c.evict_dynamic_channel_id(ch_id)
+            if c.display_control.custom_by_name.remove(name) is .Some(old_id) {
+                if old_id != ch_id {
+                    let _ = c.display_control.custom_by_id.remove(old_id)
+                    let _ = c.display_control.partial.remove(old_id)
+                }
+            }
+            c.display_control.custom_by_id.insert(ch_id, name.clone())
+            c.display_control.custom_by_name.insert(name.clone(), ch_id)
+            emit_custom_opened = true
+        }
+    }
+
+    let resp = drdynvc.CreateResponsePdu {
+        channel_id: ch_id,
+        creation_code: status,
+    }.encode(cb_ch_id)
+    c.send_drdynvc(resp)?
+
+    if emit_gfx_opened {
+        push_event(mut c, .GraphicsOpened)
+    }
+    if emit_custom_opened {
+        push_event(mut c, .DynamicChannelOpened { name, channel_id: ch_id })
+    }
+}
+
+priv fn Client.handle_drdynvc_data(
+    mut c: Client,
+    cb_ch_id: u8,
+    data: [u8],
+    first: bool,
+    len_sel: u8,
+) needs { wire.Transport, std.Log } fails { Error } {
+    let (ch_id, remaining) = match (try drdynvc.read_channel_id(data, cb_ch_id)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Drdynvc(err)
+    }
+    if ch_id == 0 {
+        return
+    }
+
+    // Fast path for the high-frequency MS-RDPEGFX graphics pipeline channel.
+    if ch_id == c.display_control.gfx_channel_id && c.graphics.is_some() {
+        c.handle_gfx_drdynvc_data(remaining, first, len_sel)?
+        return
+    }
+
+    let is_disp = ch_id == c.display_control.disp_channel_id
+    let custom_name = c.display_control.custom_by_id.get_cloned(ch_id)
+    if !is_disp && custom_name.is_none() {
+        return
+    }
+
+    let .Some(msg) = c.reassemble_partial(ch_id, remaining, first, len_sel)? else {
+        return
+    }
+
+    if custom_name is .Some(cname) {
+        push_event(mut c, .DynamicChannelData {
+            name: cname,
+            channel_id: ch_id,
+            data: msg,
+        })
+        return
+    }
+
+    if msg.len() < 4 {
+        fail Error.DisplayControl { msg: "display control data too short" }
+    }
+    let pdu_type = match (try rdpedisp.parse_pdu_type(msg)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.DisplayControl { msg: std.text.show(err) }
+    }
+    if pdu_type == rdpedisp.PDU_TYPE_CAPS {
+        let caps = match (try rdpedisp.parse_caps(msg)) {
+            .Ok(v) => v
+            .Err(err) => fail Error.DisplayControl { msg: std.text.show(err) }
+        }
+        c.display_control.caps = .Some(caps)
+        c.display_control.ready = true
+        push_event(mut c, .DisplayControlReady)
+        if c.display_control.has_pending {
+            let w = c.display_control.pending_width
+            let h = c.display_control.pending_height
+            c.display_control.has_pending = false
+            c.request_resize(w.to_u64(), h.to_u64())?
+        }
+    }
+}
+
+priv fn Client.handle_gfx_drdynvc_data(
+    mut c: Client,
+    remaining: [u8],
+    first: bool,
+    len_sel: u8,
+) needs { std.Log } fails { Error } {
+    if first {
+        let (total, payload) = match (try drdynvc.read_length(remaining, len_sel)) {
+            .Ok(v) => v
+            .Err(err) => fail Error.Drdynvc(err)
+        }
+        if total > payload.len() {
+            if total > MAX_DYNAMIC_MESSAGE {
+                c.display_control.gfx_active = false
+                c.display_control.gfx_total = 0
+                c.display_control.gfx_reasm = std.bytes.Bytes.new()
+                fail Error.Drdynvc(drdynvc.Error.MessageTooLarge {
+                    size: total,
+                    limit: MAX_DYNAMIC_MESSAGE,
+                })
+            }
+            let init_cap = if total < 2_097_152 { total } else { 2_097_152 }
+            let cap = if init_cap < payload.len() { payload.len() } else { init_cap }
+            c.display_control.gfx_reasm.clear()
+            c.display_control.gfx_reasm.reserve(cap)
+            if payload.len() > 0 {
+                c.display_control.gfx_reasm.push_bytes(payload)
+            }
+            c.display_control.gfx_total = total
+            c.display_control.gfx_active = true
+            return
+        }
+        c.display_control.gfx_active = false
+        c.display_control.gfx_total = 0
+        c.handle_graphics_data(payload[0..total])?
+        return
+    }
+
+    if c.display_control.gfx_active {
+        if remaining.len() > MAX_DYNAMIC_MESSAGE - c.display_control.gfx_reasm.len() {
+            c.display_control.gfx_active = false
+            c.display_control.gfx_total = 0
+            c.display_control.gfx_reasm = std.bytes.Bytes.new()
+            fail Error.Drdynvc(drdynvc.Error.MessageTooLarge {
+                size: MAX_DYNAMIC_MESSAGE + 1,
+                limit: MAX_DYNAMIC_MESSAGE,
+            })
+        }
+        if remaining.len() > 0 {
+            c.display_control.gfx_reasm.push_bytes(remaining)
+        }
+        if c.display_control.gfx_reasm.len() < c.display_control.gfx_total {
+            return
+        }
+        c.display_control.gfx_active = false
+        let total = c.display_control.gfx_total
+        c.display_control.gfx_total = 0
+        let msg = copy_slice_vec(c.display_control.gfx_reasm.view_range(0, total))
+        if c.display_control.gfx_reasm.cap() > MAX_GRAPHICS_BUF_RETAIN {
+            c.display_control.gfx_reasm = std.bytes.Bytes.new()
+        } else {
+            c.display_control.gfx_reasm.clear()
+        }
+        c.handle_graphics_data(msg)?
+        return
+    }
+
+    c.handle_graphics_data(remaining)?
+}
+
+priv fn Client.reassemble_partial(
+    mut c: Client,
+    ch_id: u32,
+    remaining: [u8],
+    first: bool,
+    len_sel: u8,
+) -> Option<Vec<u8>> fails { Error } {
+    if first {
+        let (total, payload) = match (try drdynvc.read_length(remaining, len_sel)) {
+            .Ok(v) => v
+            .Err(err) => fail Error.Drdynvc(err)
+        }
+        if total > payload.len() {
+            if total > MAX_DYNAMIC_MESSAGE {
+                let _ = c.display_control.partial.remove(ch_id)
+                fail Error.Drdynvc(drdynvc.Error.MessageTooLarge {
+                    size: total,
+                    limit: MAX_DYNAMIC_MESSAGE,
+                })
+            }
+            if !c.display_control.partial.contains(ch_id)
+                && c.display_control.partial.len() >= drdynvc.MAX_PARTIAL_MESSAGES {
+                fail Error.Drdynvc(drdynvc.Error.TooManyPartialMessages {
+                    count: c.display_control.partial.len(),
+                    limit: drdynvc.MAX_PARTIAL_MESSAGES,
+                })
+            }
+            let init_cap = if total < 65536 { total } else { 65536 }
+            let cap = if init_cap < payload.len() { payload.len() } else { init_cap }
+            let buf = std.bytes.Bytes.with_capacity(cap)
+            if payload.len() > 0 {
+                buf.push_bytes(payload)
+            }
+            c.display_control.partial.insert(ch_id, PartialDynamicMessage { buf, total })
+            return .None
+        }
+        let _ = c.display_control.partial.remove(ch_id)
+        return .Some(copy_slice_vec(payload[0..total]))
+    }
+
+    if !c.display_control.partial.contains(ch_id) {
+        return .Some(copy_slice_vec(remaining))
+    }
+    let .Some(p) = c.display_control.partial.remove(ch_id) else {
+        return .Some(copy_slice_vec(remaining))
+    }
+    if remaining.len() > MAX_DYNAMIC_MESSAGE - p.buf.len() {
+        fail Error.Drdynvc(drdynvc.Error.MessageTooLarge {
+            size: MAX_DYNAMIC_MESSAGE + 1,
+            limit: MAX_DYNAMIC_MESSAGE,
+        })
+    }
+    if remaining.len() > 0 {
+        p.buf.push_bytes(remaining)
+    }
+    if p.buf.len() < p.total {
+        c.display_control.partial.insert(ch_id, p)
+        return .None
+    }
+    p.buf.truncate(p.total)
+    .Some(std.bytes.Bytes.into_vec(move p.buf))
+}
+
+priv fn Client.handle_drdynvc_close(mut c: Client, cb_ch_id: u8, data: [u8]) fails { Error } {
+    let (ch_id, _) = match (try drdynvc.read_channel_id(data, cb_ch_id)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Drdynvc(err)
+    }
+    let emit_gfx_closed = false
+    if ch_id == c.display_control.disp_channel_id {
+        c.display_control.ready = false
+        c.display_control.disp_channel_id = 0
+        c.display_control.caps = .None
+        c.display_control.has_pending = false
+    }
+    if ch_id == c.display_control.gfx_channel_id {
+        c.display_control.gfx_channel_id = 0
+        c.display_control.gfx_active = false
+        c.display_control.gfx_total = 0
+        c.display_control.gfx_reasm = std.bytes.Bytes.new()
+        emit_gfx_closed = true
+    }
+    let custom_name = c.display_control.custom_by_id.remove(ch_id)
+    if custom_name is .Some(cname) {
+        if c.display_control.custom_by_name.get_cloned(cname) is .Some(bound) && bound == ch_id {
+            let _ = c.display_control.custom_by_name.remove(cname)
+        }
+        push_event(mut c, .DynamicChannelClosed { name: cname, channel_id: ch_id })
+    }
+    let _ = c.display_control.partial.remove(ch_id)
+    if emit_gfx_closed {
+        push_event(mut c, .GraphicsClosed)
+    }
+}
+
+/// Requests a dynamic desktop resize over MS-RDPEDISP (queues if caps not yet received).
+pub fn Client.request_resize(mut c: Client, width: u64, height: u64)
+    needs { wire.Transport }
+    fails { Error } {
+    if width == 0 || height == 0 || width > std.u32.MAX.to_u64() || height > std.u32.MAX.to_u64() {
+        fail Error.DisplayControl {
+            msg: "invalid resize dimensions ${width}x${height}: width and height must be positive",
+        }
+    }
+    if !c.display_control.enabled {
+        fail Error.DisplayControl { msg: "display control not enabled" }
+    }
+    if !c.display_control.ready {
+        c.display_control.pending_width = width.to_u32()
+        c.display_control.pending_height = height.to_u32()
+        c.display_control.has_pending = true
+        return
+    }
+    if c.display_control.caps is .Some(caps) {
+        if caps.max_monitor_area_size > 0 && width * height > caps.max_monitor_area_size.to_u64() {
+            fail Error.DisplayControl {
+                msg: "requested resolution ${width}x${height} exceeds server max area ${caps.max_monitor_area_size}",
+            }
+        }
+    }
+    let layout = rdpedisp.MonitorLayoutPdu.single(width.to_u32(), height.to_u32())
+    if layout.monitors.len() > 0 {
+        let (ds, dv) = resolve_scale(c.config.desktop_scale, c.config.device_scale)
+        layout.monitors[0].desktop_scale_factor = ds
+        layout.monitors[0].device_scale_factor = dv
+    }
+    let data_pdu = drdynvc.DataPdu {
+        channel_id: c.display_control.disp_channel_id,
+        data: layout.encode(),
+    }.encode()
+    c.send_drdynvc(data_pdu)?
+}
+
+/// Sends a message on an open custom DRDYNVC dynamic virtual channel, fragmenting
+/// when larger than the negotiated static virtual channel chunk size.
+pub fn Client.send_dynamic_channel(mut c: Client, name: str, data: [u8])
+    needs { wire.Transport }
+    fails { Error } {
+    if !c.display_control.enabled {
+        fail Error.ChannelNotOpen { name: name.clone() }
+    }
+    let .Some(ch_id) = c.display_control.custom_by_name.get_cloned(name) else {
+        fail Error.ChannelNotOpen { name: name.clone() }
+    }
+    if ch_id == 0 {
+        fail Error.ChannelNotOpen { name: name.clone() }
+    }
+    c.send_dynamic_raw(ch_id, data)?
+}
+
+/// Sends uncompressed RDPGFX PDUs on the open graphics pipeline dynamic channel.
+pub fn Client.send_graphics(mut c: Client, pdus: [u8])
+    needs { wire.Transport }
+    fails { Error } {
+    if c.graphics.is_none() {
+        fail Error.ChannelNotOpen { name: GRAPHICS_CHANNEL_NAME }
+    }
+    let ch_id = c.display_control.gfx_channel_id
+    if ch_id == 0 {
+        fail Error.ChannelNotOpen { name: GRAPHICS_CHANNEL_NAME }
+    }
+    c.send_dynamic_raw(ch_id, pdus)?
+}
+
+priv fn Client.send_drdynvc(mut c: Client, data: [u8])
+    needs { wire.Transport }
+    fails { Error } {
+    let ch_id = c.display_control.drdynvc_channel_id
+    if ch_id == 0 {
+        fail Error.DisplayControl { msg: "DRDYNVC channel not initialized" }
+    }
+    c.send_svc_chunks(ch_id, data, c.vc_chunk_size(), 0)?
+}
+
+priv fn Client.send_dynamic_raw(mut c: Client, dyn_ch_id: u32, data: [u8])
+    needs { wire.Transport }
+    fails { Error } {
+    if dyn_ch_id == 0 {
+        fail Error.ChannelError { msg: "the channel isn't open" }
+    }
+    let drd_ch = c.display_control.drdynvc_channel_id
+    if drd_ch == 0 {
+        fail Error.DisplayControl { msg: "DRDYNVC channel not initialized" }
+    }
+    let room = c.vc_chunk_size() - 8
+    let hdr_buf = std.bytes.Bytes.with_capacity(10)
+    if data.len() <= room {
+        let _ = drdynvc.encode_data_header(dyn_ch_id, mut hdr_buf)
+        let total = (hdr_buf.len() + data.len()).to_u32()
+        c.send_svc_chunk(drd_ch, total, CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, hdr_buf.view_of(), data)?
+        return
+    }
+    let off: u64 = 0
+    let first = true
+    while off < data.len() {
+        hdr_buf.clear()
+        let hn = if first {
+            drdynvc.encode_data_first_header(dyn_ch_id, data.len().to_u32(), mut hdr_buf)
+        } else {
+            drdynvc.encode_data_header(dyn_ch_id, mut hdr_buf)
+        }
+        let rem = data.len() - off
+        let cap = room - hn
+        let take = if rem < cap { rem } else { cap }
+        let total = (hn + take).to_u32()
+        c.send_svc_chunk(
+            drd_ch,
+            total,
+            CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST,
+            hdr_buf.view_of(),
+            data[off..(off + take)],
+        )?
+        off += take
+        first = false
+    }
+}
+
+/// Resets ZGFX history in place when the server reopens the EGFX channel.
+pub fn Client.reset_graphics(mut c: Client) {
+    let slot = std.mem.replace(mut c.graphics, .None)
+    if move slot is .Some(g) {
+        g.zgfx.reset()
+        g.out_buf.clear()
+        c.graphics = .Some(g)
+    }
+}
+
+/// Returns a recycled graphics output buffer back to the client's bounded pool.
+/// Buffers with capacity 0 or above 4 MiB are dropped immediately.
+pub fn Client.recycle_graphics_buf(mut c: Client, move buf: Vec<u8>) {
+    if buf.cap() == 0 || buf.cap() > MAX_GRAPHICS_BUF_RETAIN {
+        return
+    }
+    let slot = std.mem.replace(mut c.graphics, .None)
+    if move slot is .Some(g) {
+        if g.buf_pool.len() < MAX_GFX_POOL_LEN {
+            buf.clear()
+            g.buf_pool.push(buf)
+        }
+        c.graphics = .Some(g)
+    }
+}
+
+/// Decompresses one `RDP_SEGMENTED_DATA` EGFX message using ZGFX and emits `Event.GraphicsData`.
+pub fn Client.handle_graphics_data(mut c: Client, data: [u8])
+    needs { std.Log }
+    fails { Error } {
+    let slot = std.mem.replace(mut c.graphics, .None)
+    let .Some(g) = slot else {
+        return
+    }
+    let out = match (try g.buf_pool.pop()) {
+        .Ok(reused) => std.bytes.Bytes.from_vec(move reused)
+        .Err(_) => std.bytes.Bytes.new()
+    }
+    out.clear()
+    let res = try g.zgfx.decompress_into(data, mut out)
+    c.graphics = .Some(g)
+    match res {
+        .Ok(_) => {
+            if out.len() == 0 {
+                let empty = std.bytes.Bytes.into_vec(move out)
+                c.recycle_graphics_buf(move empty)
+                return
+            }
+            push_event(mut c, .GraphicsData(std.bytes.Bytes.into_vec(move out)))
+        }
+        .Err(err) => {
+            let dead = std.bytes.Bytes.into_vec(move out)
+            c.recycle_graphics_buf(move dead)
+            std.Log.warn("Graphics pipeline: ${data.len()} bytes: ${std.text.show(err)}")
+            fail Error.Zgfx(err)
+        }
+    }
+}

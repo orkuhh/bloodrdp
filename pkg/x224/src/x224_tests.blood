@@ -1,0 +1,119 @@
+namespace x224
+
+test "connection request serialize bounds" {
+    let raw = encode_connection_request(ConnectionRequestHeader {}, b"hello")?
+    assert raw.len() == 7 + 5
+    assert raw[0] == 6 + 5
+    assert raw[1] == TPDU_CONNECTION_REQUEST
+    assert raw[7..12].eq(b"hello")
+
+    // Oversized user data (6 + 249 = 255 > 0xFE) must fail without sending.
+    let big = std.bytes.Bytes.zeroed(249)
+    assert (try encode_connection_request(ConnectionRequestHeader {}, big)) is .Err(.InvalidNegotiation { user_data_len: 249 })
+
+    let pipe = Shared.new_mutex(wire.MemPipe.new())
+    defer Shared.release_mutex(move pipe)
+    let p = Protocol.new()
+    provide { wire.Transport.Memory(pipe.share()) } {
+        assert (try p.connect(big)) is .Err(.InvalidNegotiation { user_data_len: 249 })
+    }
+    let sent_len = Shared.with_mutex(pipe) { m => m.tx_view().len() }
+    assert sent_len == 0
+}
+
+test "connection confirm decode validates LI and code" {
+    let valid_lis: [u8; 4] = [6, 14, 20, 0xFE]
+    for li in valid_lis {
+        let pkt = std.bytes.Bytes.zeroed(li.to_u64() + 1)
+        pkt.set(0, li)
+        pkt.set(1, TPDU_CONNECTION_CONFIRM)
+        let (cc, off) = decode_connection_confirm(pkt)?
+        assert cc.li == li && cc.cc_cdt == TPDU_CONNECTION_CONFIRM && off == 7
+    }
+
+    let bad_lis: [u8; 3] = [0, 5, 0xFF]
+    for bad_li in bad_lis {
+        let pkt: [u8; 7] = [bad_li, TPDU_CONNECTION_CONFIRM, 0, 0, 0, 0, 0]
+        let res = try decode_connection_confirm(pkt)
+        assert res is .Err(.SmallConnectionConfirmLength { length }) && length == bad_li
+    }
+
+    assert (try decode_connection_confirm([6, TPDU_CONNECTION_REQUEST, 0, 0, 0, 0, 0])) is .Err(.WrongConnectionConfirmCode { got: 0xE0 })
+}
+
+test "data header validation and protocol send/receive" {
+    let (dh, off) = decode_data_header([0x02, 0xF0, 0x80])?
+    assert dh.li == 0x02 && dh.dt_roa == 0xF0 && dh.nr_eot == 0x80 && off == 3
+
+    assert (try decode_data_header([0x03, 0xF0, 0x80])) is .Err(.WrongDataLength { got: 0x03 })
+    assert (try decode_data_header([0x02, 0xE0, 0x80])) is .Err(.InvalidTpduCode { got: 0xE0 })
+    assert (try decode_data_header([0x02, 0xF0])) is .Err(.ShortPacket { got: 2, need: 3 })
+
+    let pipe = Shared.new_mutex(wire.MemPipe.new())
+    defer Shared.release_mutex(move pipe)
+    let p = Protocol.new()
+    let r = wire.ByteBufReader.new()
+
+    provide { wire.Transport.Memory(pipe.share()) } {
+        // Test receive_bytes rejects bad DT/ROA.
+        let bad_frame = std.bytes.Bytes.new()
+        tpkt.encode_into([0x02, 0xE0, 0x80, 0x01], mut bad_frame)?
+        Shared.with_mutex(pipe) { mut m => m.push_rx(bad_frame) }
+        assert (try p.receive_bytes()) is .Err(.InvalidTpduCode { got: 0xE0 })
+
+        // Test send + receive_bytes + receive_bytes_with_reader round-trip.
+        p.send([0xAA, 0xBB])?
+        let sent = Shared.with_mutex(pipe) { mut m => m.take_tx() }
+        assert sent.view_of().eq([0x03, 0x00, 0x00, 0x09, 0x02, 0xF0, 0x80, 0xAA, 0xBB])
+
+        Shared.with_mutex(pipe) { mut m => m.push_rx(sent) }
+        assert p.receive_bytes()?.eq([0xAA, 0xBB])
+
+        Shared.with_mutex(pipe) { mut m => m.push_rx(sent) }
+        assert p.receive_bytes_with_reader(mut r)?.eq([0xAA, 0xBB])
+
+        // Test send_chunks with header > 8 bytes uses direct tx_buf path.
+        let long_hdr: [u8; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        p.send_chunks(long_hdr, [0xEE])?
+        let sent_long = Shared.with_mutex(pipe) { mut m => m.take_tx() }
+        assert sent_long.len() == 4 + 3 + 10 + 1
+        assert sent_long[7..17].eq(long_hdr) && sent_long[17] == 0xEE
+    }
+}
+
+test "connect and connect_with_reader return trailing neg response" {
+    let pipe = Shared.new_mutex(wire.MemPipe.new())
+    defer Shared.release_mutex(move pipe)
+    let p = Protocol.new()
+    let r = wire.ByteBufReader.new()
+
+    // Build a CC response carrying an 8-byte RDP_NEG_RSP payload.
+    let cc_tpdu: [u8; 15] = [14, 0xD0, 0, 0, 0x12, 0x34, 0, 0x02, 0x00, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00]
+    let cc_frame = std.bytes.Bytes.new()
+    tpkt.encode_into(cc_tpdu, mut cc_frame)?
+
+    provide { wire.Transport.Memory(pipe.share()) } {
+        Shared.with_mutex(pipe) { mut m => m.push_rx(cc_frame) }
+        let neg = p.connect(b"\x01\x00\x08\x00")?
+        assert neg.view_of().eq(cc_tpdu[7..15])
+        let cr_sent = Shared.with_mutex(pipe) { mut m => m.take_tx() }
+        assert cr_sent[4] == 10 && cr_sent[5] == TPDU_CONNECTION_REQUEST
+
+        Shared.with_mutex(pipe) { mut m => m.push_rx(cc_frame) }
+        let neg2 = p.connect_with_reader(mut r, b"\x01\x00\x08\x00")?
+        assert neg2.view_of().eq(cc_tpdu[7..15])
+    }
+}
+
+test "send_fixed_headers enforces bounds" {
+    let pipe = Shared.new_mutex(wire.MemPipe.new())
+    defer Shared.release_mutex(move pipe)
+    let p = Protocol.new()
+    let too_mcs: [u8; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let too_extra = std.bytes.Bytes.zeroed(19)
+
+    provide { wire.Transport.Memory(pipe.share()) } {
+        assert (try p.send_fixed_headers(too_mcs, b"", b"")) is .Err(.InvalidHeaderLengths { mcs_len: 9, extra_len: 0 })
+        assert (try p.send_fixed_headers(b"", too_extra, b"")) is .Err(.InvalidHeaderLengths { mcs_len: 0, extra_len: 19 })
+    }
+}

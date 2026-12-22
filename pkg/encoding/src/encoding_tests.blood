@@ -1,0 +1,220 @@
+namespace encoding
+
+priv fn check_ber_int_case(val: i64, want: [u8]) fails { Error } {
+    let buf = std.bytes.Bytes.new()
+    ber_write_integer_into(val, mut buf)
+    assert buf.view_of().eq(want)
+    let r = std.bytes.Reader.new(buf.view_of())
+    let got = ber_read_integer(mut r)?
+    assert got == val
+    assert r.remaining() == 0
+}
+
+test "ber integer two's complement round-trip" {
+    check_ber_int_case(0, [0x02, 0x01, 0x00])?
+    check_ber_int_case(127, [0x02, 0x01, 0x7F])?
+    check_ber_int_case(128, [0x02, 0x02, 0x00, 0x80])?
+    check_ber_int_case(-128, [0x02, 0x01, 0x80])?
+    check_ber_int_case(-1, [0x02, 0x01, 0xFF])?
+    check_ber_int_case(-129, [0x02, 0x02, 0xFF, 0x7F])?
+    check_ber_int_case(32767, [0x02, 0x02, 0x7F, 0xFF])?
+    check_ber_int_case(32768, [0x02, 0x03, 0x00, 0x80, 0x00])?
+    check_ber_int_case(65535, [0x02, 0x03, 0x00, 0xFF, 0xFF])?
+    check_ber_int_case(-32768, [0x02, 0x02, 0x80, 0x00])?
+    check_ber_int_case(-32769, [0x02, 0x03, 0xFF, 0x7F, 0xFF])?
+    check_ber_int_case(0x7FFFFFFF, [0x02, 0x04, 0x7F, 0xFF, 0xFF, 0xFF])?
+    check_ber_int_case(-0x80000000, [0x02, 0x04, 0x80, 0x00, 0x00, 0x00])?
+}
+
+test "ber read and write other primitives and error cases" {
+    let buf = std.bytes.Bytes.new()
+    ber_write_integer16_into(0x1234, mut buf)
+    let r16 = std.bytes.Reader.new(buf.view_of())
+    assert ber_read_integer16(mut r16)? == 0x1234
+
+    // Truncated and invalid BER inputs must fail cleanly.
+    let r_enum = std.bytes.Reader.new([TAG_ENUMERATED, 0x01])
+    assert (try ber_read_enumerated(mut r_enum)) is .Err(.UnexpectedEof)
+
+    let r_int_trunc = std.bytes.Reader.new([TAG_INTEGER, 0x02, 0x01])
+    assert (try ber_read_integer(mut r_int_trunc)) is .Err(.UnexpectedEof)
+
+    let r_int_zero = std.bytes.Reader.new([TAG_INTEGER, 0x00])
+    assert (try ber_read_integer(mut r_int_zero)) is .Err(.InvalidIntegerSize { size: 0 })
+
+    let r_int16 = std.bytes.Reader.new([TAG_INTEGER, 0x02, 0x01])
+    assert (try ber_read_integer16(mut r_int16)) is .Err(.UnexpectedEof)
+
+    let r_app = std.bytes.Reader.new([0x00, 0x65])
+    assert (try ber_read_application_tag(mut r_app)) is .Err(.InvalidApplicationTag { got: 0x00 })
+
+    let r_len = std.bytes.Reader.new([0x83, 0x01, 0x02, 0x03])
+    assert (try ber_read_length(mut r_len)) is .Err(.UnsupportedBerLength { size: 3 })
+
+    let out = std.bytes.Bytes.new()
+    assert (try ber_write_length_into(0x10000, mut out)) is .Err(.LengthOverflow { value: 0x10000 })
+
+    buf.clear()
+    ber_write_application_tag_into(101, 200, mut buf)?
+    let rapp = std.bytes.Reader.new(buf.view_of())
+    assert ber_read_application_tag(mut rapp)? == 101
+    assert ber_read_length(mut rapp)? == 200
+
+    buf.clear()
+    ber_write_boolean_into(true, mut buf)
+    let rb = std.bytes.Reader.new(buf.view_of())
+    assert ber_read_universal_tag(TAG_BOOLEAN, false, mut rb)?
+    assert buf.view_of().eq([0x01, 0x01, 0xFF])
+
+    buf.clear()
+    ber_write_octet_string_into(b"hi", mut buf)?
+    assert buf.view_of().eq([0x04, 0x02, 'h', 'i'])
+
+    buf.clear()
+    ber_write_sequence_into(b"\x02\x01\x05", mut buf)?
+    assert buf.view_of().eq([0x30, 0x03, 0x02, 0x01, 0x05])
+}
+
+test "per read and write round-trips and error cases" {
+    let lens: [u16; 5] = [0, 1, 127, 128, 0x3FFF]
+    let buf = std.bytes.Bytes.new()
+    for want in lens {
+        buf.clear()
+        per_write_length_into(want, mut buf)
+        let r = std.bytes.Reader.new(buf.view_of())
+        assert per_read_length(mut r)? == want.to_u64()
+        assert r.remaining() == 0
+    }
+
+    let r_frag1 = std.bytes.Reader.new([0xC0])
+    assert (try per_read_length(mut r_frag1)) is .Err(.FragmentedPerLength)
+
+    let r_frag2 = std.bytes.Reader.new([0xC1, 0x00])
+    assert (try per_read_length(mut r_frag2)) is .Err(.FragmentedPerLength)
+
+    let r_empty1 = std.bytes.Reader.new(b"")
+    assert (try per_read_choice(mut r_empty1)) is .Err(.UnexpectedEof)
+
+    let r_empty2 = std.bytes.Reader.new(b"")
+    assert (try per_read_enumerates(mut r_empty2)) is .Err(.UnexpectedEof)
+
+    let r_empty3 = std.bytes.Reader.new(b"")
+    assert (try per_read_number_of_set(mut r_empty3)) is .Err(.UnexpectedEof)
+
+    let r_trunc_int = std.bytes.Reader.new([0x02, 0x01])
+    assert (try per_read_integer(mut r_trunc_int)) is .Err(.UnexpectedEof)
+
+    let ints: [u32; 6] = [0, 42, 255, 256, 65535, 65536]
+    for v in ints {
+        buf.clear()
+        per_write_integer_into(v, mut buf)
+        let r = std.bytes.Reader.new(buf.view_of())
+        assert per_read_integer(mut r)? == v
+        assert r.remaining() == 0
+    }
+
+    // Numeric string with len < min_value and non-digits must not underflow.
+    buf.clear()
+    per_write_numeric_string_into(b"1a!", 5, mut buf)
+    assert buf.view_of().eq([0x00, 0x10, 0x00])
+
+    // Octet stream with len < min_value writes length 0 + raw bytes.
+    buf.clear()
+    per_write_octet_stream_into(b"ab", 4, mut buf)
+    assert buf.view_of().eq([0x00, 'a', 'b'])
+
+    buf.clear()
+    per_write_octet_stream_into(b"McDn", 4, mut buf)
+    let ros = std.bytes.Reader.new(buf.view_of())
+    assert per_read_octet_stream(b"McDn", 4, mut ros)?
+    assert ros.remaining() == 0
+
+    // Padding with zero length is a no-op.
+    buf.clear()
+    per_write_padding_into(0, mut buf)
+    assert buf.len() == 0
+    per_write_padding_into(3, mut buf)
+    assert buf.view_of().eq([0, 0, 0])
+
+    // OID round-trip.
+    let oid: [u8; 6] = [0, 0, 20, 124, 0, 1]
+    buf.clear()
+    per_write_object_identifier_into(oid, mut buf)
+    let roid = std.bytes.Reader.new(buf.view_of())
+    assert per_read_object_identifier(oid, mut roid)?
+    assert roid.remaining() == 0
+
+    // Mismatched OID returns false without failing.
+    let bad_oid: [u8; 6] = [0, 0, 20, 124, 0, 2]
+    let rbad = std.bytes.Reader.new(buf.view_of())
+    assert !per_read_object_identifier(bad_oid, mut rbad)?
+
+    // Integer16 offset round-trip.
+    buf.clear()
+    per_write_integer16_into(1007, 1001, mut buf)
+    let ri = std.bytes.Reader.new(buf.view_of())
+    assert per_read_integer16(1001, mut ri)? == 1007
+}
+
+test "property ber and per round-trips" {
+    verify.property(verify.TrialOptions { trials: 200, name: "ber_integer_roundtrip" }) { mut t =>
+        let val = t.int_span(-0x7FFF_FFFF_FFFF, 0x7FFF_FFFF_FFFF)
+        let buf = std.bytes.Bytes.new()
+        ber_write_integer_into(val, mut buf)
+        let r = std.bytes.Reader.new(buf.view_of())
+        match (try ber_read_integer(mut r)) {
+            .Ok(got) => got == val && r.remaining() == 0,
+            .Err(_) => false,
+        }
+    }
+
+    verify.property(verify.TrialOptions { trials: 200, name: "ber_length_roundtrip" }) { mut t =>
+        let val = t.uint_span(0, 0xFFFF)
+        let buf = std.bytes.Bytes.new()
+        match (try ber_write_length_into(val, mut buf)) {
+            .Ok(_) => {
+                let r = std.bytes.Reader.new(buf.view_of())
+                match (try ber_read_length(mut r)) {
+                    .Ok(got) => got == val.to_u16() && r.remaining() == 0,
+                    .Err(_) => false,
+                }
+            },
+            .Err(_) => false,
+        }
+    }
+
+    verify.property(verify.TrialOptions { trials: 200, name: "per_length_roundtrip" }) { mut t =>
+        let val = t.uint_span(0, 0x3FFF).to_u16()
+        let buf = std.bytes.Bytes.new()
+        per_write_length_into(val, mut buf)
+        let r = std.bytes.Reader.new(buf.view_of())
+        match (try per_read_length(mut r)) {
+            .Ok(got) => got == val.to_u64() && r.remaining() == 0,
+            .Err(_) => false,
+        }
+    }
+
+    verify.property(verify.TrialOptions { trials: 200, name: "per_integer_roundtrip" }) { mut t =>
+        let val = t.uint_span(0, 0xFFFF_FFFF).to_u32()
+        let buf = std.bytes.Bytes.new()
+        per_write_integer_into(val, mut buf)
+        let r = std.bytes.Reader.new(buf.view_of())
+        match (try per_read_integer(mut r)) {
+            .Ok(got) => got == val && r.remaining() == 0,
+            .Err(_) => false,
+        }
+    }
+
+    verify.property(verify.TrialOptions { trials: 100, name: "per_octet_stream_roundtrip" }) { mut t =>
+        let data = t.bytes(64)
+        let min_val = t.uint_span(0, data.len())
+        let buf = std.bytes.Bytes.new()
+        per_write_octet_stream_into(data, min_val, mut buf)
+        let r = std.bytes.Reader.new(buf.view_of())
+        match (try per_read_octet_stream(data, min_val, mut r)) {
+            .Ok(eq_ok) => eq_ok && r.remaining() == 0,
+            .Err(_) => false,
+        }
+    }
+    assert true
+}

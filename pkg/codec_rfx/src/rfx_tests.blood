@@ -1,0 +1,688 @@
+namespace codec_rfx
+
+@overflow(wrap)
+priv fn test_rng_next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005u64 + 1442695040888963407u64
+    state
+}
+
+priv fn test_rng_u64(mut state: u64, bound: u64) -> u64 {
+    (test_rng_next(mut state) >> 32) % bound
+}
+
+priv fn test_rng_i16(mut state: u64) -> i16 {
+    (test_rng_next(mut state) >> 48).to_u16().to_i16()
+}
+
+priv fn byte_diff(a: u8, b: u8) -> u64 {
+    if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn check_sample_tile(tile: Tile) {
+    assert tile.rgba.len() == TILE_RGBA_SIZE
+    let exact: u64 = 0
+    for i in 0..TILE_PIXELS {
+        let want = SAMPLE_PICTURE[i]
+        let wr = ((want >> 16) & 0xFF).to_u8()
+        let wg = ((want >> 8) & 0xFF).to_u8()
+        let wb = (want & 0xFF).to_u8()
+        let base = i * 4
+        let pr = tile.rgba[base]
+        let pg = tile.rgba[base + 1]
+        let pb = tile.rgba[base + 2]
+        let pa = tile.rgba[base + 3]
+        assert pa == 255
+        assert byte_diff(pr, wr) <= 1
+        assert byte_diff(pg, wg) <= 1
+        assert byte_diff(pb, wb) <= 1
+        if pr == wr && pg == wg && pb == wb {
+            exact += 1
+        }
+    }
+    // Rounding YCbCr->RGB matches 3411 of 4096 pixels exactly (flooring matches 751).
+    assert exact >= 3400
+}
+
+priv fn check_sample_tile_within_1(tile: Tile) {
+    assert tile.rgba.len() == TILE_RGBA_SIZE
+    for i in 0..TILE_PIXELS {
+        let want = SAMPLE_PICTURE[i]
+        let wr = ((want >> 16) & 0xFF).to_u8()
+        let wg = ((want >> 8) & 0xFF).to_u8()
+        let wb = (want & 0xFF).to_u8()
+        let base = i * 4
+        assert byte_diff(tile.rgba[base], wr) <= 1
+        assert byte_diff(tile.rgba[base + 1], wg) <= 1
+        assert byte_diff(tile.rgba[base + 2], wb) <= 1
+    }
+}
+
+priv fn put_u16_le_bytes(mut out: std.bytes.Bytes, at: u64, v: u16) {
+    out.put_u16_le(at, v)
+}
+
+priv fn put_u32_le_bytes(mut out: std.bytes.Bytes, at: u64, v: u32) {
+    out.put_u32_le(at, v)
+}
+
+priv fn make_tileset_stream(n: u64) -> Vec<u8> {
+    let ts_off: u64 = 14 + 23
+    let ts_len: u64 = SAMPLE_DATA[ts_off + 2].to_u64()
+        | (SAMPLE_DATA[ts_off + 3].to_u64() << 8)
+        | (SAMPLE_DATA[ts_off + 4].to_u64() << 16)
+        | (SAMPLE_DATA[ts_off + 5].to_u64() << 24)
+    let ts_end = ts_off + ts_len
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(SAMPLE_DATA[ts_off..ts_off + 27])
+    let tile_src = SAMPLE_DATA[ts_off + 27..ts_end]
+
+    let tiles = std.bytes.Bytes.with_capacity(n * tile_src.len())
+    for i in 0..n {
+        let start = tiles.len()
+        tiles.push_bytes(tile_src)
+        put_u16_le_bytes(mut tiles, start + 9, (i % 30).to_u16())
+        put_u16_le_bytes(mut tiles, start + 11, (i / 30).to_u16())
+    }
+    put_u16_le_bytes(mut head, 16, n.to_u16())
+    put_u32_le_bytes(mut head, 18, tiles.len().to_u32())
+    put_u32_le_bytes(mut head, 2, (head.len() + tiles.len()).to_u32())
+
+    let out = std.bytes.Bytes.with_capacity(ts_off + head.len() + tiles.len() + (SAMPLE_DATA.len() - ts_end))
+    out.push_bytes(SAMPLE_DATA[0..ts_off])
+    out.push_bytes(head)
+    out.push_bytes(tiles)
+    out.push_bytes(SAMPLE_DATA[ts_end..SAMPLE_DATA.len()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bit_put(mut out: std.bytes.Bytes, mut acc: u64, mut nacc: u64, count: u64, val: u32) {
+    let rem = count
+    while rem > 0 {
+        rem -= 1
+        acc = (acc << 1) | ((val >> rem.to_u32()) & 1).to_u64()
+        nacc += 1
+        if nacc == 8 {
+            out.push_byte(acc.to_u8())
+            acc = 0
+            nacc = 0
+        }
+    }
+}
+
+priv fn bit_put_rep(mut out: std.bytes.Bytes, mut acc: u64, mut nacc: u64, count: u32, bit: u32) {
+    for _ in 0..count {
+        bit_put(mut out, mut acc, mut nacc, 1, bit)
+    }
+}
+
+priv fn rlgr_update_param(mut p: u32, delta: i32) -> u32 {
+    let v = p.to_i32() + delta
+    if v < 0 {
+        p = 0
+    } else if v > KP_MAX.to_i32() {
+        p = KP_MAX
+    } else {
+        p = v.to_u32()
+    }
+    p >> LS_GR
+}
+
+priv fn rlgr_code_gr(mut out: std.bytes.Bytes, mut acc: u64, mut nacc: u64, mut krp: u32, val: u32) {
+    let kr = krp >> LS_GR
+    let vk = val >> kr
+    bit_put_rep(mut out, mut acc, mut nacc, vk, 1)
+    bit_put_rep(mut out, mut acc, mut nacc, 1, 0)
+    if kr > 0 {
+        let mask = (1u32 << kr) - 1
+        bit_put(mut out, mut acc, mut nacc, kr.to_u64(), val & mask)
+    }
+    if vk == 0 {
+        let _ = rlgr_update_param(mut krp, -2)
+    } else if vk > 1 {
+        let _ = rlgr_update_param(mut krp, vk.to_i32())
+    }
+}
+
+priv fn two_ms(v: i16) -> u32 {
+    if v >= 0 {
+        2u32 * v.to_i32().to_u32()
+    } else {
+        (-2 * v.to_i32() - 1).to_u32()
+    }
+}
+
+/// FreeRDP `rfx_rlgr_encode` port for round-trip and differential testing.
+priv fn rlgr_encode_test(mode: u8, data: [i16]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let acc: u64 = 0
+    let nacc: u64 = 0
+    let k: u32 = 1
+    let kp: u32 = 8
+    let krp: u32 = 8
+    let i: u64 = 0
+
+    while i < data.len() {
+        if k != 0 {
+            let zeros: u32 = 0
+            let cur = data[i]
+            i += 1
+            while cur == 0 && i < data.len() {
+                zeros += 1
+                cur = data[i]
+                i += 1
+            }
+            if cur == 0 && i == data.len() {
+                zeros += 1
+            }
+            let runmax: u32 = 1u32 << k
+            while zeros >= runmax {
+                bit_put_rep(mut out, mut acc, mut nacc, 1, 0)
+                zeros -= runmax
+                k = rlgr_update_param(mut kp, UP_GR.to_i32())
+                runmax = 1u32 << k
+            }
+            bit_put_rep(mut out, mut acc, mut nacc, 1, 1)
+            bit_put(mut out, mut acc, mut nacc, k.to_u64(), zeros)
+            let mag: u32 = if cur < 0 { (-cur.to_i32()).to_u32() } else { cur.to_i32().to_u32() }
+            let sign: u32 = if cur < 0 { 1 } else { 0 }
+            bit_put_rep(mut out, mut acc, mut nacc, 1, sign)
+            if mag > 0 {
+                mag -= 1
+            }
+            rlgr_code_gr(mut out, mut acc, mut nacc, mut krp, mag)
+            k = rlgr_update_param(mut kp, -DN_GR.to_i32())
+        } else if mode == RLGR1 {
+            let x: i16 = if i < data.len() { let t = data[i]; i += 1; t } else { 0 }
+            let v = two_ms(x)
+            rlgr_code_gr(mut out, mut acc, mut nacc, mut krp, v)
+            if v != 0 {
+                k = rlgr_update_param(mut kp, -DQ_GR.to_i32())
+            } else {
+                k = rlgr_update_param(mut kp, UQ_GR.to_i32())
+            }
+        } else {
+            let x1: i16 = if i < data.len() { let t = data[i]; i += 1; t } else { 0 }
+            let x2: i16 = if i < data.len() { let t = data[i]; i += 1; t } else { 0 }
+            let v1 = two_ms(x1)
+            let v2 = two_ms(x2)
+            let sum = v1 + v2
+            rlgr_code_gr(mut out, mut acc, mut nacc, mut krp, sum)
+            let nb: u64 = 0
+            let s = sum
+            while s != 0 {
+                nb += 1
+                s >>= 1
+            }
+            bit_put(mut out, mut acc, mut nacc, nb, v1)
+            if v1 != 0 && v2 != 0 {
+                k = rlgr_update_param(mut kp, -(2 * DQ_GR.to_i32()))
+            } else if v1 == 0 && v2 == 0 {
+                k = rlgr_update_param(mut kp, 2 * UQ_GR.to_i32())
+            }
+        }
+    }
+    if nacc > 0 {
+        out.push_byte((acc << (8 - nacc)).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "sample frame decodes within tolerance" {
+    let ctx = Context.new()
+    let _ = parse_rfx_message(SAMPLE_HEADER, mut ctx)?
+    let frame = parse_rfx_message(SAMPLE_DATA, mut ctx)?
+    assert frame.tiles.len() == 1
+    check_sample_tile_within_1(frame.tiles[0])
+}
+
+test "sample exact" {
+    let ctx = Context.new()
+    let _ = parse_rfx_message(SAMPLE_HEADER, mut ctx)?
+    assert ctx.width == 64
+    assert ctx.height == 64
+    assert ctx.entropy_mode == RLGR3
+
+    let frame = parse_rfx_message(SAMPLE_DATA, mut ctx)?
+    assert frame.tiles.len() == 1
+    assert frame.tiles[0].x == 0
+    assert frame.tiles[0].y == 0
+    check_sample_tile(frame.tiles[0])
+    assert frame.rects.len() == 1
+    assert frame.rects[0] == Rect { x: 0, y: 0, width: 64, height: 64 }
+}
+
+test "sample one stream" {
+    let combined = std.bytes.Bytes.with_capacity(SAMPLE_HEADER.len() + SAMPLE_DATA.len())
+    combined.push_bytes(SAMPLE_HEADER)
+    combined.push_bytes(SAMPLE_DATA)
+    let ctx = Context.new()
+    let frame = parse_rfx_message(combined, mut ctx)?
+    assert frame.tiles.len() == 1
+    check_sample_tile(frame.tiles[0])
+}
+
+test "sample no header" {
+    let ctx = Context.new()
+    let frame = parse_rfx_message(SAMPLE_DATA, mut ctx)?
+    assert frame.tiles.len() == 1
+    check_sample_tile(frame.tiles[0])
+}
+
+test "repeated headers and unknown blocks" {
+    let unknown: [u8; 10] = [0x34, 0x12, 10, 0, 0, 0, 1, 2, 3, 4]
+    let trailer: [u8; 2] = [0xFF, 0xFF]
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(SAMPLE_HEADER)
+    data.push_bytes(unknown)
+    data.push_bytes(SAMPLE_HEADER)
+    data.push_bytes(SAMPLE_DATA[0..14])
+    data.push_bytes(unknown)
+    data.push_bytes(SAMPLE_DATA[14..SAMPLE_DATA.len()])
+    data.push_bytes(trailer)
+    let ctx = Context.new()
+    let frame = parse_rfx_message(data, mut ctx)?
+    assert frame.tiles.len() == 1
+    check_sample_tile(frame.tiles[0])
+}
+
+test "empty region" {
+    let ctx = Context.new()
+    let _ = parse_rfx_message(SAMPLE_HEADER, mut ctx)?
+    let region_msg: [u8; 15] = [0xC6, 0xCC, 15, 0, 0, 0, 1, 0, 1, 0, 0, 0xC1, 0xCA, 1, 0]
+    let frame = parse_rfx_message(region_msg, mut ctx)?
+    assert frame.rects.len() == 1
+    assert frame.rects[0] == Rect { x: 0, y: 0, width: 64, height: 64 }
+
+    let ctx2 = Context.new()
+    let frame2 = parse_rfx_message(region_msg, mut ctx2)?
+    assert frame2.rects.len() == 0
+}
+
+priv fn assert_bad_header_fails(idx: u64, val: u8) {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(SAMPLE_HEADER)
+    b.set(idx, val)
+    let ctx = Context.new()
+    let res = try parse_rfx_message(b, mut ctx)
+    assert res.is_err()
+}
+
+test "bad headers" {
+    assert_bad_header_fails(6, 0)     // sync magic
+    assert_bad_header_fails(10, 2)    // sync version
+    assert_bad_header_fails(18, 2)    // context codec id
+    assert_bad_header_fails(19, 0)    // context channel id
+    assert_bad_header_fails(24, 0xA0) // context entropy
+    assert_bad_header_fails(31, 2)    // codec version
+
+    let b_zero = std.bytes.Bytes.new()
+    b_zero.push_bytes(SAMPLE_HEADER)
+    b_zero.set(43, 0)
+    b_zero.set(44, 0)
+    let ctx_z = Context.new()
+    let rz = try parse_rfx_message(b_zero, mut ctx_z)
+    assert rz.is_err()
+
+    // Oversized channel width (> 8192) rejected via wire.validate_framebuffer_dimensions.
+    let b_big = std.bytes.Bytes.new()
+    b_big.push_bytes(SAMPLE_HEADER)
+    b_big.put_u16_le(43, 9000)
+    let ctx_b = Context.new()
+    let rb = try parse_rfx_message(b_big, mut ctx_b)
+    match rb {
+        .Err(e) => assert e == .InvalidDimensions { width: 9000, height: 64 },
+        .Ok(_) => assert false,
+    }
+
+    // Long block length exceeding remaining stream bytes.
+    let b_long = std.bytes.Bytes.new()
+    b_long.push_bytes(SAMPLE_DATA)
+    b_long.set(2, 0xFF)
+    let ctx_l = Context.new()
+    let rl = try parse_rfx_message(b_long, mut ctx_l)
+    match rl {
+        .Err(e) => assert e == .InvalidBlockLength,
+        .Ok(_) => assert false,
+    }
+}
+
+test "many tiles" {
+    let ctx = Context.new()
+    let _ = parse_rfx_message(SAMPLE_HEADER, mut ctx)?
+    let stream = make_tileset_stream(510)
+    let frame = parse_rfx_message(stream, mut ctx)?
+    assert frame.tiles.len() == 510
+    for i in 0..510u64 {
+        assert frame.tiles[i].x == (i % 30).to_u16()
+        assert frame.tiles[i].y == (i / 30).to_u16()
+        assert frame.tiles[i].rgba.view_of().eq(frame.tiles[0].rgba.view_of())
+    }
+    check_sample_tile(frame.tiles[0])
+}
+
+test "malformed input does not trap" {
+    let ts2 = make_tileset_stream(2)
+    let full = std.bytes.Bytes.with_capacity(SAMPLE_HEADER.len() + ts2.len())
+    full.push_bytes(SAMPLE_HEADER)
+    full.push_bytes(ts2)
+    let full_v = full.view_of()
+
+    for n in 0..=full_v.len() {
+        let c1 = Context.new()
+        let _ = try parse_rfx_message(full_v[0..n], mut c1)
+        let c2 = Context.new()
+        let _ = try parse_rfx_message(SAMPLE_HEADER, mut c2)
+        let sn = if n < SAMPLE_DATA.len() { n } else { SAMPLE_DATA.len() }
+        let _ = try parse_rfx_message(SAMPLE_DATA[0..sn], mut c2)
+    }
+
+    let rng: u64 = 1
+    let mut_buf = std.bytes.Bytes.with_capacity(full_v.len())
+    for _ in 0..500u64 {
+        mut_buf.clear()
+        mut_buf.push_bytes(full_v)
+        let flips = 1 + test_rng_u64(mut rng, 8)
+        for _ in 0..flips {
+            let p = test_rng_u64(mut rng, mut_buf.len())
+            let mode = test_rng_u64(mut rng, 3)
+            if mode == 0 {
+                mut_buf.set(p, test_rng_u64(mut rng, 256).to_u8())
+            } else if mode == 1 {
+                let sh = test_rng_u64(mut rng, 8).to_u8()
+                mut_buf.set(p, mut_buf.byte(p) ^ (1u8 << sh))
+            } else {
+                let picks: [u8; 4] = [0x00, 0xFF, 0x7F, 0x80]
+                mut_buf.set(p, picks[test_rng_u64(mut rng, 4)])
+            }
+        }
+        let cut = test_rng_u64(mut rng, mut_buf.len() + 1)
+        let c1 = Context.new()
+        let _ = try parse_rfx_message(mut_buf.view_of()[0..cut], mut c1)
+        let c2 = Context.new()
+        let _ = try parse_rfx_message(mut_buf.view_of(), mut c2)
+    }
+
+    let hdr_off = SAMPLE_HEADER.len() + 14 + 23 + 27 + 19
+    for _ in 0..200u64 {
+        mut_buf.clear()
+        mut_buf.push_bytes(full_v)
+        let end_p = if hdr_off + 2000 < mut_buf.len() { hdr_off + 2000 } else { mut_buf.len() }
+        for p in hdr_off..end_p {
+            mut_buf.set(p, test_rng_u64(mut rng, 256).to_u8())
+        }
+        let c = Context.new()
+        let _ = try parse_rfx_message(mut_buf.view_of(), mut c)
+    }
+    assert true
+}
+
+test "rlgr round trip" {
+    let rng: u64 = 2
+    let inp = Vec.with_capacity<i16>(TILE_PIXELS)
+    let out = Vec.with_capacity<i16>(TILE_PIXELS)
+    for _ in 0..TILE_PIXELS {
+        inp.push(0)
+        out.push(0)
+    }
+    let modes: [u8; 2] = [RLGR1, RLGR3]
+    let scales: [i32; 4] = [2, 16, 300, 4000]
+    for mi in 0..2u64 {
+        let mode = modes[mi]
+        for _ in 0..100u64 {
+            let density = test_rng_u64(mut rng, 100)
+            let scale = scales[test_rng_u64(mut rng, 4)]
+            let span = (2 * scale + 1).to_u64()
+            for i in 0..TILE_PIXELS {
+                if test_rng_u64(mut rng, 100) < density {
+                    inp[i] = (test_rng_u64(mut rng, span).to_i32() - scale).to_i16()
+                } else {
+                    inp[i] = 0
+                }
+                out[i] = 12345
+            }
+            let enc = rlgr_encode_test(mode, inp)
+            rlgr_decode(mode, enc, mut out.slice_mut(0, TILE_PIXELS))?
+            for i in 0..TILE_PIXELS {
+                assert out[i] == inp[i]
+            }
+        }
+    }
+}
+
+test "dequantize bands and parse_quant" {
+    let packed: [u8; 5] = [0x21, 0x43, 0x65, 0x87, 0xA9]
+    let q = parse_quant(packed)?
+    assert q.values[0] == 1
+    assert q.values[1] == 2
+    assert q.values[2] == 3
+    assert q.values[3] == 4
+    assert q.values[4] == 5
+    assert q.values[5] == 6
+    assert q.values[6] == 7
+    assert q.values[7] == 8
+    assert q.values[8] == 9
+    assert q.values[9] == 10
+
+    let short_q: [u8; 4] = [1, 2, 3, 4]
+    let rq = try parse_quant(short_q)
+    match rq {
+        .Err(e) => assert e == .InvalidBlockLength,
+        .Ok(_) => assert false,
+    }
+
+    let buf = Vec.with_capacity<i16>(TILE_PIXELS)
+    for _ in 0..TILE_PIXELS {
+        buf.push(1)
+    }
+    dequantize(mut buf.slice_mut(0, TILE_PIXELS), q)?
+    assert buf[OFFSET_HL1] == (1i16 << 8)
+    assert buf[OFFSET_LH1] == (1i16 << 7)
+    assert buf[OFFSET_HH1] == (1i16 << 9)
+    assert buf[OFFSET_HL2] == (1i16 << 5)
+    assert buf[OFFSET_LH2] == (1i16 << 4)
+    assert buf[OFFSET_HH2] == (1i16 << 6)
+    assert buf[OFFSET_HL3] == (1i16 << 2)
+    assert buf[OFFSET_LH3] == (1i16 << 1)
+    assert buf[OFFSET_HH3] == (1i16 << 3)
+    assert buf[OFFSET_LL3] == 1
+
+    let bad_q = Quant.new([0, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    let rd = try dequantize(mut buf.slice_mut(0, TILE_PIXELS), bad_q)
+    match rd {
+        .Err(e) => assert e == .InvalidQuantValues,
+        .Ok(_) => assert false,
+    }
+}
+
+test "parse tileset bounded by tilesDataSize" {
+    let ts_off: u64 = 14 + 23
+    let ts_len: u64 = SAMPLE_DATA[ts_off + 2].to_u64()
+        | (SAMPLE_DATA[ts_off + 3].to_u64() << 8)
+        | (SAMPLE_DATA[ts_off + 4].to_u64() << 16)
+        | (SAMPLE_DATA[ts_off + 5].to_u64() << 24)
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(SAMPLE_DATA[ts_off..ts_off + 27])
+    let tile_src = SAMPLE_DATA[ts_off + 27..ts_off + ts_len]
+    put_u16_le_bytes(mut head, 16, 1)
+    put_u32_le_bytes(mut head, 18, (tile_src.len() - 1).to_u32())
+    put_u32_le_bytes(mut head, 2, (head.len() + tile_src.len()).to_u32())
+
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(SAMPLE_HEADER)
+    stream.push_bytes(SAMPLE_DATA[0..ts_off])
+    stream.push_bytes(head)
+    stream.push_bytes(tile_src)
+    let ctx = Context.new()
+    let r = try parse_rfx_message(stream, mut ctx)
+    match r {
+        .Err(e) => assert e == .InvalidBlockLength,
+        .Ok(_) => assert false,
+    }
+}
+
+test "parse limits reject oversized rect and tile counts" {
+    // Region declaring MAX_RECTS + 1 rects.
+    let reg = std.bytes.Bytes.new()
+    reg.push_u16_le(BLOCK_REGION)
+    reg.push_u32_le(11)
+    reg.push_byte(1)
+    reg.push_byte(0)
+    reg.push_byte(1)
+    reg.push_u16_le((MAX_RECTS + 1).to_u16())
+    let c1 = Context.new()
+    let r1 = try parse_rfx_message(reg, mut c1)
+    match r1 {
+        .Err(e) => assert e == .TooManyRects { count: MAX_RECTS + 1 },
+        .Ok(_) => assert false,
+    }
+
+    // Tileset declaring MAX_TILES + 1 tiles.
+    let ts = std.bytes.Bytes.new()
+    ts.push_u16_le(BLOCK_EXTENSION)
+    ts.push_u32_le(22)
+    ts.push_byte(1)
+    ts.push_byte(0)
+    ts.push_u16_le(BLOCK_TILESET)
+    ts.push_u16_le(0)
+    ts.push_u16_le(ENTROPY_RLGR3 << 10)
+    ts.push_byte(1)
+    ts.push_byte(64)
+    ts.push_u16_le((MAX_TILES + 1).to_u16())
+    ts.push_u32_le(0)
+    let c2 = Context.new()
+    let r2 = try parse_rfx_message(ts, mut c2)
+    match r2 {
+        .Err(e) => assert e == .TooManyTiles { count: MAX_TILES + 1 },
+        .Ok(_) => assert false,
+    }
+
+    // Tileset declaring num_quant == 0.
+    let ts0 = std.bytes.Bytes.new()
+    ts0.push_u16_le(BLOCK_EXTENSION)
+    ts0.push_u32_le(18)
+    ts0.push_byte(1)
+    ts0.push_byte(0)
+    ts0.push_u16_le(BLOCK_TILESET)
+    ts0.push_u16_le(0)
+    ts0.push_u16_le(ENTROPY_RLGR3 << 10)
+    ts0.push_byte(0)
+    ts0.push_byte(64)
+    ts0.push_u16_le(0)
+    let c3 = Context.new()
+    let r3 = try parse_rfx_message(ts0, mut c3)
+    match r3 {
+        .Err(e) => assert e == .InvalidQuantValues,
+        .Ok(_) => assert false,
+    }
+}
+
+test "rlgr_decode rejects empty data, bad mode, and short out" {
+    let out = Vec.with_capacity<i16>(TILE_PIXELS)
+    for _ in 0..TILE_PIXELS { out.push(0) }
+    let empty: [u8; 0] = []
+    let r_empty = try rlgr_decode(RLGR1, empty, mut out.slice_mut(0, TILE_PIXELS))
+    match r_empty {
+        .Err(e) => assert e == .RlgrDecode,
+        .Ok(_) => assert false,
+    }
+    let one: [u8; 1] = [0x80]
+    let r_mode = try rlgr_decode(9, one, mut out.slice_mut(0, TILE_PIXELS))
+    match r_mode {
+        .Err(e) => assert e == .NoEntropyMode,
+        .Ok(_) => assert false,
+    }
+    let r_short = try rlgr_decode(RLGR3, one, mut out.slice_mut(0, TILE_PIXELS - 1))
+    match r_short {
+        .Err(e) => assert e == .RlgrDecode,
+        .Ok(_) => assert false,
+    }
+}
+
+test "decode_tile matches decode_tile_into" {
+    let coeffs = Vec.with_capacity<i16>(TILE_PIXELS)
+    for i in 0..TILE_PIXELS {
+        coeffs.push(((i % 17).to_i16() - 8) * 3)
+    }
+    let enc = rlgr_encode_test(RLGR3, coeffs)
+    let q = Quant.new([6, 6, 6, 7, 7, 7, 8, 8, 8, 9])
+    let s1 = TileScratch.new()
+    let s2 = TileScratch.new()
+    let out_into = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
+    decode_tile_into(RLGR3, q, q, q, enc, enc, enc, mut out_into.slice_mut(0, TILE_RGBA_SIZE), mut s1)?
+    let td = TileData {
+        mode: RLGR3,
+        q_y: q,
+        q_cb: q,
+        q_cr: q,
+        y: enc.clone(),
+        cb: enc.clone(),
+        cr: enc,
+    }
+    let out_owned = decode_tile(td, mut s2)?
+    assert out_owned.view_of().eq(out_into.view_of())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_rlgr(mode: u8, data: [u8], mut out: [i16]) fails { Error } {
+    rlgr_decode(mode, data, mut out)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_idwt(mut buf: [i16], mut tmp: [i16]) {
+    inverse_dwt(mut buf, mut tmp)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_ycbcr(y: [i16], cb: [i16], cr: [i16], mut out: [u8]) {
+    ycbcr_to_rgba(y, cb, cr, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_decode_tile(
+    mode: u8,
+    q: Quant,
+    comp: [u8],
+    mut out_rgba: [u8],
+    mut scratch: TileScratch,
+) fails { Error } {
+    decode_tile_into(mode, q, q, q, comp, comp, comp, mut out_rgba, mut scratch)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_parse_frame(data: [u8], mut ctx: Context, mut frame: Frame) fails { Error } {
+    parse_rfx_message_into(data, mut ctx, mut frame)?
+}
+
+test "steady-state hot paths perform zero heap allocations" {
+    let coeffs = Vec.with_capacity<i16>(TILE_PIXELS)
+    let tmp = Vec.with_capacity<i16>(TILE_PIXELS)
+    let out_i16 = Vec.with_capacity<i16>(TILE_PIXELS)
+    for i in 0..TILE_PIXELS {
+        coeffs.push(((i % 13).to_i16() - 6) * 2)
+        tmp.push(0)
+        out_i16.push(0)
+    }
+    let enc1 = rlgr_encode_test(RLGR1, coeffs)
+    let enc3 = rlgr_encode_test(RLGR3, coeffs)
+    let q = Quant.new([6, 6, 6, 7, 7, 7, 8, 8, 8, 9])
+    let rgba = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
+    let scratch = TileScratch.new()
+
+    // Warm up and verify zero steady-state allocations on all four stages.
+    rlgr_decode(RLGR1, enc1, mut out_i16.slice_mut(0, TILE_PIXELS))?
+    run_zero_alloc_rlgr(RLGR1, enc1, mut out_i16.slice_mut(0, TILE_PIXELS))?
+    run_zero_alloc_rlgr(RLGR3, enc3, mut out_i16.slice_mut(0, TILE_PIXELS))?
+
+    run_zero_alloc_idwt(mut out_i16.slice_mut(0, TILE_PIXELS), mut tmp.slice_mut(0, TILE_PIXELS))
+    run_zero_alloc_ycbcr(out_i16, out_i16, out_i16, mut rgba.slice_mut(0, TILE_RGBA_SIZE))
+    run_zero_alloc_decode_tile(RLGR3, q, enc3, mut rgba.slice_mut(0, TILE_RGBA_SIZE), mut scratch)?
+
+    // Full frame reuse via parse_rfx_message_into.
+    let ctx = Context.new()
+    let frame = Frame.new()
+    parse_rfx_message_into(SAMPLE_HEADER, mut ctx, mut frame)?
+    parse_rfx_message_into(SAMPLE_DATA, mut ctx, mut frame)?
+    run_zero_alloc_parse_frame(SAMPLE_DATA, mut ctx, mut frame)?
+    assert frame.tiles.len() == 1
+    check_sample_tile(frame.tiles[0])
+}

@@ -1,0 +1,131 @@
+namespace tls_rdp
+
+/// Default read coalescing buffer size (64 KiB) matching `rdp/tls.go`.
+pub const TLS_CIPHERTEXT_READ_BUF_SIZE: u64 = 65536
+
+/// Maximum plaintext payload length carried by a single TLS record (RFC 5246 §6.2.1).
+pub const TLS_MAX_RECORD_PLAIN: u64 = 16384
+
+/// Supported TLS 1.2 AEAD cipher suites (matching `rdp/tls.go`).
+pub const TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: u16 = 0xC02B
+pub const TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256: u16 = 0xC02F
+pub const TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384: u16 = 0xC02C
+pub const TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384: u16 = 0xC030
+
+/// Negotiated TLS protocol version. TLS 1.0 and TLS 1.1 are never permitted.
+@derive(Copy, Eq, Show)
+pub enum Version {
+    Tls12
+    Tls13
+}
+
+pub fn Version.wire_code(v: Version) -> u16 {
+    match v {
+        Version.Tls12 => 0x0303
+        Version.Tls13 => 0x0304
+    }
+}
+
+pub fn Version.name(v: Version) -> str {
+    match v {
+        Version.Tls12 => "TLS1.2"
+        Version.Tls13 => "TLS1.3"
+    }
+}
+
+/// Allowed protocol version policy for a connection.
+/// CredSSP/NLA (`PROTOCOL_HYBRID`) must use `Tls12Only`.
+@derive(Copy, Eq, Show)
+pub enum VersionPolicy {
+    Tls12Only
+    Tls13Only
+    Tls12Or13
+}
+
+/// Peer certificate verification policy.
+pub enum VerifyMode {
+    SystemCa
+    CustomRoots(tls.TrustStore)
+    CustomVerifier
+    InsecureSkipVerify
+}
+
+/// Connection configuration for `tls_rdp.connect`.
+pub struct Config {
+    pub server_name: str = ""
+    pub dial_host: str = ""
+    pub version_policy: VersionPolicy = .Tls12Or13
+    pub verify_mode: VerifyMode = .SystemCa
+    pub prefer_tls13: bool = false
+}
+
+pub fn Config.new() -> Config {
+    Config {}
+}
+
+pub fn Config.with_server_name(move c: Config, server_name: str) -> Config {
+    Config { server_name: server_name.clone(), ..c }
+}
+
+pub fn Config.with_dial_host(move c: Config, dial_host: str) -> Config {
+    Config { dial_host: dial_host.clone(), ..c }
+}
+
+pub fn Config.with_version_policy(move c: Config, version_policy: VersionPolicy) -> Config {
+    Config { version_policy, ..c }
+}
+
+pub fn Config.with_verify_mode(move c: Config, move verify_mode: VerifyMode) -> Config {
+    Config { verify_mode, ..c }
+}
+
+pub fn Config.with_prefer_tls13(move c: Config, prefer_tls13: bool) -> Config {
+    Config { prefer_tls13, ..c }
+}
+
+/// Failure type for `tls_rdp` handshakes, certificate checks, and record I/O.
+@derive(Eq, Show)
+pub enum Error {
+    HandshakeFailed { msg: str }
+    CertVerifyFailed { msg: str }
+    ConfigInvalid { msg: str }
+    UnsupportedVersion { version: u16 }
+    DowngradeDetected
+    BadRecord { msg: str }
+    BadMac
+    AlertReceived { level: u8, code: u8 }
+    PeerClosed
+    UnexpectedMessage { msg: str }
+    KeyExchangeFailed { msg: str }
+    SignatureInvalid { msg: str }
+    PublicKeyExtractFailed { msg: str }
+    RandomFailed { msg: str }
+    Transport(wire.TransportError)
+}
+
+/// Metadata captured from an established TLS session.
+/// For TLS 1.2 (including NLA/CredSSP), `peer_cert_der` holds the leaf certificate DER
+/// and `peer_public_key` holds the raw `SubjectPublicKey` BIT STRING payload.
+@derive(Eq, Show)
+pub struct ConnectionInfo {
+    pub version: Version
+    pub cipher_suite: u16
+    pub cipher_name: str
+    pub server_name: str
+    pub peer_cert_der: Vec<u8>
+    pub peer_public_key: Vec<u8>
+}
+
+/// Human-readable IANA name for a TLS 1.2 or TLS 1.3 cipher suite code.
+pub fn cipher_suite_name(code: u16) -> str {
+    match code {
+        0xC02B => "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
+        0xC02F => "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+        0xC02C => "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
+        0xC030 => "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
+        0x1301 => "TLS_AES_128_GCM_SHA256"
+        0x1302 => "TLS_AES_256_GCM_SHA384"
+        0x1303 => "TLS_CHACHA20_POLY1305_SHA256"
+        _ => "UNKNOWN_CIPHER_SUITE"
+    }
+}

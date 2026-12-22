@@ -1,0 +1,72 @@
+namespace wire
+
+/// Encodes a UTF-8 string into UTF-16LE bytes (including surrogate pairs for U+10000..=U+10FFFF).
+pub fn encode_utf16_le(s: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.len() * 2)
+    encode_utf16_le_into(s, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Appends the UTF-16LE encoding of `s` into `out`.
+pub fn encode_utf16_le_into(s: str, mut out: std.bytes.Bytes) {
+    for cp in s.chars() {
+        if cp <= 0xFFFF {
+            out.push_u16_le(cp.to_u16())
+        } else {
+            let v = cp - 0x10000
+            let hi = (0xD800 + (v >> 10)).to_u16()
+            let lo = (0xDC00 + (v & 0x3FF)).to_u16()
+            out.push_u16_le(hi)
+            out.push_u16_le(lo)
+        }
+    }
+}
+
+/// Appends one Unicode scalar value as UTF-8 bytes into `out`.
+priv fn push_utf8_scalar(cp: u32, mut out: std.bytes.Bytes) {
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// Decodes UTF-16LE bytes into a UTF-8 string, replacing unpaired surrogates with U+FFFD.
+pub fn decode_utf16_le(data: [u8]) -> str {
+    let units = data.len() / 2
+    let out = std.bytes.Bytes.with_capacity(units)
+    let i: u64 = 0
+    while i < units {
+        let u: u32 = data[i * 2].to_u32() | (data[i * 2 + 1].to_u32() << 8)
+        i += 1
+        if u >= 0xD800 && u <= 0xDBFF {
+            if i < units {
+                let lo: u32 = data[i * 2].to_u32() | (data[i * 2 + 1].to_u32() << 8)
+                if lo >= 0xDC00 && lo <= 0xDFFF {
+                    i += 1
+                    let cp = 0x10000 + (((u - 0xD800) << 10) | (lo - 0xDC00))
+                    push_utf8_scalar(cp, mut out)
+                } else {
+                    push_utf8_scalar(0xFFFD, mut out)
+                }
+            } else {
+                push_utf8_scalar(0xFFFD, mut out)
+            }
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+            push_utf8_scalar(0xFFFD, mut out)
+        } else {
+            push_utf8_scalar(u, mut out)
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}

@@ -1,0 +1,314 @@
+namespace rdp
+
+priv fn copy_slice_vec(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    if data.len() > 0 {
+        out.push_bytes(data)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decompresses any MPPC-compressed fast-path updates in `data` in order, sharing
+/// the client's `bulk` decompression history with slow-path data PDUs.
+pub fn Client.decompress_fastpath(mut c: Client, data: [u8]) -> Vec<u8> fails { Error } {
+    let pos: u64 = 0
+    let has_out = false
+    c.fp_out_buf.clear()
+
+    while pos < data.len() {
+        let rem = data[pos..data.len()]
+        let hdr = rem[0]
+        if ((hdr >> 6) & 0x02) == 0 {
+            if rem.len() < 3 {
+                fail Error.FastPath(fastpath.Error.Malformed { msg: "short fast-path update" })
+            }
+            let n = 3 + std.bytes.load_u16_le(rem, 1).to_u64()
+            if rem.len() < n {
+                fail Error.FastPath(fastpath.Error.Malformed { msg: "short fast-path update" })
+            }
+            if has_out {
+                c.fp_out_buf.push_bytes(rem[0..n])
+            }
+            pos += n
+            continue
+        }
+        if rem.len() < 4 {
+            fail Error.FastPath(fastpath.Error.Malformed { msg: "short fast-path update" })
+        }
+        let flags = rem[1]
+        let n = 4 + std.bytes.load_u16_le(rem, 2).to_u64()
+        if rem.len() < n {
+            fail Error.FastPath(fastpath.Error.Malformed { msg: "short fast-path update" })
+        }
+        let body = match (try c.bulk.decompress(rem[4..n], flags)) {
+            .Ok(v) => v
+            .Err(err) => fail Error.Mppc(err)
+        }
+        if body.len() > 0xFFFF {
+            fail Error.FastPath(fastpath.Error.TooBigPacket { length: body.len() })
+        }
+        if !has_out {
+            c.fp_out_buf.reserve(data.len() * 2)
+            if pos > 0 {
+                c.fp_out_buf.push_bytes(data[0..pos])
+            }
+            has_out = true
+        }
+        c.fp_out_buf.push_byte(hdr & ~0xC0)
+        c.fp_out_buf.push_u16_le(body.len().to_u16())
+        if body.len() > 0 {
+            c.fp_out_buf.push_bytes(body)
+        }
+        pos += n
+    }
+
+    if !has_out {
+        return copy_slice_vec(data)
+    }
+    let out = copy_slice_vec(c.fp_out_buf.view_of())
+    if c.fp_out_buf.cap() > MAX_DECOMPRESS_BUF_RETAIN {
+        c.fp_out_buf = std.bytes.Bytes.new()
+    } else {
+        c.fp_out_buf.clear()
+    }
+    out
+}
+
+/// Decompresses a slow-path `PDUTYPE_DATAPDU` body if MPPC-compressed, sharing
+/// `c.bulk` history with fast-path updates.
+pub fn Client.decompress_slowpath(mut c: Client, data: [u8]) -> Vec<u8> fails { Error } {
+    if data.len() < SHARE_DATA_HEADER_LEN || (std.bytes.load_u16_le(data, 2) & 0x0F) != 7 {
+        return copy_slice_vec(data)
+    }
+    let flags = data[15]
+    if flags == 0 {
+        return copy_slice_vec(data)
+    }
+    let body = match (try c.bulk.decompress(data[SHARE_DATA_HEADER_LEN..data.len()], flags)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Mppc(err)
+    }
+    let need = SHARE_DATA_HEADER_LEN + body.len()
+    c.slow_out_buf.clear()
+    c.slow_out_buf.reserve(need)
+    c.slow_out_buf.push_bytes(data[0..SHARE_DATA_HEADER_LEN])
+    if body.len() > 0 {
+        c.slow_out_buf.push_bytes(body)
+    }
+    let capped = if need > 0xFFFF { 0xFFFFu16 } else { need.to_u16() }
+    c.slow_out_buf.put_u16_le(0, capped)
+    c.slow_out_buf.set(15, 0)
+    c.slow_out_buf.put_u16_le(16, 0)
+    let out = copy_slice_vec(c.slow_out_buf.view_of())
+    if c.slow_out_buf.cap() > MAX_DECOMPRESS_BUF_RETAIN {
+        c.slow_out_buf = std.bytes.Bytes.new()
+    } else {
+        c.slow_out_buf.clear()
+    }
+    out
+}
+
+/// Normalizes a slow-path graphics update (`Bitmap`, `Palette`, `Synchronize`) into
+/// fast-path update framing `[code:1][size:2 LE][updateType:2 LE][data...]`.
+pub fn Client.build_slowpath_update(mut c: Client, update_type: u16, update_data: [u8]) -> Option<Vec<u8>>
+    fails { Error } {
+    let fp_code: u8 = match update_type {
+        SLOW_PATH_UPDATE_TYPE_BITMAP => FASTPATH_UPDATE_CODE_BITMAP
+        SLOW_PATH_UPDATE_TYPE_PALETTE => FASTPATH_UPDATE_CODE_PALETTE
+        SLOW_PATH_UPDATE_TYPE_SYNCHRONIZE => FASTPATH_UPDATE_CODE_SYNCHRONIZE
+        _ => return .None
+    }
+    if update_data.len() > 0xFFFD {
+        fail Error.Pdu(pdu.Error.Overflow {
+            msg: "slow-path graphics update too large: ${update_data.len()} bytes",
+        })
+    }
+    let total_size = (2 + update_data.len()).to_u16()
+    let need = 5 + update_data.len()
+    c.slow_fp_buf.clear()
+    c.slow_fp_buf.reserve(need)
+    c.slow_fp_buf.push_byte(fp_code)
+    c.slow_fp_buf.push_u16_le(total_size)
+    c.slow_fp_buf.push_u16_le(update_type)
+    if update_data.len() > 0 {
+        c.slow_fp_buf.push_bytes(update_data)
+    }
+    let out = copy_slice_vec(c.slow_fp_buf.view_of())
+    if c.slow_fp_buf.cap() > MAX_DECOMPRESS_BUF_RETAIN {
+        c.slow_fp_buf = std.bytes.Bytes.new()
+    } else {
+        c.slow_fp_buf.clear()
+    }
+    .Some(out)
+}
+
+/// Handles a decompressed slow-path Share Control / Share Data PDU payload.
+pub fn Client.handle_slowpath_data(mut c: Client, channel_id: u16, data: [u8]) -> Option<Update>
+    needs { std.Log }
+    fails { Error } {
+    if data.len() < 6 {
+        fail Error.Pdu(pdu.Error.Truncated { need: 6, got: data.len(), context: "ShareControlHeader" })
+    }
+    let pdu_type = pdu.Type.from_u16(std.bytes.load_u16_le(data, 2))
+    std.Log.debug("x224 channel=$channel_id pduType=${pdu_type.to_u16()}")
+    if pdu_type.is_deactivate_all() {
+        fail Error.Pdu(pdu.Error.DeactivateAll)
+    }
+    if data.len() < SHARE_DATA_HEADER_LEN {
+        fail Error.Pdu(pdu.Error.Truncated {
+            need: SHARE_DATA_HEADER_LEN,
+            got: data.len(),
+            context: "ShareDataHeader",
+        })
+    }
+    let t2 = pdu.Type2.from_u8(data[14])
+    let body = data[SHARE_DATA_HEADER_LEN..data.len()]
+    if t2.is_update() {
+        if body.len() < 2 {
+            fail Error.Pdu(pdu.Error.Truncated { need: 2, got: body.len(), context: "SlowPathUpdateType" })
+        }
+        let update_type = std.bytes.load_u16_le(body, 0)
+        if c.build_slowpath_update(update_type, body[2..body.len()])? is .Some(fp_data) {
+            return .Some(Update { data: fp_data, reactivated: false })
+        }
+        return .None
+    }
+    if t2.is_error_info() {
+        match (try pdu.ErrorInfoPDUData.deserialize(body)) {
+            .Ok((ei, _)) => {
+                std.Log.warn("Received error info: ${ei.message()}")
+                c.last_error_info_code = ei.error_info
+            }
+            .Err(err) => {
+                std.Log.warn("Error deserializing error info PDU: ${err.message()}")
+            }
+        }
+    }
+    .None
+}
+
+/// Dispatches an inbound X.224/MCS payload (headless/unit-testable entry point).
+/// Handles RDPSND audio, static virtual channels (including DRDYNVC/EGFX/DisplayControl),
+/// auto-detect requests, slow-path updates, `ErrorInfo`, and propagates `DeactivateAll`.
+pub fn Client.process_x224_payload(mut c: Client, channel_id: u16, payload: [u8]) -> Option<Update>
+    needs { wire.Transport, std.sys.Clock, std.Log }
+    fails { Error } {
+    std.Log.debug("x224 on channel $channel_id")
+
+    if c.rdpsnd_ch == 0 && c.audio.is_some() {
+        if c.channel_id_map.get_cloned(audio.CHANNEL_RDPSND) is .Some(id) && id != 0 {
+            c.rdpsnd_ch = id
+        }
+    }
+    if c.rdpsnd_ch != 0 && channel_id == c.rdpsnd_ch {
+        if (try c.handle_rdpsnd(payload)) is .Err(err) {
+            std.Log.debug("Audio: ${err.message()}")
+        }
+        return .None
+    }
+
+    match (try c.handle_static_channel_data(channel_id, payload)) {
+        .Ok(true) => return .None
+        .Ok(false) => ()
+        .Err(err) => {
+            std.Log.debug("Virtual channel $channel_id: ${err.message()}")
+            return .None
+        }
+    }
+
+    if is_autodetect(payload) {
+        c.handle_autodetect(payload[4..payload.len()])?
+        return .None
+    }
+
+    let decomp = c.decompress_slowpath(payload)?
+    c.handle_slowpath_data(channel_id, decomp)?
+}
+
+/// Decompresses and wraps an inbound Fast-Path update payload (headless/unit-testable entry point).
+pub fn Client.process_fastpath_payload(mut c: Client, data: [u8]) -> Update fails { Error } {
+    let decompressed = c.decompress_fastpath(data)?
+    Update { data: decompressed, reactivated: false }
+}
+
+/// Reads the next screen update from the server, transparently handling virtual channels,
+/// auto-detection, slow-path PDUs, and `DeactivateAll` reactivation.
+pub fn Client.read_update(mut c: Client) -> Update
+    needs { wire.Transport, std.sys.Clock, std.Log }
+    fails { Error } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        if c.closed {
+            fail Error.Closed
+        }
+        let proto = c.receive_protocol()?
+        c.pdus_read += 1
+
+        if proto.is_x224() {
+            rx.clear()
+            let ch_id = c.receive_mcs_into(mut rx)?
+            match (try c.process_x224_payload(ch_id, rx.view_of())) {
+                .Ok(.Some(u)) => {
+                    return u
+                }
+                .Ok(.None) => continue
+                .Err(Error.Pdu(pdu.Error.DeactivateAll)) => {
+                    c.reactivate()?
+                    push_event(mut c, .Reactivated {
+                        width: c.desktop_width,
+                        height: c.desktop_height,
+                    })
+                    return Update { data: [], reactivated: true }
+                }
+                .Err(err) => fail err
+            }
+        }
+
+        rx.clear()
+        c.receive_fastpath_into(mut rx)?
+        return c.process_fastpath_payload(rx.view_of())?
+    }
+}
+
+/// Returns the next typed `Event` in FIFO order, reading frames from the server
+/// until an event (display update, reactivation, audio, graphics, channel, or net metrics)
+/// is available.
+pub fn Client.next_event(mut c: Client) -> Event
+    needs { wire.Transport, std.sys.Clock, std.Log }
+    fails { Error } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        if c.pop_event() is .Some(ev) {
+            return ev
+        }
+        if c.closed {
+            fail Error.Closed
+        }
+        let proto = c.receive_protocol()?
+        c.pdus_read += 1
+
+        if proto.is_x224() {
+            rx.clear()
+            let ch_id = c.receive_mcs_into(mut rx)?
+            match (try c.process_x224_payload(ch_id, rx.view_of())) {
+                .Ok(.Some(u)) => {
+                    return .DisplayUpdate(u.data)
+                }
+                .Ok(.None) => continue
+                .Err(Error.Pdu(pdu.Error.DeactivateAll)) => {
+                    c.reactivate()?
+                    return .Reactivated {
+                        width: c.desktop_width,
+                        height: c.desktop_height,
+                    }
+                }
+                .Err(err) => fail err
+            }
+        }
+
+        rx.clear()
+        c.receive_fastpath_into(mut rx)?
+        let u = c.process_fastpath_payload(rx.view_of())?
+        return .DisplayUpdate(u.data)
+    }
+}

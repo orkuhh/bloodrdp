@@ -1,0 +1,275 @@
+namespace drdynvc
+
+test "caps pdu deserialize validates command" {
+    let valid = CapsPdu { version: CAPS_VERSION_2 }.encode()
+    let got = parse_caps(valid)?
+    assert got.version == CAPS_VERSION_2
+
+    let bad: [u8; 4] = [CMD_CREATE << 4, 0x00, 0x02, 0x00]
+    let res: Option<Error> = try {
+        let _ = parse_caps(bad)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert res == .Some(.UnexpectedCommand { expected: CMD_CAPS, got: CMD_CREATE })
+
+    let short: [u8; 3] = [CMD_CAPS << 4, 0x00, 0x02]
+    let short_err: Option<Error> = try {
+        let _ = parse_caps(short)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert short_err == .Some(.TooShort)
+}
+
+test "create response pdu serialize width selection and promotion" {
+    let cases: Vec<(u8, u32, u8, u64)> = [
+        (0, 0x42, 0, 6),
+        (0, 0x100, 2, 9),
+        (1, 0x1234, 1, 7),
+        (1, 0x10000, 2, 9),
+        (3, 7, 2, 9),
+    ]
+    for tc in cases {
+        let (cb_in, ch_id, want_cb, want_len) = tc
+        let raw = CreateResponsePdu {
+            channel_id: ch_id,
+            creation_code: CREATE_RESULT_OK,
+        }.encode(cb_in)
+        assert raw.len() == want_len
+        let (hdr, rem) = parse_pdu(raw)?
+        assert hdr.cmd == CMD_CREATE
+        assert hdr.cb_ch_id == want_cb
+        let (parsed_id, tail) = read_channel_id(rem, hdr.cb_ch_id)?
+        assert parsed_id == ch_id
+        assert tail.len() == 4
+        assert std.bytes.load_u32_le(tail, 0) == CREATE_RESULT_OK
+    }
+}
+
+test "create request parsing strips NUL terminator" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(Header { cb_ch_id: 0, sp: 0, cmd: CMD_CREATE }.encode())
+    raw.push_byte(9)
+    raw.push_str("custom::demo")
+    raw.push_byte(0)
+    let (hdr, rem) = parse_pdu(raw)?
+    assert hdr.cmd == CMD_CREATE
+    let req = parse_create_request(hdr.cb_ch_id, rem)?
+    assert req.channel_id == 9
+    assert req.channel_name == "custom::demo"
+}
+
+test "data pdu, data first header, close, and parse errors" {
+    let empty: [u8; 0] = []
+    let empty_err: Option<Error> = try {
+        let _ = parse_pdu(empty)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert empty_err == .Some(.TooShort)
+
+    let four: [u8; 4] = [0x01, 0x02, 0x03, 0x04]
+    let sel_err: Option<Error> = try {
+        let _ = read_channel_id(four, 3)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert sel_err == .Some(.InvalidChannelIdSelector { selector: 3 })
+
+    let len_sel_err: Option<Error> = try {
+        let _ = read_length(four, 3)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert len_sel_err == .Some(.InvalidLengthSelector { selector: 3 })
+
+    let raw = encode_data(0x010203, b"hi")
+    let (hdr, rem) = parse_pdu(raw)?
+    assert hdr.cmd == CMD_DATA
+    assert hdr.cb_ch_id == 2
+    let (ch_id, payload) = read_channel_id(rem, hdr.cb_ch_id)?
+    assert ch_id == 0x010203
+    assert payload.eq(b"hi")
+
+    let first_buf = std.bytes.Bytes.new()
+    let hn = encode_data_first_header(5, 300, mut first_buf)
+    assert hn == 4
+    let (fhdr, frem) = parse_pdu(first_buf)?
+    assert fhdr.cmd == CMD_DATA_FIRST
+    assert fhdr.cb_ch_id == 0
+    assert fhdr.sp == 1
+    let (fch, flen_bytes) = read_channel_id(frem, fhdr.cb_ch_id)?
+    assert fch == 5
+    let (ftotal, ftail) = read_length(flen_bytes, fhdr.sp)?
+    assert ftotal == 300
+    assert ftail.len() == 0
+
+    let close_raw = encode_close(0x1234)
+    let (chdr, crem) = parse_pdu(close_raw)?
+    assert chdr.cmd == CMD_CLOSE
+    assert chdr.cb_ch_id == 1
+    let (cch, ctail) = read_channel_id(crem, chdr.cb_ch_id)?
+    assert cch == 0x1234
+    assert ctail.len() == 0
+}
+
+test "soft sync request and response round trip and validation" {
+    let req_buf = std.bytes.Bytes.new()
+    req_buf.push_byte(Header { cb_ch_id: 0, sp: 0, cmd: CMD_SOFT_SYNC_REQUEST }.encode())
+    req_buf.push_byte(0)
+    req_buf.push_u32_le(12)
+    req_buf.push_u16_le(0x0002)
+    req_buf.push_u16_le(1)
+    req_buf.push_u32_le(0x00000001)
+    req_buf.push_u16_le(42)
+    let req = parse_soft_sync_request(req_buf)?
+    assert req.flags == 0x0002
+    assert req.channel_list.len() == 1
+    assert req.channel_list[0].tunnel_type == 1
+    assert req.channel_list[0].channel_ids == 42
+
+    let bad_req = std.bytes.Bytes.new()
+    bad_req.push_byte(Header { cb_ch_id: 0, sp: 0, cmd: CMD_SOFT_SYNC_REQUEST }.encode())
+    bad_req.push_byte(0)
+    bad_req.push_u32_le(100)
+    bad_req.push_u16_le(0x0002)
+    let bad_err: Option<Error> = try {
+        let _ = parse_soft_sync_request(bad_req)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_err == .Some(.InvalidSoftSync)
+
+    let resp = SoftSyncResponsePdu { tunnels_to_switch: [1, 3] }.encode()
+    assert resp.len() == 16
+    assert Header.decode(resp[0]).cmd == CMD_SOFT_SYNC_RESPONSE
+    assert std.bytes.load_u32_le(resp, 4) == 2
+    assert std.bytes.load_u32_le(resp, 8) == 1
+    assert std.bytes.load_u32_le(resp, 12) == 3
+}
+
+test "reassembler enforces max size, trims single-chunk padding, and drops overflow" {
+    let r = Reassembler.new(64)
+
+    // Single-chunk DATA_FIRST with trailing padding slices to declared total.
+    let single = std.bytes.Bytes.new()
+    single.push_byte(6)
+    single.push_bytes(b"OK!?")
+    single.push_bytes(b"AB")
+    single.push_bytes([0xDE, 0xAD, 0xBE, 0xEF, 0x99])
+    let got_single = r.push_first(5, 0, single)?
+    assert got_single is .Some(v) && v.view_of().eq(b"OK!?AB")
+    assert !r.is_active(5)
+
+    // Multi-chunk reassembly completes cleanly.
+    let p1 = std.bytes.Bytes.new()
+    p1.push_u16_le(10)
+    p1.push_bytes(b"hello")
+    assert r.push_first(7, 1, p1)?.is_none()
+    assert r.is_active(7)
+    let p2 = r.push_data(7, b"world")?
+    assert p2 is .Some(msg) && msg.view_of().eq(b"helloworld")
+    assert !r.is_active(7)
+
+    // Declared total above max_message_size is rejected and clears partial state.
+    let huge = std.bytes.Bytes.new()
+    huge.push_u32_le(65)
+    let huge_err: Option<Error> = try {
+        let _ = r.push_first(7, 2, huge)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert huge_err == .Some(.MessageTooLarge { size: 65, limit: 64 })
+    assert !r.is_active(7)
+
+    // Overflow on continuation chunk fails and evicts partial state.
+    let start = std.bytes.Bytes.new()
+    start.push_byte(60)
+    start.push_bytes([0xAAu8; 40])
+    assert r.push_first(8, 0, start)?.is_none()
+    let ovf_err: Option<Error> = try {
+        let _ = r.push_data(8, [0xBBu8; 30])?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert ovf_err is .Some(.MessageTooLarge { .. })
+    assert !r.is_active(8)
+}
+
+test "channel table rejects id 0 and handles id and name collisions cleanly" {
+    let t = ChannelTable.new(1024)
+    assert !t.open(0, "custom::a")
+    assert t.name_of(0).is_none()
+    assert t.id_of("custom::a").is_none()
+
+    // Open custom::a on ID 5, start partial message, then collide with display control on ID 5.
+    assert t.open(5, "custom::a")
+    assert t.id_of("custom::a") == .Some(5)
+    let partial = std.bytes.Bytes.new()
+    partial.push_u16_le(20)
+    partial.push_bytes(b"part")
+    assert t.receive_data(5, true, 1, partial)?.is_none()
+
+    assert t.open(5, "Microsoft::Windows::RDS::DisplayControl")
+    assert t.id_of("custom::a").is_none()
+    assert t.id_of("Microsoft::Windows::RDS::DisplayControl") == .Some(5)
+    // Stale partial buffer must have been evicted, so DATA delivers directly.
+    let direct = t.receive_data(5, false, 0, b"fresh")?
+    assert direct is .Some(d) && d.view_of().eq(b"fresh")
+
+    // Reopening same name on new ID evicts old ID.
+    assert t.open(9, "Microsoft::Windows::RDS::DisplayControl")
+    assert t.name_of(5).is_none()
+    assert t.id_of("Microsoft::Windows::RDS::DisplayControl") == .Some(9)
+    assert t.receive_data(5, false, 0, b"dropped")?.is_none()
+
+    let closed_name = t.close(9)
+    assert closed_name == .Some("Microsoft::Windows::RDS::DisplayControl")
+    assert t.id_of("Microsoft::Windows::RDS::DisplayControl").is_none()
+    assert t.close(9).is_none()
+}
+
+test "reassembler and channel table cap concurrent partial messages and open channels" {
+    let r = Reassembler.new(1024)
+    let partial = std.bytes.Bytes.new()
+    partial.push_u16_le(20)
+    partial.push_bytes(b"part")
+    for i in 1u32..=MAX_PARTIAL_MESSAGES.to_u32() {
+        assert r.push_first(i, 1, partial)?.is_none()
+    }
+    // Replacing an existing channel's partial message is still allowed.
+    assert r.push_first(1, 1, partial)?.is_none()
+    // A new channel past MAX_PARTIAL_MESSAGES must be rejected.
+    let overflow_err: Option<Error> = try {
+        let _ = r.push_first(MAX_PARTIAL_MESSAGES.to_u32() + 1, 1, partial)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert overflow_err == .Some(.TooManyPartialMessages {
+        count: MAX_PARTIAL_MESSAGES,
+        limit: MAX_PARTIAL_MESSAGES,
+    })
+    // Evicting one slot allows a new partial message to proceed.
+    r.evict(1)
+    assert r.push_first(MAX_PARTIAL_MESSAGES.to_u32() + 1, 1, partial)?.is_none()
+
+    let t = ChannelTable.new(1024)
+    for i in 1u32..=MAX_OPEN_CHANNELS.to_u32() {
+        assert t.open(i, "ch-$i")
+    }
+    // Past MAX_OPEN_CHANNELS, brand-new channels are rejected, while collisions still succeed.
+    assert !t.open(MAX_OPEN_CHANNELS.to_u32() + 1, "ch-overflow")
+    assert t.open(1, "ch-replaced")
+    assert t.close(1) == .Some("ch-replaced")
+    assert t.open(MAX_OPEN_CHANNELS.to_u32() + 1, "ch-overflow")
+}

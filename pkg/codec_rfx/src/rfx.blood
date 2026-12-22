@@ -1,0 +1,206 @@
+namespace codec_rfx
+
+/// Width and height of a RemoteFX tile in pixels.
+pub const TILE_SIZE: u64 = 64
+
+/// Number of pixels in a single RemoteFX tile (`64 * 64`).
+pub const TILE_PIXELS: u64 = TILE_SIZE * TILE_SIZE
+
+/// Byte size of a decoded RGBA RemoteFX tile (`4096 * 4`).
+pub const TILE_RGBA_SIZE: u64 = TILE_PIXELS * 4
+
+/// Run-Length Golomb-Rice mode 1 entropy coding.
+pub const RLGR1: u8 = 1
+
+/// Run-Length Golomb-Rice mode 3 entropy coding.
+pub const RLGR3: u8 = 3
+
+/// `TS_RFX_SYNC` block type.
+pub const BLOCK_SYNC: u16 = 0xCCC0
+
+/// `TS_RFX_CODEC_VERSIONS` block type.
+pub const BLOCK_CODEC_VERSIONS: u16 = 0xCCC1
+
+/// `TS_RFX_CHANNELS` block type.
+pub const BLOCK_CHANNELS: u16 = 0xCCC2
+
+/// `TS_RFX_CONTEXT` block type.
+pub const BLOCK_CONTEXT: u16 = 0xCCC3
+
+/// `TS_RFX_FRAME_BEGIN` block type.
+pub const BLOCK_FRAME_BEGIN: u16 = 0xCCC4
+
+/// `TS_RFX_FRAME_END` block type.
+pub const BLOCK_FRAME_END: u16 = 0xCCC5
+
+/// `TS_RFX_REGION` block type.
+pub const BLOCK_REGION: u16 = 0xCCC6
+
+/// `WBT_EXTENSION` block type carrying `TS_RFX_TILESET`.
+pub const BLOCK_EXTENSION: u16 = 0xCCC7
+
+/// `regionType` field in `TS_RFX_REGION`.
+pub const BLOCK_REGION_TYPE: u16 = 0xCAC1
+
+/// `TS_RFX_TILESET` subtype of a `BLOCK_EXTENSION` block.
+pub const BLOCK_TILESET: u16 = 0xCAC2
+
+/// `TS_RFX_TILE` entry within a tileset.
+pub const BLOCK_TILE: u16 = 0xCAC3
+
+/// `TS_RFX_SYNC` magic value.
+pub const SYNC_MAGIC: u32 = 0xCACCACCA
+
+/// RemoteFX protocol version 1.0 identifier.
+pub const VERSION_1_0: u16 = 0x0100
+
+/// Wire flag for RLGR1 entropy coding.
+pub const ENTROPY_RLGR1: u16 = 0x01
+
+/// Wire flag for RLGR3 entropy coding.
+pub const ENTROPY_RLGR3: u16 = 0x04
+
+/// Subband coefficient offsets in the MS-RDPRFX 3.1.8.1.7 band layout.
+pub const OFFSET_HL1: u64 = 0
+pub const OFFSET_LH1: u64 = 1024
+pub const OFFSET_HH1: u64 = 2048
+pub const OFFSET_HL2: u64 = 3072
+pub const OFFSET_LH2: u64 = 3328
+pub const OFFSET_HH2: u64 = 3584
+pub const OFFSET_HL3: u64 = 3840
+pub const OFFSET_LH3: u64 = 3904
+pub const OFFSET_HH3: u64 = 3968
+pub const OFFSET_LL3: u64 = 4032
+
+/// Maximum quantization entries accepted in a single tileset (wire field is `u8`).
+pub const MAX_QUANT_VALUES: u64 = 255
+
+/// Maximum region rectangles accepted in a single `TS_RFX_REGION` block.
+pub const MAX_RECTS: u64 = 16384
+
+/// Maximum tiles accepted in a single tileset (covers a full 8192x8192 frame).
+pub const MAX_TILES: u64 = 16384
+
+/// Errors returned by the RemoteFX decoder.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidBlockType { block_type: u16 }
+    InvalidBlockLength
+    InvalidHeader
+    InvalidTileData
+    RlgrDecode
+    InvalidQuantValues
+    NoEntropyMode
+    TooManyRects { count: u64 }
+    TooManyTiles { count: u64 }
+    InvalidDimensions { width: u16, height: u16 }
+}
+
+/// `TS_RFX_RECT` dirty region rectangle.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: u16
+    pub y: u16
+    pub width: u16
+    pub height: u16
+}
+
+/// Decoded 64x64 RGBA tile (`rgba` holds `TILE_RGBA_SIZE` bytes, top-down, A=255).
+pub struct Tile {
+    pub x: u16
+    pub y: u16
+    pub rgba: Vec<u8>
+}
+
+/// Creates a decoded tile with zero-initialized RGBA storage.
+pub fn Tile.new(x: u16, y: u16) -> Tile {
+    Tile { x, y, rgba: std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE)) }
+}
+
+/// Encoded single-tile input accepted by `decode_tile`.
+pub struct TileData {
+    pub mode: u8
+    pub q_y: Quant
+    pub q_cb: Quant
+    pub q_cr: Quant
+    pub y: Vec<u8>
+    pub cb: Vec<u8>
+    pub cr: Vec<u8>
+}
+
+/// Decoded RemoteFX frame returned by `parse_rfx_message`.
+pub struct Frame {
+    pub frame_idx: u32
+    pub tiles: Vec<Tile>
+    pub rects: Vec<Rect>
+}
+
+/// Creates an empty `Frame`.
+pub fn Frame.new() -> Frame {
+    Frame { frame_idx: 0, tiles: [], rects: [] }
+}
+
+/// Reusable working memory for decoding one RemoteFX tile without heap allocations.
+pub struct TileScratch {
+    priv y: Vec<i16>
+    priv cb: Vec<i16>
+    priv cr: Vec<i16>
+    priv tmp: Vec<i16>
+}
+
+priv fn zero_i16_vec(n: u64) -> Vec<i16> {
+    let v = Vec.with_capacity<i16>(n)
+    for _ in 0..n {
+        v.push(0)
+    }
+    v
+}
+
+/// Allocates a reusable `TileScratch` holding four `TILE_PIXELS`-element `i16` buffers.
+pub fn TileScratch.new() -> TileScratch {
+    TileScratch {
+        y: zero_i16_vec(TILE_PIXELS),
+        cb: zero_i16_vec(TILE_PIXELS),
+        cr: zero_i16_vec(TILE_PIXELS),
+        tmp: zero_i16_vec(TILE_PIXELS),
+    }
+}
+
+/// Internal parsed tile descriptor referencing byte ranges inside the message slice.
+@derive(Copy, Eq, Show)
+priv struct TileJob {
+    priv tx: u16
+    priv ty: u16
+    priv mode: u8
+    priv q_y: Quant
+    priv q_cb: Quant
+    priv q_cr: Quant
+    priv y_off: u32
+    priv y_len: u16
+    priv cb_off: u32
+    priv cb_len: u16
+    priv cr_off: u32
+    priv cr_len: u16
+}
+
+/// Decoder state updated by RemoteFX header blocks and reused across messages.
+pub struct Context {
+    pub width: u16
+    pub height: u16
+    pub entropy_mode: u8
+    priv scratch: TileScratch
+    priv jobs: Vec<TileJob>
+    priv quants: Vec<Quant>
+}
+
+/// Returns a `Context` with no header messages seen yet.
+pub fn Context.new() -> Context {
+    Context {
+        width: 0,
+        height: 0,
+        entropy_mode: 0,
+        scratch: TileScratch.new(),
+        jobs: [],
+        quants: [],
+    }
+}

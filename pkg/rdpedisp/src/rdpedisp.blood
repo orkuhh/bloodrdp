@@ -1,0 +1,247 @@
+namespace rdpedisp
+
+/// Dynamic virtual channel name for Display Control (MS-RDPEDISP).
+pub const CHANNEL_NAME: str = "Microsoft::Windows::RDS::DisplayControl"
+
+// PDU types (MS-RDPEDISP 2.2.2).
+pub const PDU_TYPE_CAPS: u32 = 0x00000005
+pub const PDU_TYPE_MONITOR_LAYOUT: u32 = 0x00000002
+
+/// Fixed wire size of a `DISPLAYCONTROL_MONITOR_LAYOUT` structure (40 bytes).
+pub const MONITOR_LAYOUT_SIZE: u64 = 40
+
+// Monitor flags.
+pub const MONITOR_FLAG_PRIMARY: u32 = 0x00000001
+
+// Orientation values in degrees.
+pub const ORIENTATION_LANDSCAPE: u32 = 0
+pub const ORIENTATION_PORTRAIT: u32 = 90
+pub const ORIENTATION_LANDSCAPE_FLIPPED: u32 = 180
+pub const ORIENTATION_PORTRAIT_FLIPPED: u32 = 270
+
+// Display Control monitor dimension bounds enforced by FreeRDP.
+pub const MIN_MONITOR_DIM: u32 = 200
+pub const MAX_MONITOR_DIM: u32 = 8192
+
+/// Failure returned when parsing malformed MS-RDPEDISP PDUs.
+@derive(Copy, Eq, Show)
+pub enum DispError {
+    TooShort { need: u64, got: u64 }
+    UnexpectedPduType { expected: u32, got: u32 }
+    InvalidLength { length: u32 }
+    InvalidLayoutSize { size: u32 }
+    ExcessiveMonitorCount { count: u32, remaining: u64 }
+}
+
+/// `DISPLAYCONTROL_CAPS_PDU` (MS-RDPEDISP 2.2.2.1).
+@derive(Copy, Eq, Show)
+pub struct CapsPdu {
+    pub max_num_monitors: u32
+    pub max_monitor_area_factor_a: u32
+    pub max_monitor_area_factor_b: u32
+    pub max_monitor_area_size: u32
+}
+
+/// Parses a `DISPLAYCONTROL_CAPS_PDU` (20 bytes minimum), saturating total area to `u32::MAX`.
+pub fn parse_caps(data: [u8]) -> CapsPdu fails { DispError } {
+    if data.len() < 20 {
+        fail .TooShort { need: 20, got: data.len() }
+    }
+    let pdu_type = std.bytes.load_u32_le(data, 0)
+    if pdu_type != PDU_TYPE_CAPS {
+        fail .UnexpectedPduType { expected: PDU_TYPE_CAPS, got: pdu_type }
+    }
+    let length = std.bytes.load_u32_le(data, 4)
+    if length < 20 {
+        fail .InvalidLength { length }
+    }
+    let max_num_monitors = std.bytes.load_u32_le(data, 8)
+    let factor_a = std.bytes.load_u32_le(data, 12)
+    let factor_b = std.bytes.load_u32_le(data, 16)
+    let max_u32 = std.u32.MAX.to_u64()
+    let ab_raw = factor_a.to_u64() * factor_b.to_u64()
+    let ab = if ab_raw > max_u32 { max_u32 } else { ab_raw }
+    let area_raw = max_num_monitors.to_u64() * ab
+    let area = if area_raw > max_u32 { max_u32 } else { area_raw }
+    CapsPdu {
+        max_num_monitors,
+        max_monitor_area_factor_a: factor_a,
+        max_monitor_area_factor_b: factor_b,
+        max_monitor_area_size: area.to_u32(),
+    }
+}
+
+/// Encodes a `DISPLAYCONTROL_CAPS_PDU` into a 20-byte wire buffer.
+pub fn CapsPdu.encode(c: CapsPdu) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(20)
+    out.push_u32_le(PDU_TYPE_CAPS)
+    out.push_u32_le(20)
+    out.push_u32_le(c.max_num_monitors)
+    out.push_u32_le(c.max_monitor_area_factor_a)
+    out.push_u32_le(c.max_monitor_area_factor_b)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `DISPLAYCONTROL_MONITOR_LAYOUT` entry (MS-RDPEDISP 2.2.2.2.1), 40 bytes on the wire.
+@derive(Copy, Eq, Show)
+pub struct MonitorDef {
+    pub flags: u32
+    pub left: i32
+    pub top: i32
+    pub width: u32
+    pub height: u32
+    pub physical_width: u32
+    pub physical_height: u32
+    pub orientation: u32
+    pub desktop_scale_factor: u32
+    pub device_scale_factor: u32
+}
+
+/// Appends the 40-byte wire encoding of `m` to `out`.
+pub fn MonitorDef.encode_into(m: MonitorDef, mut out: std.bytes.Bytes) {
+    out.push_u32_le(m.flags)
+    out.push_u32_le(m.left.to_u32())
+    out.push_u32_le(m.top.to_u32())
+    out.push_u32_le(m.width)
+    out.push_u32_le(m.height)
+    out.push_u32_le(m.physical_width)
+    out.push_u32_le(m.physical_height)
+    out.push_u32_le(m.orientation)
+    out.push_u32_le(m.desktop_scale_factor)
+    out.push_u32_le(m.device_scale_factor)
+}
+
+/// Encodes a single `MonitorDef` into a 40-byte `Vec<u8>`.
+pub fn MonitorDef.encode(m: MonitorDef) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(MONITOR_LAYOUT_SIZE)
+    m.encode_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses a single 40-byte `MonitorDef` from `data`.
+pub fn parse_monitor_def(data: [u8]) -> MonitorDef fails { DispError } {
+    if data.len() < MONITOR_LAYOUT_SIZE {
+        fail .TooShort { need: MONITOR_LAYOUT_SIZE, got: data.len() }
+    }
+    MonitorDef {
+        flags: std.bytes.load_u32_le(data, 0),
+        left: std.bytes.load_u32_le(data, 4).to_i32(),
+        top: std.bytes.load_u32_le(data, 8).to_i32(),
+        width: std.bytes.load_u32_le(data, 12),
+        height: std.bytes.load_u32_le(data, 16),
+        physical_width: std.bytes.load_u32_le(data, 20),
+        physical_height: std.bytes.load_u32_le(data, 24),
+        orientation: std.bytes.load_u32_le(data, 28),
+        desktop_scale_factor: std.bytes.load_u32_le(data, 32),
+        device_scale_factor: std.bytes.load_u32_le(data, 36),
+    }
+}
+
+/// `DISPLAYCONTROL_MONITOR_LAYOUT_PDU` (MS-RDPEDISP 2.2.2.2).
+@derive(Eq, Show)
+pub struct MonitorLayoutPdu {
+    pub monitors: Vec<MonitorDef>
+}
+
+/// Creates a `MonitorLayoutPdu` taking ownership of `monitors`.
+pub fn MonitorLayoutPdu.new(move monitors: Vec<MonitorDef>) -> MonitorLayoutPdu {
+    MonitorLayoutPdu { monitors }
+}
+
+/// Creates a `MonitorLayoutPdu` with a single primary landscape monitor at 100% scaling.
+pub fn MonitorLayoutPdu.single(width: u32, height: u32) -> MonitorLayoutPdu {
+    MonitorLayoutPdu {
+        monitors: [MonitorDef {
+            flags: MONITOR_FLAG_PRIMARY,
+            left: 0,
+            top: 0,
+            width,
+            height,
+            physical_width: 0,
+            physical_height: 0,
+            orientation: ORIENTATION_LANDSCAPE,
+            desktop_scale_factor: 100,
+            device_scale_factor: 100,
+        }],
+    }
+}
+
+/// Clamps width (rounded down to an even number) and height into `200..=8192`.
+priv fn clamp_monitor(m: MonitorDef) -> MonitorDef {
+    let w = m.width - (m.width % 2)
+    let clamped_w = if w < MIN_MONITOR_DIM {
+        MIN_MONITOR_DIM
+    } else if w > MAX_MONITOR_DIM {
+        MAX_MONITOR_DIM
+    } else {
+        w
+    }
+    let clamped_h = if m.height < MIN_MONITOR_DIM {
+        MIN_MONITOR_DIM
+    } else if m.height > MAX_MONITOR_DIM {
+        MAX_MONITOR_DIM
+    } else {
+        m.height
+    }
+    MonitorDef { width: clamped_w, height: clamped_h, ..m }
+}
+
+/// Appends the wire encoding of `MonitorLayoutPdu` to `out`, enforcing width/height clamping.
+pub fn MonitorLayoutPdu.encode_into(m: MonitorLayoutPdu, mut out: std.bytes.Bytes) {
+    let count = m.monitors.len()
+    let length = 16 + count * MONITOR_LAYOUT_SIZE
+    out.push_u32_le(PDU_TYPE_MONITOR_LAYOUT)
+    out.push_u32_le(length.to_u32())
+    out.push_u32_le(MONITOR_LAYOUT_SIZE.to_u32())
+    out.push_u32_le(count.to_u32())
+    for mon in m.monitors {
+        let clamped = clamp_monitor(mon)
+        clamped.encode_into(mut out)
+    }
+}
+
+/// Encodes `MonitorLayoutPdu` into a new `Vec<u8>`.
+pub fn MonitorLayoutPdu.encode(m: MonitorLayoutPdu) -> Vec<u8> {
+    let length = 16 + m.monitors.len() * MONITOR_LAYOUT_SIZE
+    let out = std.bytes.Bytes.with_capacity(length)
+    m.encode_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses a `DISPLAYCONTROL_MONITOR_LAYOUT_PDU` with strict header and count bounds validation.
+pub fn parse_monitor_layout(data: [u8]) -> MonitorLayoutPdu fails { DispError } {
+    if data.len() < 16 {
+        fail .TooShort { need: 16, got: data.len() }
+    }
+    let pdu_type = std.bytes.load_u32_le(data, 0)
+    if pdu_type != PDU_TYPE_MONITOR_LAYOUT {
+        fail .UnexpectedPduType { expected: PDU_TYPE_MONITOR_LAYOUT, got: pdu_type }
+    }
+    let length = std.bytes.load_u32_le(data, 4)
+    if length < 16 || length.to_u64() > data.len() {
+        fail .InvalidLength { length }
+    }
+    let layout_size = std.bytes.load_u32_le(data, 8)
+    if layout_size.to_u64() != MONITOR_LAYOUT_SIZE {
+        fail .InvalidLayoutSize { size: layout_size }
+    }
+    let count = std.bytes.load_u32_le(data, 12)
+    let rem = data[16..length.to_u64()]
+    if count.to_u64() > rem.len() / MONITOR_LAYOUT_SIZE {
+        fail .ExcessiveMonitorCount { count, remaining: rem.len() }
+    }
+    let monitors: Vec<MonitorDef> = Vec.with_capacity(count.to_u64())
+    for i in 0..count.to_u64() {
+        let off = i * MONITOR_LAYOUT_SIZE
+        monitors.push(parse_monitor_def(rem[off..off + MONITOR_LAYOUT_SIZE])?)
+    }
+    MonitorLayoutPdu { monitors }
+}
+
+/// Reads the 4-byte little-endian MS-RDPEDISP PDU type header.
+pub fn parse_pdu_type(data: [u8]) -> u32 fails { DispError } {
+    if data.len() < 4 {
+        fail .TooShort { need: 4, got: data.len() }
+    }
+    std.bytes.load_u32_le(data, 0)
+}

@@ -1,0 +1,13 @@
+namespace pdu
+
+/// Indicates the `pdu` package is populated and ready for use.
+pub const READY: bool = true
+
+/// Default client name advertised in `ClientCoreData` and `ConfirmActivePDU`.
+pub const PROJECT_NAME: str = "bloodrdp"
+
+/// RDP version 5.0+ constant (`0x00080004`, MS-RDPBCGR 2.2.1.3.2).
+pub const RDP_VERSION_5_PLUS: u32 = 0x00080004
+
+/// IBM enhanced 101- or 102-key keyboard type constant.
+pub const KEYBOARD_TYPE_IBM_101_102: u32 = 0x00000004

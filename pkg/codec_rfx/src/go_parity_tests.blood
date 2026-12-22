@@ -1,0 +1,32 @@
+namespace codec_rfx
+
+priv fn rfx_hex_sha256(data: [u8]) -> str {
+    let sum = std.crypto.sha256(data)
+    let out = std.bytes.Bytes.with_capacity(64)
+    let hex = b"0123456789abcdef"
+    for i in 0..32 {
+        let b = sum[i].to_u64()
+        out.push_byte(hex[b >> 4])
+        out.push_byte(hex[b & 0x0F])
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+test "Go vs Blood SHA-256 bit-exact parity: RFX IDWT + YCbCrToRGBA" {
+    let y: Vec<i16> = Vec.with_capacity(4096)
+    let cb: Vec<i16> = Vec.with_capacity(4096)
+    let cr: Vec<i16> = Vec.with_capacity(4096)
+    let tmp: Vec<i16> = Vec.with_capacity(4096)
+    for i in 0..4096 {
+        y.push((((i * 97 + 13) % 512).to_i64() - 256).to_i16())
+        cb.push((((i * 61 + 7) % 256).to_i64() - 128).to_i16())
+        cr.push((((i * 43 + 19) % 256).to_i64() - 128).to_i16())
+        tmp.push(0i16)
+    }
+    inverse_dwt(mut y.slice_mut(0, 4096), mut tmp.slice_mut(0, 4096))
+    inverse_dwt(mut cb.slice_mut(0, 4096), mut tmp.slice_mut(0, 4096))
+    inverse_dwt(mut cr.slice_mut(0, 4096), mut tmp.slice_mut(0, 4096))
+    let rgba = std.Vec.zeroed_u8(64 * 64 * 4)
+    ycbcr_to_rgba(y, cb, cr, mut rgba.slice_mut(0, rgba.len()))
+    assert rfx_hex_sha256(rgba) == "b5820748b9820e306beeaf18e69c3bf904d4043eea2e88d339d38367da29b651"
+}

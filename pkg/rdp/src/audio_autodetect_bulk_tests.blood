@@ -1,0 +1,387 @@
+namespace rdp
+
+priv fn make_autodetect_req(seq: u16, typ: u16, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(10 + body.len())
+    out.push_u16_le(pdu.SEC_AUTODETECT_REQ)
+    out.push_u16_le(0)
+    out.push_byte((6 + body.len()).to_u8())
+    out.push_byte(pdu.AUTODETECT_TYPE_REQUEST)
+    out.push_u16_le(seq)
+    out.push_u16_le(typ)
+    if body.len() > 0 {
+        out.push_bytes(body)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_rdpsnd_formats_pdu(formats: [audio.Format]) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(0)          // dwFlags
+    body.push_u32_le(0xFFFFFFFF) // dwVolume
+    body.push_u32_le(0)          // dwPitch
+    body.push_u16_le(0)          // wDGramPort
+    body.push_u16_le(formats.len().to_u16())
+    body.push_byte(0)            // cLastBlockConfirmed
+    body.push_u16_le(6)          // wVersion
+    body.push_byte(0)            // bPad
+    for fmt in formats {
+        fmt.encode_into(mut body)
+    }
+    audio.build_channel_pdu(audio.MSG_FORMATS, body.view_of())
+}
+
+priv fn pcm_format(sample_rate: u32, channels: u16, bits: u16) -> audio.Format {
+    let block_align = channels * (bits / 8)
+    audio.Format {
+        format_tag: audio.FORMAT_PCM,
+        channels,
+        samples_per_sec: sample_rate,
+        avg_bytes_per_sec: sample_rate * block_align.to_u32(),
+        block_align,
+        bits_per_sample: bits,
+        extra_data: [],
+    }
+}
+
+priv fn mp3_format() -> audio.Format {
+    audio.Format {
+        format_tag: audio.FORMAT_MP3,
+        channels: 2,
+        samples_per_sec: 44100,
+        avg_bytes_per_sec: 16000,
+        block_align: 1,
+        bits_per_sample: 0,
+        extra_data: [],
+    }
+}
+
+test "rdpsnd format negotiation, wave info continuation, wave2, volume, training, and close" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()), std.Log.Null } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32).with_audio(true).with_audio_prefer_pcm(true))
+        defer Client.close(move c)
+        c.user_id = 1001
+        c.channel_id_map.insert(audio.CHANNEL_RDPSND.clone(), 1006)
+        c.rebuild_static_by_id()
+        assert c.audio_enabled()
+
+        // Prefer PCM over MP3 even when MP3 appears first.
+        let pdu_fmts = make_rdpsnd_formats_pdu([mp3_format(), pcm_format(44100, 2, 16)])
+        c.handle_rdpsnd(pdu_fmts)?
+        let sel = c.audio_selected_format()
+        assert sel is .Some(f) && f.format_tag == audio.FORMAT_PCM
+        let tx_fmts = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        // Client sends SNDC_FORMATS + SNDC_QUALITYMODE (version >= 6).
+        assert split_tpkt_frames(tx_fmts).len() == 2
+        assert c.drain_events()[0] is .AudioFormats(_)
+
+        // Training PDU triggers training confirm.
+        let tr_body = std.bytes.Bytes.with_capacity(4)
+        tr_body.push_u16_le(1234)
+        tr_body.push_u16_le(4)
+        c.handle_rdpsnd(audio.build_channel_pdu(audio.MSG_TRAINING, tr_body.view_of()))?
+        let tr_tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        assert split_tpkt_frames(tr_tx).len() == 1
+
+        // WaveInfo + continuation Wave PDU merges initial 4 bytes and emits WaveConfirm.
+        let wave_info: Vec<u8> = [0x34, 0x12, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44]
+        c.handle_rdpsnd(audio.build_channel_pdu(audio.MSG_WAVE, wave_info))?
+        c.handle_rdpsnd(audio.build_channel_data([0, 0, 0, 0, 0x55, 0x66, 0x77, 0x88]))?
+        let wave_evs = c.drain_events()
+        assert wave_evs.len() == 1
+        match wave_evs[0] {
+            .AudioWave { data, timestamp, .. } => {
+                assert timestamp == 0x1234
+                assert data == [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]
+            }
+            _ => assert false
+        }
+        let confirm_tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        let want_tail: [u8; 16] = [
+            8, 0, 0, 0, 3, 0, 0, 0,
+            audio.MSG_WAVE_CONFIRM, 0, 4, 0,
+            0x34, 0x12, 7, 0,
+        ]
+        assert confirm_tx.len() >= 16
+        assert confirm_tx[(confirm_tx.len() - 16)..confirm_tx.len()] == want_tail
+
+        // SetVolume updates client volume state and emits event.
+        let vol_body: Vec<u8> = [0x00, 0x00, 0x00, 0x80]
+        c.handle_rdpsnd(audio.build_channel_pdu(audio.MSG_SET_VOLUME, vol_body))?
+        assert c.audio_volume() == (0x0000u16, 0x8000u16)
+        assert c.drain_events()[0] == Event.AudioVolume { left: 0x0000, right: 0x8000 }
+
+        // Close PDU emits AudioClose.
+        c.handle_rdpsnd(audio.build_channel_pdu(audio.MSG_CLOSE, b""))?
+        assert c.drain_events()[0] == Event.AudioClose
+    }
+}
+
+test "rdpsnd disables on unsupported formats and supports MP3 when PCM not preferred" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    provide { wire.Transport.Memory(move pipe), std.Log.Null } {
+        let c_mp3 = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32).with_audio(true))
+        defer Client.close(move c_mp3)
+        c_mp3.user_id = 1001
+        c_mp3.channel_id_map.insert(audio.CHANNEL_RDPSND.clone(), 1006)
+        c_mp3.rebuild_static_by_id()
+        c_mp3.handle_rdpsnd(make_rdpsnd_formats_pdu([mp3_format()]))?
+        assert c_mp3.audio_selected_format() is .Some(f) && f.format_tag == audio.FORMAT_MP3
+
+        let c_bad = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32).with_audio(true))
+        defer Client.close(move c_bad)
+        let adpcm = audio.Format {
+            format_tag: audio.FORMAT_ADPCM,
+            channels: 2,
+            samples_per_sec: 44100,
+            avg_bytes_per_sec: 0,
+            block_align: 0,
+            bits_per_sample: 4,
+            extra_data: [],
+        }
+        c_bad.handle_rdpsnd(make_rdpsnd_formats_pdu([adpcm]))?
+        assert !c_bad.audio_enabled()
+        assert c_bad.audio_selected_format().is_none()
+    }
+}
+
+test "apply_pcm_volume handles gain scaling and out-of-range args" {
+    let sample_in: Vec<u8> = [0x00, 0x40, 0x00, 0xC0] // +16384, -16384
+    let muted = apply_pcm_volume(sample_in, 2, 16, 0, 0)
+    assert muted == [0, 0, 0, 0]
+    let unity = apply_pcm_volume(sample_in, 2, 16, 0xFFFF, 0xFFFF)
+    assert unity == sample_in
+    let left_only = apply_pcm_volume(sample_in, 2, 16, 0xFFFF, 0)
+    assert left_only == [0x00, 0x40, 0x00, 0x00]
+    // Unsupported bit depth returns unchanged.
+    assert apply_pcm_volume(sample_in, 2, 24, 0, 0) == sample_in
+    assert apply_pcm_volume(sample_in, 2, 65552, 0, 0) == sample_in
+    // Channels > 2 clamp to stereo.
+    assert apply_pcm_volume(sample_in, 65537, 16, 0xFFFF, 0) == left_only
+}
+
+test "autodetect RTT, bandwidth, buffered burst, and NetMetrics" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()), std.sys.Clock.Fixed, std.Log.Null } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+        defer Client.close(move c)
+        c.user_id = 1001
+        c.channel_id_map.insert("global", 1003)
+
+        // Share Control PDU is not auto-detect.
+        assert !is_autodetect([0x16, 0, 0x17, 0, 0xEA, 0x03, 0, 0])
+
+        // RTT request answered with sequence number.
+        let rtt_req = make_autodetect_req(7, pdu.AUTODETECT_RTT_REQUEST_CONNECT, b"")
+        assert is_autodetect(rtt_req)
+        c.handle_autodetect(rtt_req[4..rtt_req.len()])?
+        let rtt_tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        let rtt_frames = split_tpkt_frames(rtt_tx)
+        assert rtt_frames.len() == 1
+        let rf = rtt_frames[0]
+        assert std.bytes.load_u16_le(rf, 14) == pdu.SEC_AUTODETECT_RSP
+        assert std.bytes.load_u16_le(rf, 20) == 7
+        assert std.bytes.load_u16_le(rf, 22) == pdu.AUTODETECT_RTT_RESPONSE
+
+        // Continuous BW measurement counts wire bytes consumed.
+        let bw_start = make_autodetect_req(8, pdu.AUTODETECT_BW_START, b"")
+        c.handle_autodetect(bw_start[4..bw_start.len()])?
+        c.bytes_in += 5000
+        let bw_stop = make_autodetect_req(9, pdu.AUTODETECT_BW_STOP, b"")
+        c.handle_autodetect(bw_stop[4..bw_stop.len()])?
+        let bw_raw = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        let bw_tx = split_tpkt_frames(bw_raw)[0]
+        assert std.bytes.load_u16_le(bw_tx, 22) == pdu.AUTODETECT_BW_RESULTS_CONTINUOUS
+        assert std.bytes.load_u32_le(bw_tx, 28) == 5000
+
+        // Connect-time buffered burst uses explicit payload byte count when wire bytes are pre-buffered.
+        let bs_conn = make_autodetect_req(10, pdu.AUTODETECT_BW_START_CONNECT, b"")
+        c.handle_autodetect(bs_conn[4..bs_conn.len()])?
+        let pl4k = std.bytes.Bytes.with_capacity(2 + 4096)
+        pl4k.push_u16_le(4096)
+        for _ in 0..4096 { pl4k.push_byte(0x11) }
+        let p_req = make_autodetect_req(11, pdu.AUTODETECT_BW_PAYLOAD, pl4k.view_of())
+        c.handle_autodetect(p_req[4..p_req.len()])?
+        c.handle_autodetect(p_req[4..p_req.len()])?
+        let pl2k = std.bytes.Bytes.with_capacity(2 + 2048)
+        pl2k.push_u16_le(2048)
+        for _ in 0..2048 { pl2k.push_byte(0x22) }
+        let stop_conn = make_autodetect_req(12, pdu.AUTODETECT_BW_STOP_CONNECT, pl2k.view_of())
+        c.handle_autodetect(stop_conn[4..stop_conn.len()])?
+        let conn_raw = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        let conn_tx = split_tpkt_frames(conn_raw)[0]
+        assert std.bytes.load_u16_le(conn_tx, 22) == pdu.AUTODETECT_BW_RESULTS_CONNECT
+        assert std.bytes.load_u32_le(conn_tx, 28) >= 4096 + 4096 + 2048
+
+        // NetCharResult variants update metrics and emit events.
+        let b1 = std.bytes.Bytes.new()
+        b1.push_u32_le(12)
+        b1.push_u32_le(18)
+        c.handle_autodetect(make_autodetect_req(13, pdu.AUTODETECT_NET_CHAR_RESULT, b1.view_of())[4..])?
+
+        let b2 = std.bytes.Bytes.new()
+        b2.push_u32_le(50000)
+        b2.push_u32_le(20)
+        c.handle_autodetect(make_autodetect_req(14, pdu.AUTODETECT_NET_CHAR_RESULT_BW, b2.view_of())[4..])?
+
+        let b3 = std.bytes.Bytes.new()
+        b3.push_u32_le(10)
+        b3.push_u32_le(80000)
+        b3.push_u32_le(15)
+        c.handle_autodetect(make_autodetect_req(15, pdu.AUTODETECT_NET_CHAR_RESULT_ALL, b3.view_of())[4..])?
+
+        let evs = c.drain_events()
+        assert evs.len() == 3
+        assert evs[0] == Event.NetMetricsUpdated(NetMetrics { base_rtt_ns: 12_000_000, rtt_ns: 18_000_000, bandwidth_kbps: 0, has_base_rtt: true, has_rtt: true, has_bandwidth: false })
+        assert evs[1] == Event.NetMetricsUpdated(NetMetrics { base_rtt_ns: 12_000_000, rtt_ns: 20_000_000, bandwidth_kbps: 50000, has_base_rtt: true, has_rtt: true, has_bandwidth: true })
+        assert evs[2] == Event.NetMetricsUpdated(NetMetrics { base_rtt_ns: 10_000_000, rtt_ns: 15_000_000, bandwidth_kbps: 80000, has_base_rtt: true, has_rtt: true, has_bandwidth: true })
+    }
+}
+
+test "bulk decompression fast-path and slow-path share history; short update fails" {
+    let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+    defer Client.abort(move c)
+    let plain: Vec<u8> = [0x01, 2, 0, 'x', 'y']
+    let comp: Vec<u8> = [0x0B | 0x80, 0x20 | 0x40 | 0x01, 3, 0, 'a', 'b', 'c']
+    let combined = std.bytes.Bytes.new()
+    combined.push_bytes(plain)
+    combined.push_bytes(comp)
+    let got = c.decompress_fastpath(combined.view_of())?
+    let want: Vec<u8> = [0x01, 2, 0, 'x', 'y', 0x0B, 3, 0, 'a', 'b', 'c']
+    assert got == want
+    assert c.decompress_fastpath(plain)? == plain
+    assert (try c.decompress_fastpath(comp[0..3])).is_err()
+
+    // Slow-path data PDU compressed with MPPC shares `c.bulk` history.
+    let slow_pdu = std.bytes.Bytes.new()
+    slow_pdu.push_u16_le(21)
+    slow_pdu.push_u16_le(0x0017) // PDUTYPE_DATAPDU | v1
+    slow_pdu.push_u16_le(1002)
+    slow_pdu.push_u32_le(0x1234)
+    slow_pdu.push_byte(0)
+    slow_pdu.push_byte(1)
+    slow_pdu.push_u16_le(7)
+    slow_pdu.push_byte(pdu.Type2.Synchronize.to_u8())
+    slow_pdu.push_byte(0x20 | 0x01) // PACKET_COMPRESSED | PACKET_COMPR_TYPE_64K (no AT_FRONT reset)
+    slow_pdu.push_u16_le(3)
+    slow_pdu.push_bytes(b"def")
+    let slow_out = c.decompress_slowpath(slow_pdu.view_of())?
+    assert slow_out[15] == 0
+    assert slow_out[18..21] == b"def"
+    assert c.bulk.pos() == 6 // "abc" + "def" in one shared history
+    assert c.channel_bulk.pos() == 0 // static VC history stays separate
+}
+
+test "suppress_output, refresh_rect, and capabilities_exchange gating" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()), std.sys.Clock.Fixed, std.Log.Null } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32).with_static_channel("cliprdr"))
+        defer Client.close(move c)
+        c.user_id = 1007
+        c.share_id = 0x12345678
+        c.channel_id_map.insert("global", 1003)
+        c.channel_id_map.insert("cliprdr", 1004)
+
+        // Without SuppressOutputSupport, suppress_output is a no-op.
+        c.suppress_output(false, 0, 0)?
+        assert Shared.with_mutex(pipe) { mut p => p.take_tx() }.len() == 0
+
+        // Build real ServerDemandActive with SuppressOutputSupport=1 and VCChunkSize=16256.
+        let gen = pdu.GeneralCapabilitySet.default_client()
+        gen.suppress_output_support = 1
+        gen.refresh_rect_support = 1
+        let bmp = pdu.BitmapCapabilitySet.new(1920, 1080)
+        let vc = pdu.VirtualChannelCapabilitySet { flags: 0, vc_chunk_size: 16256 }
+        let caps_buf = std.bytes.Bytes.new()
+        pdu.CapabilitySet.General(gen).serialize_into(mut caps_buf)?
+        pdu.CapabilitySet.Bitmap(bmp).serialize_into(mut caps_buf)?
+        pdu.CapabilitySet.VirtualChannel(vc).serialize_into(mut caps_buf)?
+        let src_desc = b"RDP\x00"
+        let combined_len = (4 + caps_buf.len()).to_u16()
+        let demand = std.bytes.Bytes.new()
+        pdu.ShareControlHeader { total_length: (18 + src_desc.len() + caps_buf.len()).to_u16(), pdu_type: .DemandActive, pdu_source: 1002 }.serialize_into(mut demand)
+        demand.push_u32_le(0x000103EA)
+        demand.push_u16_le(src_desc.len().to_u16())
+        demand.push_u16_le(combined_len)
+        demand.push_bytes(src_desc)
+        demand.push_u16_le(3)
+        demand.push_u16_le(0)
+        demand.push_bytes(caps_buf.view_of())
+        demand.push_u32_le(0)
+
+        c.process_demand_active(demand.view_of())?
+        assert c.desktop_size() == (1920u16, 1080u16)
+        assert c.vc_chunk_size() == 16256
+        let confirm_tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        assert confirm_tx.len() > 20
+
+        // SendChannel chunks 32512 bytes into 2 frames at negotiated 16256 chunk size.
+        c.send_channel("cliprdr", make_repeat_bytes(0x01, 32512))?
+        let ch_tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        assert split_tpkt_frames(ch_tx).len() == 2
+
+        // SuppressOutput emits pause (4 B body) and resume (12 B body).
+        c.suppress_output(false, 0, 0)?
+        c.suppress_output(true, 1920, 1080)?
+        c.suppress_output(true, 0, 0)?
+        let sup_tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        assert split_tpkt_frames(sup_tx).len() == 3
+
+        // RefreshRect and RefreshRectSize emit PDUs when enabled, skip when disabled.
+        c.refresh_rect()?
+        c.refresh_rect_size(1280, 720)?
+        let rr_tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        assert split_tpkt_frames(rr_tx).len() == 2
+
+        let gen_off = pdu.GeneralCapabilitySet.default_client()
+        gen_off.refresh_rect_support = 0
+        c.server_capability_sets = [.General(gen_off)]
+        c.refresh_rect()?
+        assert Shared.with_mutex(pipe) { mut p => p.take_tx() }.len() == 0
+    }
+}
+
+test "fastpath input mouse wheel mask and exact frame bytes" {
+    assert fastpath.MOUSE_WHEEL_MASK == 0x01FF
+    let down_flags: u16 = fastpath.PTRFLAGS_WHEEL | ((-120i32).to_u16() & fastpath.MOUSE_WHEEL_MASK)
+    assert down_flags == 0x0388
+    assert fastpath.encode_mouse_event(down_flags, 10, 20) == [0x20, 0x88, 0x03, 0x0A, 0x00, 0x14, 0x00]
+
+    let up_flags: u16 = fastpath.PTRFLAGS_WHEEL | ((120i32).to_u16() & fastpath.MOUSE_WHEEL_MASK)
+    assert up_flags == 0x0278
+
+    assert fastpath.encode_scancode_event(0, 0x1E) == [0x00, 0x1E]
+    assert fastpath.encode_scancode_event(fastpath.KBDFLAGS_RELEASE, 0x1E) == [0x01, 0x1E]
+    assert fastpath.encode_unicode_event(65, false) == [0x80, 0x41, 0x00]
+    assert fastpath.encode_unicode_event(65, true) == [0x81, 0x41, 0x00]
+    assert fastpath.encode_extended_mouse_event(fastpath.PTRXFLAGS_DOWN | fastpath.PTRXFLAGS_BUTTON1, 5, 6) == [0x40, 0x01, 0x80, 0x05, 0x00, 0x06, 0x00]
+    assert fastpath.encode_sync_event(fastpath.SYNCFLAGS_NUM_LOCK | fastpath.SYNCFLAGS_CAPS_LOCK) == [0x66]
+}
+
+priv layer NoopTransport: wire.Transport {
+    fn recv_upto(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { wire.TransportError } {
+        0
+    }
+    fn send_all(_data: [u8]) fails { wire.TransportError } {}
+    fn close() {}
+}
+
+@budget(max_heap_allocs: 0)
+priv fn send_all_input_zero_alloc(mut c: Client) needs { wire.Transport } fails { Error } {
+    c.send_scancode(0x1E, 0)?
+    c.send_unicode(65, false)?
+    c.send_mouse(fastpath.PTRFLAGS_MOVE, 10, 20)?
+    c.send_extended_mouse(fastpath.PTRXFLAGS_DOWN | fastpath.PTRXFLAGS_BUTTON2, 10, 20)?
+    c.send_sync(fastpath.SYNCFLAGS_NUM_LOCK)?
+}
+
+test "fastpath input helpers run with zero heap allocations" {
+    provide { NoopTransport } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+        defer Client.close(move c)
+        send_all_input_zero_alloc(mut c)?
+    }
+}

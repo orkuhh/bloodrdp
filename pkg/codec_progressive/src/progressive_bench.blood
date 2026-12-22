@@ -1,0 +1,464 @@
+namespace codec_progressive
+
+// Self-contained fixtures and benchmarks matching codec/progressive/progressive_bench_test.go.
+
+@derive(Copy)
+priv struct BenchRng {
+    priv state: u64
+}
+
+priv fn BenchRng.new(seed: u64) -> BenchRng {
+    let s = seed ^ 0x9E3779B97F4A7C15
+    if s == 0 { BenchRng { state: 1 } } else { BenchRng { state: s } }
+}
+
+@overflow(wrap)
+priv fn bench_rng_u64(mut r: BenchRng) -> u64 {
+    let x = r.state
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    r.state = x
+    x
+}
+
+priv fn bench_rand_coeffs(mut rng: BenchRng, amp: i32) -> Vec<i16> {
+    let c = zero_i16_vec(TILE_PIXELS)
+    for i in 0..10u64 {
+        let bd = BANDS_EXTRAPOLATE[i]
+        let a = if i == 9 { amp * 2 } else { amp >> (2 - (i / 3).to_i32()) }
+        let span = (2 * a + 1).to_u64()
+        for j in bd.off..(bd.off + bd.len) {
+            if (bench_rng_u64(mut rng) % 3) == 0 { continue }
+            c[j] = ((bench_rng_u64(mut rng) % span).to_i32() - a).to_i16()
+        }
+    }
+    c
+}
+
+priv struct BenchBitWriter {
+    priv out: std.bytes.Bytes
+    priv acc: u8
+    priv nacc: u64
+}
+
+priv fn BenchBitWriter.new() -> BenchBitWriter {
+    BenchBitWriter { out: std.bytes.Bytes.new(), acc: 0, nacc: 0 }
+}
+
+priv fn bbw_put(mut w: BenchBitWriter, n: u64, v: u32) {
+    let rem = n
+    while rem > 0 {
+        w.acc = (w.acc << 1) | ((v >> (rem - 1).to_u32()) & 1).to_u8()
+        w.nacc += 1
+        if w.nacc == 8 {
+            w.out.push_byte(w.acc)
+            w.acc = 0
+            w.nacc = 0
+        }
+        rem -= 1
+    }
+}
+
+priv fn bbw_finish(move w: BenchBitWriter) -> Vec<u8> {
+    if w.nacc > 0 {
+        w.out.push_byte(w.acc << (8 - w.nacc).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move w.out)
+}
+
+priv fn bench_rlgr_update(mut p: u32, d: i32) -> u32 {
+    let v = p.to_i32() + d
+    p = if v < 0 { 0 } else if v > 80 { 80 } else { v.to_u32() }
+    p >> 3
+}
+
+priv fn bench_rlgr_gr(mut w: BenchBitWriter, mut krp: u32, val: u32) {
+    let kr = krp >> 3
+    let vk = val >> kr
+    for _ in 0..vk { bbw_put(mut w, 1, 1) }
+    bbw_put(mut w, 1, 0)
+    if kr > 0 { bbw_put(mut w, kr.to_u64(), val & ((1u32 << kr) - 1)) }
+    if vk == 0 {
+        let _ = bench_rlgr_update(mut krp, -2)
+    } else if vk > 1 {
+        let _ = bench_rlgr_update(mut krp, vk.to_i32())
+    }
+}
+
+@overflow(wrap)
+priv fn bench_encode_comp(c: [i16]) -> Vec<u8> {
+    let ll3 = BANDS_EXTRAPOLATE[9]
+    let d = zero_i16_vec(TILE_PIXELS)
+    let _ = std.slice.copy_from(mut d.slice_mut(0, TILE_PIXELS), c)
+    let idx = ll3.off + ll3.len - 1
+    while idx > ll3.off {
+        d[idx] = d[idx] - d[idx - 1]
+        idx -= 1
+    }
+    let w = BenchBitWriter.new()
+    let k: u32 = 1
+    let kp: u32 = 8
+    let krp: u32 = 8
+    let i: u64 = 0
+    while i < d.len() {
+        if k != 0 {
+            let zeros: u32 = 0
+            let val = d[i]
+            i += 1
+            while val == 0 && i < d.len() {
+                zeros += 1
+                val = d[i]
+                i += 1
+            }
+            if val == 0 && i == d.len() { zeros += 1 }
+            while zeros >= (1u32 << k) {
+                bbw_put(mut w, 1, 0)
+                zeros -= 1u32 << k
+                k = bench_rlgr_update(mut kp, 4)
+            }
+            bbw_put(mut w, 1, 1)
+            bbw_put(mut w, k.to_u64(), zeros)
+            let mag: u32 = if val < 0 {
+                bbw_put(mut w, 1, 1)
+                (-val.to_i32()).to_u32()
+            } else {
+                bbw_put(mut w, 1, 0)
+                val.to_i32().to_u32()
+            }
+            if mag > 0 { mag -= 1 }
+            bench_rlgr_gr(mut w, mut krp, mag)
+            k = bench_rlgr_update(mut kp, -6)
+        } else {
+            let v = d[i].to_i32()
+            i += 1
+            let mapped: u32 = if v >= 0 { (2 * v).to_u32() } else { (-2 * v - 1).to_u32() }
+            bench_rlgr_gr(mut w, mut krp, mapped)
+            k = if mapped != 0 { bench_rlgr_update(mut kp, -3) } else { bench_rlgr_update(mut kp, 3) }
+        }
+    }
+    bbw_finish(move w)
+}
+
+priv fn bench_trunc_shift(v: i16, p: u8) -> i16 {
+    if p == 0 { return v }
+    if v < 0 { (-((-v.to_i32()) >> p.to_i32())).to_i16() } else { (v.to_i32() >> p.to_i32()).to_i16() }
+}
+
+priv fn bench_encode_upgrade(target: [i16], sent: [i16], prev_p: u8, next_p: u8) -> (Vec<u8>, Vec<u8>) {
+    let nb = (prev_p - next_p).to_u64()
+    let mask: u32 = (1u32 << nb.to_u32()) - 1
+    let rw = BenchBitWriter.new()
+    let item_v: Vec<i16> = []
+    for i in 0..10u64 {
+        let bd = BANDS_EXTRAPOLATE[i]
+        for j in bd.off..(bd.off + bd.len) {
+            let t = target[j]
+            if i == 9 {
+                let sh = if next_p == 0 { t.to_i32() } else { t.to_i32() >> next_p.to_i32() }
+                bbw_put(mut rw, nb, sh.to_u32() & mask)
+            } else if sent[j] != 0 {
+                let mag = if t < 0 { -t.to_i32() } else { t.to_i32() }
+                let sh = if next_p == 0 { mag } else { mag >> next_p.to_i32() }
+                bbw_put(mut rw, nb, sh.to_u32() & mask)
+            } else {
+                item_v.push(bench_trunc_shift(t, next_p))
+            }
+        }
+    }
+    let sw = BenchBitWriter.new()
+    let kp: u32 = 8
+    let i: u64 = 0
+    while i < item_v.len() {
+        let k = (kp >> 3).to_u64()
+        let r: u64 = 0
+        while i + r < item_v.len() && item_v[i + r] == 0 { r += 1 }
+        if r >= (1u64 << k) {
+            bbw_put(mut sw, 1, 0)
+            i += 1u64 << k
+            kp = if kp + 4 > 80 { 80 } else { kp + 4 }
+            continue
+        }
+        bbw_put(mut sw, 1, 1)
+        bbw_put(mut sw, k, r.to_u32())
+        i += r
+        if i == item_v.len() { break }
+        let mag = item_v[i].to_i32()
+        if mag < 0 {
+            bbw_put(mut sw, 1, 1)
+            mag = -mag
+        } else {
+            bbw_put(mut sw, 1, 0)
+        }
+        kp = if kp < 6 { 0 } else { kp - 6 }
+        if nb > 1 {
+            let limit = (1i32 << nb.to_i32()) - 1
+            let m: i32 = 1
+            while m < mag {
+                bbw_put(mut sw, 1, 0)
+                m += 1
+            }
+            if mag < limit { bbw_put(mut sw, 1, 1) }
+        }
+        i += 1
+    }
+    (bbw_finish(move sw), bbw_finish(move rw))
+}
+
+priv fn bench_push_block(mut out: std.bytes.Bytes, typ: u16, body: [u8]) {
+    out.push_u16_le(typ)
+    out.push_u32_le((6 + body.len()).to_u32())
+    out.push_bytes(body)
+}
+
+priv fn bench_push_quant(mut out: std.bytes.Bytes, q: codec_rfx.Quant) {
+    for i in 0..5u64 {
+        out.push_byte((q.values[2 * i] & 0x0F) | (q.values[2 * i + 1] << 4))
+    }
+}
+
+priv fn bench_tile_simple(x: u16, y: u16, flags: u8, c: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16 + 3 * c.len())
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_u16_le(x)
+    b.push_u16_le(y)
+    b.push_byte(flags)
+    b.push_u16_le(c.len().to_u16())
+    b.push_u16_le(c.len().to_u16())
+    b.push_u16_le(c.len().to_u16())
+    b.push_u16_le(0)
+    b.push_bytes(c)
+    b.push_bytes(c)
+    b.push_bytes(c)
+    let out = std.bytes.Bytes.with_capacity(6 + b.len())
+    bench_push_block(mut out, BLOCK_TILE_SIMPLE, b.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bench_tile_first(x: u16, y: u16, c: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(17 + 3 * c.len())
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_u16_le(x)
+    b.push_u16_le(y)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_u16_le(c.len().to_u16())
+    b.push_u16_le(c.len().to_u16())
+    b.push_u16_le(c.len().to_u16())
+    b.push_u16_le(0)
+    b.push_bytes(c)
+    b.push_bytes(c)
+    b.push_bytes(c)
+    let out = std.bytes.Bytes.with_capacity(6 + b.len())
+    bench_push_block(mut out, BLOCK_TILE_FIRST, b.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bench_tile_upgrade(x: u16, y: u16, srl: [u8], raw: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(20 + 3 * (srl.len() + raw.len()))
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_u16_le(x)
+    b.push_u16_le(y)
+    b.push_byte(0xFF)
+    for _ in 0..3u64 {
+        b.push_u16_le(srl.len().to_u16())
+        b.push_u16_le(raw.len().to_u16())
+    }
+    for _ in 0..3u64 {
+        b.push_bytes(srl)
+        b.push_bytes(raw)
+    }
+    let out = std.bytes.Bytes.with_capacity(6 + b.len())
+    bench_push_block(mut out, BLOCK_TILE_UPGRADE, b.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bench_wrap_grid(gw: u64, gh: u64, kind: u64, p0: u8, p1: u8) -> Vec<u8> {
+    let rng = BenchRng.new(401 + kind)
+    let target = bench_rand_coeffs(mut rng, 120)
+    let sent = zero_i16_vec(TILE_PIXELS)
+    for i in 0..10u64 {
+        let bd = BANDS_EXTRAPOLATE[i]
+        for j in bd.off..(bd.off + bd.len) {
+            sent[j] = if i == 9 { (target[j].to_i32() >> p0.to_i32()).to_i16() } else { bench_trunc_shift(target[j], p0) }
+        }
+    }
+    let enc_simple = bench_encode_comp(target.view_of())
+    let enc_first = bench_encode_comp(sent.view_of())
+    let (srl, raw) = bench_encode_upgrade(target.view_of(), sent.view_of(), p0, p1)
+
+    let tiles = std.bytes.Bytes.new()
+    for ty in 0..gh {
+        for tx in 0..gw {
+            let t = if kind == 0 {
+                bench_tile_simple(tx.to_u16(), ty.to_u16(), 0, enc_simple.view_of())
+            } else if kind == 1 {
+                bench_tile_first(tx.to_u16(), ty.to_u16(), enc_first.view_of())
+            } else if kind == 2 {
+                bench_tile_upgrade(tx.to_u16(), ty.to_u16(), srl.view_of(), raw.view_of())
+            } else {
+                bench_tile_simple(tx.to_u16(), ty.to_u16(), FLAG_TILE_DIFFERENCE, enc_simple.view_of())
+            }
+            tiles.push_bytes(t.view_of())
+        }
+    }
+
+    let q = codec_rfx.Quant { values: [6; 10] }
+    let pq = ProgQuant { quality: 0, q: [codec_rfx.Quant { values: [p0; 10] }; 3] }
+    let reg = std.bytes.Bytes.new()
+    reg.push_byte(64)
+    reg.push_u16_le(1)
+    reg.push_byte(1)
+    reg.push_byte(1)
+    reg.push_byte(FLAG_DWT_REDUCE_EXTRAPOLATE)
+    reg.push_u16_le((gw * gh).to_u16())
+    reg.push_u32_le(tiles.len().to_u32())
+    reg.push_u16_le(0)
+    reg.push_u16_le(0)
+    reg.push_u16_le((gw * 64).to_u16())
+    reg.push_u16_le((gh * 64).to_u16())
+    bench_push_quant(mut reg, q)
+    reg.push_byte(pq.quality)
+    bench_push_quant(mut reg, pq.q[0])
+    bench_push_quant(mut reg, pq.q[1])
+    bench_push_quant(mut reg, pq.q[2])
+    reg.push_bytes(tiles.view_of())
+
+    let msg = std.bytes.Bytes.new()
+    let sync = std.bytes.Bytes.new()
+    sync.push_u32_le(SYNC_MAGIC)
+    sync.push_u16_le(SYNC_VERSION)
+    bench_push_block(mut msg, BLOCK_SYNC, sync.view_of())
+    let ctx = std.bytes.Bytes.new()
+    ctx.push_byte(0)
+    ctx.push_u16_le(64)
+    ctx.push_byte(FLAG_SUBBAND_DIFFING)
+    bench_push_block(mut msg, BLOCK_CONTEXT, ctx.view_of())
+    let fb = std.bytes.Bytes.new()
+    fb.push_u32_le(1)
+    fb.push_u16_le(1)
+    bench_push_block(mut msg, BLOCK_FRAME_BEGIN, fb.view_of())
+    bench_push_block(mut msg, BLOCK_REGION, reg.view_of())
+    let empty: [u8; 0] = []
+    bench_push_block(mut msg, BLOCK_FRAME_END, empty)
+    std.bytes.Bytes.into_vec(move msg)
+}
+
+priv fn bench_decode_step(mut d: Decoder, msg: [u8], mut dst: [u8]) -> Result<u64, Error> {
+    try {
+        d.decompress_into(0, msg, mut dst, 256 * 4)?
+        .Ok(dst[0].to_u64())
+    } catch { e => .Err(e) }
+}
+
+priv fn bench_setup_surface(mut d: Decoder, msg: [u8], mut dst: [u8]) -> Result<(), Error> {
+    try {
+        d.create_surface(0, 256, 256)?
+        d.decompress_into(0, msg, mut dst, 256 * 4)?
+        .Ok(())
+    } catch { e => .Err(e) }
+}
+
+/// Benchmarks steady-state 16-tile `TILE_SIMPLE` frame decode.
+pub fn bench_progressive_simple_16tiles(mut b: std.perf.Bencher) -> u64 {
+    let msg = bench_wrap_grid(4, 4, 0, 2, 0)
+    let d = Decoder.new()
+    let dst = zero_u8_vec(256 * 256 * 4)
+    if bench_setup_surface(mut d, msg.view_of(), mut dst.slice_mut(0, dst.len())) is .Err(_) {
+        return 0
+    }
+    let acc: u64 = 0
+    while b.step() {
+        if bench_decode_step(mut d, msg.view_of(), mut dst.slice_mut(0, dst.len())) is .Ok(v) {
+            acc = acc.wrapping_add(v)
+        }
+    }
+    acc
+}
+
+/// Benchmarks steady-state 16-tile `TILE_FIRST` frame decode.
+pub fn bench_progressive_first_16tiles(mut b: std.perf.Bencher) -> u64 {
+    let msg = bench_wrap_grid(4, 4, 1, 2, 0)
+    let d = Decoder.new()
+    let dst = zero_u8_vec(256 * 256 * 4)
+    if bench_setup_surface(mut d, msg.view_of(), mut dst.slice_mut(0, dst.len())) is .Err(_) {
+        return 0
+    }
+    let acc: u64 = 0
+    while b.step() {
+        if bench_decode_step(mut d, msg.view_of(), mut dst.slice_mut(0, dst.len())) is .Ok(v) {
+            acc = acc.wrapping_add(v)
+        }
+    }
+    acc
+}
+
+/// Benchmarks steady-state 16-tile `TILE_FIRST` + `TILE_UPGRADE` refinement sequence.
+pub fn bench_progressive_upgrade_16tiles(mut b: std.perf.Bencher) -> u64 {
+    let first_msg = bench_wrap_grid(4, 4, 1, 2, 0)
+    let upg_msg = bench_wrap_grid(4, 4, 2, 2, 0)
+    let d = Decoder.new()
+    let dst = zero_u8_vec(256 * 256 * 4)
+    if bench_setup_surface(mut d, first_msg.view_of(), mut dst.slice_mut(0, dst.len())) is .Err(_) {
+        return 0
+    }
+    if bench_decode_step(mut d, upg_msg.view_of(), mut dst.slice_mut(0, dst.len())) is .Err(_) {
+        return 0
+    }
+    let acc: u64 = 0
+    while b.step() {
+        if bench_decode_step(mut d, first_msg.view_of(), mut dst.slice_mut(0, dst.len())) is .Ok(v1) {
+            if bench_decode_step(mut d, upg_msg.view_of(), mut dst.slice_mut(0, dst.len())) is .Ok(v2) {
+                acc = acc.wrapping_add(v1).wrapping_add(v2)
+            }
+        }
+    }
+    acc
+}
+
+/// Benchmarks extrapolated 3-level inverse DWT on one 64x64 component.
+pub fn bench_progressive_idwt_extrapolate(mut b: std.perf.Bencher) -> u64 {
+    let rng = BenchRng.new(406)
+    let src = bench_rand_coeffs(mut rng, 120)
+    let buf = zero_i16_vec(TILE_PIXELS)
+    let tmp = zero_i16_vec(TILE_PIXELS)
+    let acc: u64 = 0
+    while b.step() {
+        let _ = std.slice.copy_from(mut buf.slice_mut(0, TILE_PIXELS), src.view_of())
+        inverse_dwt_extrapolate(mut buf.slice_mut(0, TILE_PIXELS), mut tmp.slice_mut(0, TILE_PIXELS))
+        acc = acc.wrapping_add(buf[0].to_u64())
+    }
+    acc
+}
+
+/// Benchmarks `extract_signs_simd` over a 4096-coefficient component.
+pub fn bench_progressive_extract_signs(mut b: std.perf.Bencher) -> u64 {
+    let rng = BenchRng.new(407)
+    let src = bench_rand_coeffs(mut rng, 120)
+    let dst = zero_u8_vec(TILE_PIXELS)
+    let acc: u64 = 0
+    while b.step() {
+        extract_signs_simd(src.view_of(), mut dst.slice_mut(0, TILE_PIXELS), TILE_PIXELS)
+        acc = acc.wrapping_add(dst[0].to_u64())
+    }
+    acc
+}
+
+/// Benchmarks `add_saturate_i16_simd` over a 4096-coefficient component.
+pub fn bench_progressive_add_saturate_i16(mut b: std.perf.Bencher) -> u64 {
+    let rng = BenchRng.new(408)
+    let buf = bench_rand_coeffs(mut rng, 120)
+    let cur = bench_rand_coeffs(mut rng, 120)
+    let acc: u64 = 0
+    while b.step() {
+        add_saturate_i16_simd(mut buf.slice_mut(0, TILE_PIXELS), mut cur.slice_mut(0, TILE_PIXELS), TILE_PIXELS)
+        acc = acc.wrapping_add(buf[0].to_u64())
+    }
+    acc
+}

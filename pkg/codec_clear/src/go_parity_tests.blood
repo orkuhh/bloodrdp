@@ -1,0 +1,61 @@
+namespace codec_clear
+
+priv fn go_hex_sha256(data: [u8]) -> str {
+    let sum = std.crypto.sha256(data)
+    let out = std.bytes.Bytes.with_capacity(64)
+    let hex = b"0123456789abcdef"
+    for i in 0..32 {
+        let b = sum[i].to_u64()
+        out.push_byte(hex[b >> 4])
+        out.push_byte(hex[b & 0x0F])
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+@overflow(wrap)
+priv fn go_gen_inputs() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let bgra = std.Vec.zeroed_u8(64 * 64 * 4)
+    let bgr = std.Vec.zeroed_u8(64 * 64 * 3)
+    let rgb16 = std.Vec.zeroed_u8(64 * 64 * 2)
+    let pal8 = std.Vec.zeroed_u8(64 * 64)
+    for i in 0u64..(64 * 64) {
+        bgra[i * 4] = (i * 37 + 11).to_u8()
+        bgra[i * 4 + 1] = (i * 53 + 29).to_u8()
+        bgra[i * 4 + 2] = (i * 71 + 43).to_u8()
+        bgra[i * 4 + 3] = (i * 13).to_u8()
+        bgr[i * 3] = (i * 37 + 11).to_u8()
+        bgr[i * 3 + 1] = (i * 53 + 29).to_u8()
+        bgr[i * 3 + 2] = (i * 71 + 43).to_u8()
+        rgb16[i * 2] = (i * 19 + 5).to_u8()
+        rgb16[i * 2 + 1] = (i * 23 + 7).to_u8()
+        pal8[i] = (i * 17 + 3).to_u8()
+    }
+    (bgra, bgr, rgb16, pal8)
+}
+
+test "Go vs Blood SHA-256 bit-exact parity: pixel formats and ClearCodec" {
+    let (bgra, bgr, rgb16, pal8) = go_gen_inputs()
+    let rgba = std.Vec.zeroed_u8(64 * 64 * 4)
+    codec.bgra32_to_rgba(bgra, mut rgba.slice_mut(0, rgba.len()))
+    assert go_hex_sha256(rgba) == "c99be90ee054a676107d145694c0f659a3788ec89b8606170f2c9a37be40268b"
+    codec.bgr24_to_rgba(bgr, mut rgba.slice_mut(0, rgba.len()))
+    assert go_hex_sha256(rgba) == "c99be90ee054a676107d145694c0f659a3788ec89b8606170f2c9a37be40268b"
+    codec.rgb565_to_rgba(rgb16, mut rgba.slice_mut(0, rgba.len()))
+    assert go_hex_sha256(rgba) == "d6815e48506c3c6f8c154601db62f5448d6e47ba9b6ac70cb343d1d3e49c4531"
+    codec.rgb555_to_rgba(rgb16, mut rgba.slice_mut(0, rgba.len()))
+    assert go_hex_sha256(rgba) == "22f05a42aed1e0badb2a3bb026a4f2e5ceda59b3e9a40d7fec84f0153de4de4a"
+    let pal = codec.Palette.default_system()
+    pal.to_rgba(pal8, mut rgba.slice_mut(0, rgba.len()))
+    assert go_hex_sha256(rgba) == "b20f8842d2bf6bb7c0b321e76fa7b8dfafa39dc7f33c1f5966ae7490702983da"
+
+    let cd = Decoder.new()
+    let clear_pkt: [u8; 20] = [
+        0x00, 0x00,
+        0x06, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x11, 0x22, 0x33, 0xFF, 0x00, 0x01,
+    ]
+    let cout = cd.decompress(clear_pkt, 16, 16)?
+    assert go_hex_sha256(cout) == "22d915ec42c379b4568547a8edfcab02a3becb208e06d2ff6643d1460213745a"
+}

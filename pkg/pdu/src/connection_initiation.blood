@@ -1,0 +1,384 @@
+namespace pdu
+
+/// Type field in RDP negotiation structures (MS-RDPBCGR 2.2.1.1).
+@derive(Copy, Eq, Show)
+pub enum NegotiationType {
+    /// `TYPE_RDP_NEG_REQ` (`0x01`).
+    Request
+    /// `TYPE_RDP_NEG_RSP` (`0x02`).
+    Response
+    /// `TYPE_RDP_NEG_FAILURE` (`0x03`).
+    Failure
+    /// Unknown negotiation type byte.
+    Unknown(u8)
+}
+
+pub fn NegotiationType.to_u8(t: NegotiationType) -> u8 {
+    match t {
+        .Request => 0x01,
+        .Response => 0x02,
+        .Failure => 0x03,
+        .Unknown(v) => v,
+    }
+}
+
+pub fn NegotiationType.from_u8(v: u8) -> NegotiationType {
+    match v {
+        0x01 => .Request,
+        0x02 => .Response,
+        0x03 => .Failure,
+        _ => .Unknown(v),
+    }
+}
+
+pub fn NegotiationType.is_request(t: NegotiationType) -> bool { t is .Request }
+pub fn NegotiationType.is_response(t: NegotiationType) -> bool { t is .Response }
+pub fn NegotiationType.is_failure(t: NegotiationType) -> bool { t is .Failure }
+
+/// `RESTRICTED_ADMIN_MODE_REQUIRED` flag for `NegotiationRequest`.
+pub const NEG_REQ_FLAG_RESTRICTED_ADMIN_MODE_REQUIRED: u8 = 0x01
+/// `REDIRECTED_AUTHENTICATION_MODE_REQUIRED` flag for `NegotiationRequest`.
+pub const NEG_REQ_FLAG_REDIRECTED_AUTHENTICATION_MODE_REQUIRED: u8 = 0x02
+/// `CORRELATION_INFO_PRESENT` flag for `NegotiationRequest`.
+pub const NEG_REQ_FLAG_CORRELATION_INFO_PRESENT: u8 = 0x08
+
+/// Protocol flags for `NegotiationRequest` (MS-RDPBCGR 2.2.1.1.1).
+@derive(Copy, Eq, Show)
+pub struct NegotiationRequestFlag {
+    pub bits: u8 = 0
+}
+
+pub fn NegotiationRequestFlag.new(bits: u8) -> NegotiationRequestFlag {
+    NegotiationRequestFlag { bits }
+}
+
+pub fn NegotiationRequestFlag.is_restricted_admin_mode_required(f: NegotiationRequestFlag) -> bool {
+    (f.bits & NEG_REQ_FLAG_RESTRICTED_ADMIN_MODE_REQUIRED) == NEG_REQ_FLAG_RESTRICTED_ADMIN_MODE_REQUIRED
+}
+
+pub fn NegotiationRequestFlag.is_redirected_authentication_mode_required(f: NegotiationRequestFlag) -> bool {
+    (f.bits & NEG_REQ_FLAG_REDIRECTED_AUTHENTICATION_MODE_REQUIRED) == NEG_REQ_FLAG_REDIRECTED_AUTHENTICATION_MODE_REQUIRED
+}
+
+pub fn NegotiationRequestFlag.is_correlation_info_present(f: NegotiationRequestFlag) -> bool {
+    (f.bits & NEG_REQ_FLAG_CORRELATION_INFO_PRESENT) == NEG_REQ_FLAG_CORRELATION_INFO_PRESENT
+}
+
+/// `PROTOCOL_RDP` (standard RDP security).
+pub const PROTOCOL_RDP: u32 = 0x00000000
+/// `PROTOCOL_SSL` (TLS security).
+pub const PROTOCOL_SSL: u32 = 0x00000001
+/// `PROTOCOL_HYBRID` (CredSSP / TLS + NLA).
+pub const PROTOCOL_HYBRID: u32 = 0x00000002
+/// `PROTOCOL_RDSTLS`.
+pub const PROTOCOL_RDSTLS: u32 = 0x00000004
+/// `PROTOCOL_HYBRID_EX` (CredSSP with Early User Auth).
+pub const PROTOCOL_HYBRID_EX: u32 = 0x00000008
+
+/// Security protocol value or requested-protocol bitmask (MS-RDPBCGR 2.2.1.1.1 / 2.2.1.2.1).
+@derive(Copy, Eq, Show)
+pub struct NegotiationProtocol {
+    pub bits: u32 = 0
+}
+
+pub fn NegotiationProtocol.rdp() -> NegotiationProtocol { NegotiationProtocol { bits: PROTOCOL_RDP } }
+pub fn NegotiationProtocol.ssl() -> NegotiationProtocol { NegotiationProtocol { bits: PROTOCOL_SSL } }
+pub fn NegotiationProtocol.hybrid() -> NegotiationProtocol { NegotiationProtocol { bits: PROTOCOL_HYBRID } }
+pub fn NegotiationProtocol.rdstls() -> NegotiationProtocol { NegotiationProtocol { bits: PROTOCOL_RDSTLS } }
+pub fn NegotiationProtocol.hybrid_ex() -> NegotiationProtocol { NegotiationProtocol { bits: PROTOCOL_HYBRID_EX } }
+pub fn NegotiationProtocol.from_u32(bits: u32) -> NegotiationProtocol { NegotiationProtocol { bits } }
+pub fn NegotiationProtocol.with(a: NegotiationProtocol, b: NegotiationProtocol) -> NegotiationProtocol {
+    NegotiationProtocol { bits: a.bits | b.bits }
+}
+pub fn NegotiationProtocol.contains(mask: NegotiationProtocol, proto: NegotiationProtocol) -> bool {
+    if proto.bits == 0 {
+        mask.bits == 0
+    } else {
+        (mask.bits & proto.bits) == proto.bits
+    }
+}
+
+pub fn NegotiationProtocol.is_rdp(p: NegotiationProtocol) -> bool { p.bits == PROTOCOL_RDP }
+pub fn NegotiationProtocol.is_ssl(p: NegotiationProtocol) -> bool { p.bits == PROTOCOL_SSL }
+pub fn NegotiationProtocol.is_hybrid(p: NegotiationProtocol) -> bool { p.bits == PROTOCOL_HYBRID }
+pub fn NegotiationProtocol.is_rdstls(p: NegotiationProtocol) -> bool { p.bits == PROTOCOL_RDSTLS }
+pub fn NegotiationProtocol.is_hybrid_ex(p: NegotiationProtocol) -> bool { p.bits == PROTOCOL_HYBRID_EX }
+
+/// RDP Negotiation Request (`RDP_NEG_REQ`, MS-RDPBCGR 2.2.1.1.1).
+@derive(Copy, Eq, Show)
+pub struct NegotiationRequest {
+    pub flags: NegotiationRequestFlag = NegotiationRequestFlag { bits: 0 }
+    pub requested_protocols: NegotiationProtocol = NegotiationProtocol { bits: 0 }
+}
+
+/// Encodes `NegotiationRequest` into an 8-byte wire frame.
+pub fn NegotiationRequest.serialize_fixed(r: NegotiationRequest) -> [u8; 8] {
+    let mut_out: [u8; 8] = [0; 8]
+    mut_out[0] = NegotiationType.to_u8(.Request)
+    mut_out[1] = r.flags.bits
+    mut_out[2] = 0x08
+    mut_out[3] = 0x00
+    let p = r.requested_protocols.bits
+    mut_out[4] = (p & 0xFF).to_u8()
+    mut_out[5] = ((p >> 8) & 0xFF).to_u8()
+    mut_out[6] = ((p >> 16) & 0xFF).to_u8()
+    mut_out[7] = ((p >> 24) & 0xFF).to_u8()
+    mut_out
+}
+
+pub fn NegotiationRequest.serialize_into(r: NegotiationRequest, mut out: std.bytes.Bytes) {
+    out.push_byte(NegotiationType.to_u8(.Request))
+    out.push_byte(r.flags.bits)
+    out.push_u16_le(8)
+    out.push_u32_le(r.requested_protocols.bits)
+}
+
+pub fn NegotiationRequest.serialize(r: NegotiationRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    r.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// RDP Correlation Info (`RDP_NEG_CORRELATION_INFO`, MS-RDPBCGR 2.2.1.1.2).
+@derive(Copy, Eq, Show)
+pub struct CorrelationInfo {
+    priv correlation_id: [u8; 16] = [0; 16]
+}
+
+pub fn CorrelationInfo.empty() -> CorrelationInfo {
+    CorrelationInfo { correlation_id: [0; 16] }
+}
+
+/// Validates and stores a 16-byte correlation ID per MS-RDPBCGR 2.2.1.1.2.
+/// Returns a new `CorrelationInfo` holding a copy of `correlation_id`.
+pub fn CorrelationInfo.from_bytes(correlation_id: [u8]) -> CorrelationInfo fails { Error } {
+    let ci = CorrelationInfo.empty()
+    ci.set_correlation_id(correlation_id)?
+    ci
+}
+
+/// Validates and sets the correlation ID per MS-RDPBCGR 2.2.1.1.2.
+pub fn CorrelationInfo.set_correlation_id(mut ci: CorrelationInfo, correlation_id: [u8]) fails { Error } {
+    if correlation_id.len() != 16 {
+        fail Error.InvalidCorrelationId
+    }
+    if correlation_id[0] == 0x00 || correlation_id[0] == 0xF4 {
+        fail Error.InvalidCorrelationId
+    }
+    for i in 0..16 {
+        if correlation_id[i] == 0x0D {
+            fail Error.InvalidCorrelationId
+        }
+    }
+    for i in 0..16 {
+        ci.correlation_id[i] = correlation_id[i]
+    }
+}
+
+pub fn CorrelationInfo.id(ci: CorrelationInfo) -> [u8; 16] {
+    ci.correlation_id
+}
+
+pub fn CorrelationInfo.serialize_into(ci: CorrelationInfo, mut out: std.bytes.Bytes) {
+    out.push_byte(0x06) // TYPE_RDP_CORRELATION_INFO
+    out.push_byte(0x00) // flags
+    out.push_u16_le(36)
+    out.push_bytes(ci.correlation_id)
+    for _ in 0..16 {
+        out.push_byte(0)
+    }
+}
+
+pub fn CorrelationInfo.serialize(ci: CorrelationInfo) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(36)
+    ci.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `EXTENDED_CLIENT_DATA_SUPPORTED`.
+pub const NEG_RSP_FLAG_ECDB_SUPPORTED: u8 = 0x01
+/// `DYNVC_GFX_PROTOCOL_SUPPORTED`.
+pub const NEG_RSP_FLAG_GFX_SUPPORTED: u8 = 0x02
+/// `RESTRICTED_ADMIN_MODE_SUPPORTED`.
+pub const NEG_RSP_FLAG_ADMIN_MODE_SUPPORTED: u8 = 0x08
+/// `REDIRECTED_AUTHENTICATION_MODE_SUPPORTED`.
+pub const NEG_RSP_FLAG_AUTH_MODE_SUPPORTED: u8 = 0x10
+
+/// RDP Negotiation Response flags (MS-RDPBCGR 2.2.1.2.1).
+@derive(Copy, Eq, Show)
+pub struct NegotiationResponseFlag {
+    pub bits: u8 = 0
+}
+
+pub fn NegotiationResponseFlag.new(bits: u8) -> NegotiationResponseFlag {
+    NegotiationResponseFlag { bits }
+}
+
+pub fn NegotiationResponseFlag.is_extended_client_data_supported(f: NegotiationResponseFlag) -> bool {
+    (f.bits & NEG_RSP_FLAG_ECDB_SUPPORTED) == NEG_RSP_FLAG_ECDB_SUPPORTED
+}
+
+pub fn NegotiationResponseFlag.is_gfx_protocol_supported(f: NegotiationResponseFlag) -> bool {
+    (f.bits & NEG_RSP_FLAG_GFX_SUPPORTED) == NEG_RSP_FLAG_GFX_SUPPORTED
+}
+
+pub fn NegotiationResponseFlag.is_restricted_admin_mode_supported(f: NegotiationResponseFlag) -> bool {
+    (f.bits & NEG_RSP_FLAG_ADMIN_MODE_SUPPORTED) == NEG_RSP_FLAG_ADMIN_MODE_SUPPORTED
+}
+
+pub fn NegotiationResponseFlag.is_redirected_auth_mode_supported(f: NegotiationResponseFlag) -> bool {
+    (f.bits & NEG_RSP_FLAG_AUTH_MODE_SUPPORTED) == NEG_RSP_FLAG_AUTH_MODE_SUPPORTED
+}
+
+/// Formats active response flags as a comma-separated list matching Go's `String()`.
+pub fn NegotiationResponseFlag.description(f: NegotiationResponseFlag) -> str {
+    let parts: Vec<str> = []
+    if f.is_extended_client_data_supported() {
+        parts.push("EXTENDED_CLIENT_DATA_SUPPORTED")
+    }
+    if f.is_gfx_protocol_supported() {
+        parts.push("DYNVC_GFX_PROTOCOL_SUPPORTED")
+    }
+    if f.is_restricted_admin_mode_supported() {
+        parts.push("RESTRICTED_ADMIN_MODE_SUPPORTED")
+    }
+    if f.is_redirected_auth_mode_supported() {
+        parts.push("REDIRECTED_AUTHENTICATION_MODE_SUPPORTED")
+    }
+    std.text.join(parts, ", ")
+}
+
+/// RDP Negotiation Failure `failureCode` values (MS-RDPBCGR 2.2.1.2.2).
+@derive(Copy, Eq, Show)
+pub enum NegotiationFailureCode {
+    SslRequired
+    SslNotAllowed
+    SslCertNotOnServer
+    InconsistentFlags
+    HybridRequired
+    SslWithUserAuthRequired
+    Unknown(u32)
+}
+
+pub fn NegotiationFailureCode.from_u32(v: u32) -> NegotiationFailureCode {
+    match v {
+        0x00000001 => .SslRequired,
+        0x00000002 => .SslNotAllowed,
+        0x00000003 => .SslCertNotOnServer,
+        0x00000004 => .InconsistentFlags,
+        0x00000005 => .HybridRequired,
+        0x00000006 => .SslWithUserAuthRequired,
+        _ => .Unknown(v),
+    }
+}
+
+pub fn NegotiationFailureCode.to_u32(c: NegotiationFailureCode) -> u32 {
+    match c {
+        .SslRequired => 0x00000001,
+        .SslNotAllowed => 0x00000002,
+        .SslCertNotOnServer => 0x00000003,
+        .InconsistentFlags => 0x00000004,
+        .HybridRequired => 0x00000005,
+        .SslWithUserAuthRequired => 0x00000006,
+        .Unknown(v) => v,
+    }
+}
+
+/// Returns the MS-RDPBCGR symbolic name for the failure code, or `""` when unknown.
+pub fn NegotiationFailureCode.description(c: NegotiationFailureCode) -> str {
+    match c {
+        .SslRequired => "SSL_REQUIRED_BY_SERVER",
+        .SslNotAllowed => "SSL_NOT_ALLOWED_BY_SERVER",
+        .SslCertNotOnServer => "SSL_CERT_NOT_ON_SERVER",
+        .InconsistentFlags => "INCONSISTENT_FLAGS",
+        .HybridRequired => "HYBRID_REQUIRED_BY_SERVER",
+        .SslWithUserAuthRequired => "SSL_WITH_USER_AUTH_REQUIRED_BY_SERVER",
+        .Unknown(_) => "",
+    }
+}
+
+priv fn trim_crlf(s: str) -> view str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && (s.byte(start) == '\r' || s.byte(start) == '\n') {
+        start += 1
+    }
+    while end > start && (s.byte(end - 1) == '\r' || s.byte(end - 1) == '\n') {
+        end -= 1
+    }
+    s[start..end]
+}
+
+/// Client X.224 Connection Request PDU payload (MS-RDPBCGR 2.2.1.1).
+@derive(Eq, Show)
+pub struct ClientConnectionRequest {
+    pub routing_token: str = ""
+    pub cookie: str = ""
+    pub negotiation_request: NegotiationRequest = NegotiationRequest {}
+    pub correlation_info: CorrelationInfo = CorrelationInfo {}
+}
+
+pub fn ClientConnectionRequest.serialize_into(req: ClientConnectionRequest, mut out: std.bytes.Bytes) {
+    if req.routing_token.len() > 0 {
+        let trimmed: view str = trim_crlf(req.routing_token)
+        out.push_str(trimmed)
+        out.push_str("\r\n")
+    } else if req.cookie.len() > 0 {
+        let trimmed: view str = trim_crlf(req.cookie)
+        out.push_str("Cookie: mstshash=")
+        out.push_str(trimmed)
+        out.push_str("\r\n")
+    }
+    req.negotiation_request.serialize_into(mut out)
+    if req.negotiation_request.flags.is_correlation_info_present() {
+        req.correlation_info.serialize_into(mut out)
+    }
+}
+
+pub fn ClientConnectionRequest.serialize(req: ClientConnectionRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    req.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Server X.224 Connection Confirm PDU payload (MS-RDPBCGR 2.2.1.2).
+@derive(Copy, Eq, Show)
+pub struct ServerConnectionConfirm {
+    pub neg_type: NegotiationType = .Response
+    pub flags: NegotiationResponseFlag = NegotiationResponseFlag { bits: 0 }
+    pub length: u16 = 8
+    pub data: u32 = 0
+}
+
+pub fn ServerConnectionConfirm.selected_protocol(confirm: ServerConnectionConfirm) -> NegotiationProtocol {
+    NegotiationProtocol.from_u32(confirm.data)
+}
+
+pub fn ServerConnectionConfirm.failure_code(confirm: ServerConnectionConfirm) -> NegotiationFailureCode {
+    NegotiationFailureCode.from_u32(confirm.data)
+}
+
+pub fn ServerConnectionConfirm.serialize_into(confirm: ServerConnectionConfirm, mut out: std.bytes.Bytes) {
+    out.push_byte(confirm.neg_type.to_u8())
+    out.push_byte(confirm.flags.bits)
+    out.push_u16_le(confirm.length)
+    out.push_u32_le(confirm.data)
+}
+
+pub fn ServerConnectionConfirm.serialize(confirm: ServerConnectionConfirm) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    confirm.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes an 8-byte `ServerConnectionConfirm` from `data`, returning `(confirm, 8)`.
+pub fn ServerConnectionConfirm.deserialize(data: [u8]) -> (ServerConnectionConfirm, u64) fails { Error } {
+    check_remaining(data, 0, 8, "ServerConnectionConfirm")?
+    let confirm = ServerConnectionConfirm {
+        neg_type: NegotiationType.from_u8(data[0]),
+        flags: NegotiationResponseFlag.new(data[1]),
+        length: std.bytes.load_u16_le(data, 2),
+        data: std.bytes.load_u32_le(data, 4),
+    }
+    (confirm, 8)
+}

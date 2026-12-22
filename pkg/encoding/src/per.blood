@@ -1,0 +1,167 @@
+namespace encoding
+
+/// Reads a single PER choice octet.
+pub fn per_read_choice(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    let .Some(choice) = r.u8() else { fail .UnexpectedEof }
+    choice
+}
+
+/// Reads an unfragmented PER length determinant.
+pub fn per_read_length(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(octet) = r.u8() else { fail .UnexpectedEof }
+    if (octet & 0x80) == 0 {
+        return octet.to_u64()
+    }
+    if (octet & 0xC0) == 0xC0 {
+        fail .FragmentedPerLength
+    }
+    let .Some(low) = r.u8() else { fail .UnexpectedEof }
+    ((octet & 0x3F).to_u64() << 8) | low.to_u64()
+}
+
+/// Reads a PER-encoded 6-arc OID and reports whether it equals `oid`.
+pub fn per_read_object_identifier(oid: [u8; 6], mut r: std.bytes.Reader) -> bool fails { Error } {
+    let size = per_read_length(mut r)?
+    if size != 5 {
+        return false
+    }
+    let .Some(raw) = r.take(5) else { fail .UnexpectedEof }
+    let t12 = raw[0]
+    (t12 >> 4) == oid[0] &&
+        (t12 & 0x0F) == oid[1] &&
+        raw[1] == oid[2] &&
+        raw[2] == oid[3] &&
+        raw[3] == oid[4] &&
+        raw[4] == oid[5]
+}
+
+/// Reads a PER constrained 16-bit integer offset by `minimum`.
+pub fn per_read_integer16(minimum: u16, mut r: std.bytes.Reader) -> u16 fails { Error } {
+    let .Some(num) = r.u16_be() else { fail .UnexpectedEof }
+    std.u16.wrapping_add(num, minimum)
+}
+
+/// Reads a length-prefixed unsigned PER integer (1, 2, or 4 bytes).
+pub fn per_read_integer(mut r: std.bytes.Reader) -> u32 fails { Error } {
+    let size = per_read_length(mut r)?
+    if size == 1 {
+        let .Some(v) = r.u8() else { fail .UnexpectedEof }
+        v.to_u32()
+    } else if size == 2 {
+        let .Some(v) = r.u16_be() else { fail .UnexpectedEof }
+        v.to_u32()
+    } else if size == 4 {
+        let .Some(v) = r.u32_be() else { fail .UnexpectedEof }
+        v
+    } else {
+        fail .BadPerIntegerLength { size }
+    }
+}
+
+/// Reads a single PER enumerated octet.
+pub fn per_read_enumerates(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    let .Some(num) = r.u8() else { fail .UnexpectedEof }
+    num
+}
+
+/// Reads a single PER set count octet.
+pub fn per_read_number_of_set(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    let .Some(num) = r.u8() else { fail .UnexpectedEof }
+    num
+}
+
+/// Reads a PER octet string with minimum length `min_value` and reports whether it equals `expected`.
+pub fn per_read_octet_stream(expected: [u8], min_value: u64, mut r: std.bytes.Reader) -> bool fails { Error } {
+    let length = per_read_length(mut r)?
+    if expected.len() < min_value || length != expected.len() - min_value {
+        return false
+    }
+    let .Some(got) = r.take(expected.len()) else { fail .UnexpectedEof }
+    got.eq(expected)
+}
+
+/// Writes a single PER choice octet into `out`.
+pub fn per_write_choice_into(choice: u8, mut out: std.bytes.Bytes) {
+    out.push_byte(choice)
+}
+
+/// Writes an unfragmented PER length determinant into `out`.
+pub fn per_write_length_into(value: u16, mut out: std.bytes.Bytes) {
+    if value > 0x7F {
+        out.push_u16_be(value | 0x8000)
+    } else {
+        out.push_byte(value.to_u8())
+    }
+}
+
+/// Writes a PER-encoded 6-arc object identifier into `out`.
+pub fn per_write_object_identifier_into(oid: [u8; 6], mut out: std.bytes.Bytes) {
+    per_write_length_into(5, mut out)
+    out.push_byte((oid[0] << 4) | (oid[1] & 0x0F))
+    out.push_byte(oid[2])
+    out.push_byte(oid[3])
+    out.push_byte(oid[4])
+    out.push_byte(oid[5])
+}
+
+/// Writes a single PER selection octet into `out`.
+pub fn per_write_selection_into(selection: u8, mut out: std.bytes.Bytes) {
+    out.push_byte(selection)
+}
+
+priv fn per_digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' } else { 0 }
+}
+
+/// Writes a PER-encoded numeric string with minimum length `min_value` into `out`.
+pub fn per_write_numeric_string_into(n_str: [u8], min_value: u64, mut out: std.bytes.Bytes) {
+    let length = n_str.len()
+    let m_length: u16 = if length > min_value { (length - min_value).to_u16() } else { 0 }
+    per_write_length_into(m_length, mut out)
+    let i: u64 = 0
+    while i < length {
+        let c1 = per_digit(n_str[i])
+        let c2: u8 = if i + 1 < length { per_digit(n_str[i + 1]) } else { 0 }
+        out.push_byte((c1 << 4) | c2)
+        i += 2
+    }
+}
+
+/// Writes `length` zero padding bytes into `out`.
+pub fn per_write_padding_into(length: u64, mut out: std.bytes.Bytes) {
+    for _ in 0..length {
+        out.push_byte(0)
+    }
+}
+
+/// Writes a single PER set count octet into `out`.
+pub fn per_write_number_of_set_into(number_of_set: u8, mut out: std.bytes.Bytes) {
+    out.push_byte(number_of_set)
+}
+
+/// Writes a PER-encoded octet stream with minimum length `min_value` into `out`.
+pub fn per_write_octet_stream_into(o_str: [u8], min_value: u64, mut out: std.bytes.Bytes) {
+    let length = o_str.len()
+    let m_length: u16 = if length > min_value { (length - min_value).to_u16() } else { 0 }
+    per_write_length_into(m_length, mut out)
+    out.push_bytes(o_str)
+}
+
+/// Writes a length-prefixed unsigned PER integer (1, 2, or 4 bytes) into `out`.
+pub fn per_write_integer_into(value: u32, mut out: std.bytes.Bytes) {
+    if value <= 0xFF {
+        per_write_length_into(1, mut out)
+        out.push_byte(value.to_u8())
+    } else if value <= 0xFFFF {
+        per_write_length_into(2, mut out)
+        out.push_u16_be(value.to_u16())
+    } else {
+        per_write_length_into(4, mut out)
+        out.push_u32_be(value)
+    }
+}
+
+/// Writes `value - minimum` as a big-endian 16-bit integer into `out`.
+pub fn per_write_integer16_into(value: u16, minimum: u16, mut out: std.bytes.Bytes) {
+    out.push_u16_be(std.u16.wrapping_sub(value, minimum))
+}

@@ -1,0 +1,173 @@
+namespace rdp
+
+priv struct TcpState {
+    priv fd: Option<std.os.Fd>
+}
+
+/// Owned handle to a live TCP socket backed by `std.sys.Net`.
+/// Structurally linear via `Shared<Mutex<TcpState>>` so callers release or close it on every path.
+pub struct TcpConn {
+    priv state: Shared<Mutex<TcpState>>
+}
+
+priv fn io_err_to_transport(err: std.sys.IoError) -> wire.TransportError {
+    match err.kind {
+        .TimedOut => wire.TransportError.timeout(err.path),
+        .BrokenPipe => wire.TransportError { kind: .BrokenPipe, msg: err.path.clone() },
+        .UnexpectedEof => wire.TransportError.eof(),
+        .Invalid => wire.TransportError.invalid(err.path),
+        _ => wire.TransportError.io_failed(err.path),
+    }
+}
+
+priv fn parse_port_u16(port_str: str) -> u16 fails { wire.TransportError } {
+    let p = try {
+        std.num.parse_u64(port_str)?
+    } catch {
+        _ => fail wire.TransportError.invalid("invalid TCP port '$port_str'"),
+    }
+    if p == 0 || p > 65535 {
+        fail wire.TransportError.invalid("TCP port out of range: $p")
+    }
+    p.to_u16()
+}
+
+priv fn split_normalized_addr(normalized: str) -> (str, u16) fails { wire.TransportError } {
+    if normalized.starts_with("[") {
+        let .Ok(rb) = (try normalized.find("]")) else {
+            fail wire.TransportError.invalid("malformed bracketed address '$normalized'")
+        }
+        let host: view str = normalized[1..rb]
+        let rest: view str = normalized[(rb + 1)..normalized.len()]
+        if !rest.starts_with(":") {
+            fail wire.TransportError.invalid("missing port in address '$normalized'")
+        }
+        let port = parse_port_u16(rest[1..rest.len()])?
+        return (host.to_owned(), port)
+    }
+    let .Some(colon) = last_colon_index(normalized) else {
+        fail wire.TransportError.invalid("missing port in address '$normalized'")
+    }
+    let host: view str = normalized[0..colon]
+    let port = parse_port_u16(normalized[(colon + 1)..normalized.len()])?
+    (host.to_owned(), port)
+}
+
+priv fn resolve_socket_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr>
+    needs { std.sys.Dns }
+    fails { wire.TransportError } {
+    // Strip IPv6 zone suffix when attempting literal parse; otherwise resolve via DNS.
+    let clean_host: view str = match (try host.find("%")) {
+        .Ok(pct) => host[0..pct],
+        .Err(_) => host[0..host.len()],
+    }
+    if (try std.sys.SocketAddr.parse_ip(clean_host, port)) is .Ok(addr) {
+        return [addr]
+    }
+    let ips = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        err => fail wire.TransportError.io_failed("dns resolve '$host' failed: ${std.text.show(err)}"),
+    }
+    let addrs = try {
+        std.sys.SocketAddr.from_dns(ips, port)?
+    } catch {
+        err => fail wire.TransportError.invalid("invalid resolved address for '$host': ${std.text.show(err)}"),
+    }
+    if addrs.len() == 0 {
+        fail wire.TransportError.io_failed("no addresses found for '$host'")
+    }
+    addrs
+}
+
+/// Resolves `addr` via `normalize_rdp_addr` and `std.sys.Dns` and connects a blocking
+/// TCP socket with `TCP_NODELAY` enabled via `std.sys.Net`.
+pub fn TcpConn.connect(addr: str, timeout_ms: u64) -> TcpConn
+    needs { std.sys.Net, std.sys.Dns }
+    fails { wire.TransportError } {
+    let trimmed = addr.trim()
+    if trimmed.is_empty() {
+        fail wire.TransportError.invalid("empty server address")
+    }
+    let (normalized, _) = normalize_rdp_addr(trimmed)
+    let (host, port) = split_normalized_addr(normalized)?
+    let candidates = resolve_socket_addrs(host, port)?
+    let timeout: Option<std.os.Timespec> = if timeout_ms > 0 {
+        let sec = (timeout_ms / 1000).to_i64()
+        let nsec = ((timeout_ms % 1000) * 1_000_000).to_i64()
+        .Some(std.os.Timespec { sec, nsec })
+    } else {
+        .None
+    }
+    let last_err = wire.TransportError.io_failed("failed to connect to $normalized")
+    for target in candidates {
+        match (try std.sys.Net.connect(target, timeout)) {
+            .Ok(fd) => {
+                let st = TcpState { fd: .Some(fd) }
+                return TcpConn { state: Shared.new(Mutex.new(move st)) }
+            }
+            .Err(err) => {
+                last_err = io_err_to_transport(err)
+            }
+        }
+    }
+    fail last_err
+}
+
+/// Idempotently closes the underlying socket descriptor without consuming `conn`.
+pub fn TcpConn.close(conn: TcpConn) needs { std.sys.Net } {
+    Shared.with_mutex(conn.state) { mut st =>
+        let opt = std.mem.replace(mut st.fd, .None)
+        if move opt is .Some(fd) {
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
+/// Consumes `conn` and closes the underlying socket descriptor on the last reference.
+pub fn TcpConn.release(move conn: TcpConn) needs { std.sys.Net } {
+    let TcpConn { state } = conn
+    Shared.release_mutex_with(move state) { move st =>
+        let TcpState { fd } = st
+        if move fd is .Some(raw_fd) {
+            std.sys.Net.close_quiet(move raw_fd)
+        }
+    }
+}
+
+/// Production `wire.Transport` layer backed by a live `TcpConn` over `std.sys.Net`.
+pub layer wire.Transport.Tcp(move conn: TcpConn): wire.Transport needs { std.sys.Net } {
+    defer TcpConn.release(move conn)
+
+    fn recv_upto(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { wire.TransportError } {
+        if max_bytes == 0 { return 0 }
+        Shared.with_mutex(conn.state) { mut st =>
+            let .Some(fd) = st.fd else {
+                fail wire.TransportError.closed()
+            }
+            try {
+                std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+            } catch {
+                err => fail io_err_to_transport(err),
+            }
+        }
+    }
+
+    fn send_all(data: [u8]) fails { wire.TransportError } {
+        if data.len() == 0 { return }
+        Shared.with_mutex(conn.state) { mut st =>
+            let .Some(fd) = st.fd else {
+                fail wire.TransportError.closed()
+            }
+            try {
+                std.sys.Net.send(fd, data)?
+            } catch {
+                err => fail io_err_to_transport(err),
+            }
+        }
+    }
+
+    fn close() {
+        TcpConn.close(conn)
+    }
+}

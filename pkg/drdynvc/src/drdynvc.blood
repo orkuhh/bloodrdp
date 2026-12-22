@@ -1,0 +1,582 @@
+namespace drdynvc
+
+/// Static virtual channel name for DRDYNVC (MS-RDPEDYC).
+pub const CHANNEL_NAME: str = "drdynvc"
+
+// Command IDs (MS-RDPEDYC 2.2.1).
+pub const CMD_CREATE: u8 = 0x01
+pub const CMD_DATA_FIRST: u8 = 0x02
+pub const CMD_DATA: u8 = 0x03
+pub const CMD_CLOSE: u8 = 0x04
+pub const CMD_CAPS: u8 = 0x05
+pub const CMD_DATA_FIRST_COMPRESSED: u8 = 0x06
+pub const CMD_DATA_COMPRESSED: u8 = 0x07
+pub const CMD_SOFT_SYNC_REQUEST: u8 = 0x08
+pub const CMD_SOFT_SYNC_RESPONSE: u8 = 0x09
+
+// Capability versions (MS-RDPEDYC 2.2.1.1).
+pub const CAPS_VERSION_1: u16 = 0x0001
+pub const CAPS_VERSION_2: u16 = 0x0002
+pub const CAPS_VERSION_3: u16 = 0x0003
+
+// Create response HRESULT codes (MS-RDPEDYC 2.2.2.2).
+// Only negative values (high bit set) refuse the channel.
+pub const CREATE_RESULT_OK: u32 = 0x00000000
+pub const CREATE_RESULT_DENIED: u32 = 0x80070005
+pub const CREATE_RESULT_NO_MEMORY: u32 = 0x8007000E
+pub const CREATE_RESULT_NO_LISTENER: u32 = 0xC0000001
+pub const CREATE_RESULT_CHANNEL_NOT_FOUND: u32 = 0x80070490
+
+/// Default upper bound on a single reassembled dynamic virtual channel message (64 MiB).
+pub const MAX_DYNAMIC_MESSAGE: u64 = 64 * 1024 * 1024
+
+/// Maximum number of concurrent in-progress fragmented DRDYNVC messages tracked at once.
+pub const MAX_PARTIAL_MESSAGES: u64 = 256
+
+/// Maximum number of simultaneously open dynamic virtual channels tracked by `ChannelTable`.
+pub const MAX_OPEN_CHANNELS: u64 = 256
+
+/// Failure returned when parsing or reassembling DRDYNVC PDUs.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    TooShort
+    InvalidChannelIdSelector { selector: u8 }
+    InvalidLengthSelector { selector: u8 }
+    UnexpectedCommand { expected: u8, got: u8 }
+    MessageTooLarge { size: u64, limit: u64 }
+    TooManyPartialMessages { count: u64, limit: u64 }
+    InvalidSoftSync
+}
+
+/// Common 1-byte DRDYNVC PDU header (MS-RDPEDYC 2.2.1).
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub cb_ch_id: u8
+    pub sp: u8
+    pub cmd: u8
+}
+
+/// Encodes the header into its wire byte representation.
+pub fn Header.encode(h: Header) -> u8 {
+    (h.cb_ch_id & 0x03) | ((h.sp & 0x03) << 2) | ((h.cmd & 0x0F) << 4)
+}
+
+/// Decodes a DRDYNVC header from a single byte.
+pub fn Header.decode(b: u8) -> Header {
+    Header {
+        cb_ch_id: b & 0x03,
+        sp: (b >> 2) & 0x03,
+        cmd: (b >> 4) & 0x0F,
+    }
+}
+
+/// DYNVC_CAPS PDU (MS-RDPEDYC 2.2.1.1 / 2.2.1.2).
+@derive(Copy, Eq, Show)
+pub struct CapsPdu {
+    pub version: u16
+}
+
+/// Encodes a 4-byte DYNVC_CAPS PDU.
+pub fn CapsPdu.encode(c: CapsPdu) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    c.encode_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Appends a 4-byte DYNVC_CAPS PDU to `out`.
+pub fn CapsPdu.encode_into(c: CapsPdu, mut out: std.bytes.Bytes) {
+    let hdr = Header { cb_ch_id: 0, sp: 0, cmd: CMD_CAPS }
+    out.push_byte(hdr.encode())
+    out.push_byte(0)
+    out.push_u16_le(c.version)
+}
+
+/// Parses a DYNVC_CAPS PDU from `data`.
+pub fn parse_caps(data: [u8]) -> CapsPdu fails { Error } {
+    if data.len() < 4 {
+        fail .TooShort
+    }
+    let hdr = Header.decode(data[0])
+    if hdr.cmd != CMD_CAPS {
+        fail .UnexpectedCommand { expected: CMD_CAPS, got: hdr.cmd }
+    }
+    CapsPdu {
+        version: std.bytes.load_u16_le(data, 2),
+    }
+}
+
+/// Parsed DYNVC_CREATE_REQ PDU (MS-RDPEDYC 2.2.2.1).
+@derive(Eq, Show)
+pub struct CreateRequestPdu {
+    pub channel_id: u32
+    pub channel_name: str
+}
+
+/// Parses a DYNVC_CREATE_REQ body (after the header byte) into channel ID and channel name.
+pub fn parse_create_request(cb_ch_id: u8, data: [u8]) -> CreateRequestPdu fails { Error } {
+    let (channel_id, rest) = read_channel_id(data, cb_ch_id)?
+    let end = std.bytes.find_byte(rest, 0, rest.len(), 0)
+    let name = std.text.from_utf8_lossy(rest[0..end])
+    CreateRequestPdu {
+        channel_id,
+        channel_name: name,
+    }
+}
+
+/// DYNVC_CREATE_RSP PDU (MS-RDPEDYC 2.2.2.2).
+@derive(Copy, Eq, Show)
+pub struct CreateResponsePdu {
+    pub channel_id: u32
+    pub creation_code: u32
+}
+
+/// Chooses the narrowest valid `cbChId` selector capable of representing `channel_id`,
+/// preserving `requested` when it already fits.
+priv fn select_cb_ch_id(requested: u8, channel_id: u32) -> u8 {
+    if requested == 0 && channel_id <= 0xFF {
+        0
+    } else if requested == 1 && channel_id <= 0xFFFF {
+        1
+    } else {
+        2
+    }
+}
+
+/// Chooses the minimal `cbChId` selector (0=1B, 1=2B, 2=4B) for `channel_id`.
+pub fn min_cb_ch_id(channel_id: u32) -> u8 {
+    if channel_id <= 0xFF {
+        0
+    } else if channel_id <= 0xFFFF {
+        1
+    } else {
+        2
+    }
+}
+
+/// Chooses the minimal `Len` selector (0=1B, 1=2B, 2=4B) for `length`.
+pub fn min_len_selector(length: u32) -> u8 {
+    if length <= 0xFF {
+        0
+    } else if length <= 0xFFFF {
+        1
+    } else {
+        2
+    }
+}
+
+priv fn push_channel_id(channel_id: u32, cb_ch_id: u8, mut out: std.bytes.Bytes) {
+    if cb_ch_id == 0 {
+        out.push_byte(channel_id.to_u8())
+    } else if cb_ch_id == 1 {
+        out.push_u16_le(channel_id.to_u16())
+    } else {
+        out.push_u32_le(channel_id)
+    }
+}
+
+/// Encodes a DYNVC_CREATE_RSP PDU using `cb_ch_id` width (promoting to 4 bytes if needed).
+pub fn CreateResponsePdu.encode(c: CreateResponsePdu, cb_ch_id: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(9)
+    c.encode_into(cb_ch_id, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Appends a DYNVC_CREATE_RSP PDU to `out`.
+pub fn CreateResponsePdu.encode_into(c: CreateResponsePdu, cb_ch_id: u8, mut out: std.bytes.Bytes) {
+    let cb = select_cb_ch_id(cb_ch_id, c.channel_id)
+    let hdr = Header { cb_ch_id: cb, sp: 0, cmd: CMD_CREATE }
+    out.push_byte(hdr.encode())
+    push_channel_id(c.channel_id, cb, mut out)
+    out.push_u32_le(c.creation_code)
+}
+
+/// DYNVC_DATA PDU (MS-RDPEDYC 2.2.3.2).
+@derive(Eq, Show)
+pub struct DataPdu {
+    pub channel_id: u32
+    pub data: Vec<u8>
+}
+
+/// Appends a DYNVC_DATA header and variable-width channel ID to `out` (2, 3, or 5 bytes).
+/// Returns the number of header bytes written.
+pub fn encode_data_header(channel_id: u32, mut out: std.bytes.Bytes) -> u64 {
+    let cb = min_cb_ch_id(channel_id)
+    let hdr = Header { cb_ch_id: cb, sp: 0, cmd: CMD_DATA }
+    out.push_byte(hdr.encode())
+    push_channel_id(channel_id, cb, mut out)
+    if cb == 0 {
+        2
+    } else if cb == 1 {
+        3
+    } else {
+        5
+    }
+}
+
+/// Appends a DYNVC_DATA_FIRST header, variable-width channel ID, and variable-width total length.
+/// Returns the number of header bytes written.
+pub fn encode_data_first_header(channel_id: u32, total_len: u32, mut out: std.bytes.Bytes) -> u64 {
+    let cb = min_cb_ch_id(channel_id)
+    let sp = min_len_selector(total_len)
+    let hdr = Header { cb_ch_id: cb, sp, cmd: CMD_DATA_FIRST }
+    out.push_byte(hdr.encode())
+    push_channel_id(channel_id, cb, mut out)
+    if sp == 0 {
+        out.push_byte(total_len.to_u8())
+    } else if sp == 1 {
+        out.push_u16_le(total_len.to_u16())
+    } else {
+        out.push_u32_le(total_len)
+    }
+    let ch_bytes: u64 = if cb == 0 { 1 } else if cb == 1 { 2 } else { 4 }
+    let len_bytes: u64 = if sp == 0 { 1 } else if sp == 1 { 2 } else { 4 }
+    1 + ch_bytes + len_bytes
+}
+
+/// Encodes a DYNVC_DATA PDU.
+pub fn DataPdu.encode(d: DataPdu) -> Vec<u8> {
+    encode_data(d.channel_id, d.data.view_of())
+}
+
+/// Encodes a DYNVC_DATA PDU from a borrowed payload slice.
+pub fn encode_data(channel_id: u32, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5 + data.len())
+    let _ = encode_data_header(channel_id, mut out)
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a DYNVC_CLOSE PDU (MS-RDPEDYC 2.2.4).
+pub fn encode_close(channel_id: u32) -> Vec<u8> {
+    let cb = min_cb_ch_id(channel_id)
+    let out = std.bytes.Bytes.with_capacity(5)
+    let hdr = Header { cb_ch_id: cb, sp: 0, cmd: CMD_CLOSE }
+    out.push_byte(hdr.encode())
+    push_channel_id(channel_id, cb, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parsed DYNVC_SOFT_SYNC_REQUEST PDU (MS-RDPEDYC 2.2.5.1).
+@derive(Eq, Show)
+pub struct SoftSyncRequestPdu {
+    pub flags: u16
+    pub channel_list: Vec<SoftSyncChannel>
+}
+
+/// One tunnel entry inside a DYNVC_SOFT_SYNC_REQUEST PDU.
+@derive(Copy, Eq, Show)
+pub struct SoftSyncChannel {
+    pub tunnel_type: u32
+    pub channel_ids: u16
+}
+
+/// DYNVC_SOFT_SYNC_RESPONSE PDU (MS-RDPEDYC 2.2.5.2).
+@derive(Eq, Show)
+pub struct SoftSyncResponsePdu {
+    pub tunnels_to_switch: Vec<u32>
+}
+
+/// Parses a DYNVC_SOFT_SYNC_REQUEST PDU from its full wire bytes (including header byte).
+pub fn parse_soft_sync_request(data: [u8]) -> SoftSyncRequestPdu fails { Error } {
+    if data.len() < 8 {
+        fail .TooShort
+    }
+    let hdr = Header.decode(data[0])
+    if hdr.cmd != CMD_SOFT_SYNC_REQUEST {
+        fail .UnexpectedCommand { expected: CMD_SOFT_SYNC_REQUEST, got: hdr.cmd }
+    }
+    // data[1] is Pad, data[2..6] is Length (u32 LE), data[6..8] is Flags (u16 LE).
+    let declared_len = std.bytes.load_u32_le(data, 2).to_u64()
+    if declared_len > data.len() - 4 {
+        fail .InvalidSoftSync
+    }
+    let flags = std.bytes.load_u16_le(data, 6)
+    let rem = data[8..data.len()]
+    let channels: Vec<SoftSyncChannel> = []
+    if (flags & 0x0002) != 0 {
+        if rem.len() < 2 {
+            fail .InvalidSoftSync
+        }
+        let count = std.bytes.load_u16_le(rem, 0).to_u64()
+        let entries = rem[2..rem.len()]
+        if count > entries.len() / 6 {
+            fail .InvalidSoftSync
+        }
+        for i in 0..count {
+            let off = i * 6
+            channels.push(SoftSyncChannel {
+                tunnel_type: std.bytes.load_u32_le(entries, off),
+                channel_ids: std.bytes.load_u16_le(entries, off + 4),
+            })
+        }
+    }
+    SoftSyncRequestPdu { flags, channel_list: channels }
+}
+
+/// Encodes a DYNVC_SOFT_SYNC_RESPONSE PDU.
+pub fn SoftSyncResponsePdu.encode(r: SoftSyncResponsePdu) -> Vec<u8> {
+    let n = r.tunnels_to_switch.len()
+    let out = std.bytes.Bytes.with_capacity(8 + n * 4)
+    let hdr = Header { cb_ch_id: 0, sp: 0, cmd: CMD_SOFT_SYNC_RESPONSE }
+    out.push_byte(hdr.encode())
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u32_le(n.to_u32())
+    for t in r.tunnels_to_switch {
+        out.push_u32_le(t)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses a DRDYNVC PDU header and returns the decoded header plus remaining bytes without copying.
+pub fn parse_pdu(data: [u8]) -> (Header, [u8]) fails { Error } {
+    if data.len() < 1 {
+        fail .TooShort
+    }
+    (Header.decode(data[0]), data[1..data.len()])
+}
+
+/// Reads a variable-width channel ID (1, 2, or 4 bytes LE) selected by `cb_ch_id` (0, 1, or 2).
+pub fn read_channel_id(data: [u8], cb_ch_id: u8) -> (u32, [u8]) fails { Error } {
+    if cb_ch_id == 0 {
+        if data.len() < 1 {
+            fail .TooShort
+        }
+        (data[0].to_u32(), data[1..data.len()])
+    } else if cb_ch_id == 1 {
+        if data.len() < 2 {
+            fail .TooShort
+        }
+        (std.bytes.load_u16_le(data, 0).to_u32(), data[2..data.len()])
+    } else if cb_ch_id == 2 {
+        if data.len() < 4 {
+            fail .TooShort
+        }
+        (std.bytes.load_u32_le(data, 0), data[4..data.len()])
+    } else {
+        fail .InvalidChannelIdSelector { selector: cb_ch_id }
+    }
+}
+
+/// Reads a variable-width `DYNVC_DATA_FIRST` total length (1, 2, or 4 bytes LE) selected by `len_sel` (0, 1, or 2).
+pub fn read_length(data: [u8], len_sel: u8) -> (u64, [u8]) fails { Error } {
+    if len_sel == 0 {
+        if data.len() < 1 {
+            fail .TooShort
+        }
+        (data[0].to_u64(), data[1..data.len()])
+    } else if len_sel == 1 {
+        if data.len() < 2 {
+            fail .TooShort
+        }
+        (std.bytes.load_u16_le(data, 0).to_u64(), data[2..data.len()])
+    } else if len_sel == 2 {
+        if data.len() < 4 {
+            fail .TooShort
+        }
+        (std.bytes.load_u32_le(data, 0).to_u64(), data[4..data.len()])
+    } else {
+        fail .InvalidLengthSelector { selector: len_sel }
+    }
+}
+
+priv struct PartialMessage {
+    priv buf: std.bytes.Bytes
+    priv total: u64
+}
+
+/// Per-channel DRDYNVC message reassembler enforcing bounded memory usage and
+/// collision eviction invariants.
+pub struct Reassembler {
+    priv max_message_size: u64
+    priv partial: Map<u32, PartialMessage>
+}
+
+/// Creates a new `Reassembler` enforcing `max_message_size` bytes per reassembled message.
+pub fn Reassembler.new(max_message_size: u64) -> Reassembler {
+    Reassembler {
+        max_message_size,
+        partial: Map.new(),
+    }
+}
+
+/// Creates a new `Reassembler` with the default 64 MiB per-message limit.
+pub fn Reassembler.default() -> Reassembler {
+    Reassembler.new(MAX_DYNAMIC_MESSAGE)
+}
+
+/// Discards any in-progress partial message for `channel_id`.
+pub fn Reassembler.evict(mut r: Reassembler, channel_id: u32) {
+    let _ = r.partial.remove(channel_id)
+}
+
+/// Discards all in-progress partial messages across all channels.
+pub fn Reassembler.clear(mut r: Reassembler) {
+    r.partial = Map.new()
+}
+
+/// Reports whether `channel_id` currently has an incomplete fragmented message buffered.
+pub fn Reassembler.is_active(r: Reassembler, channel_id: u32) -> bool {
+    r.partial.contains(channel_id)
+}
+
+/// Processes a `DYNVC_DATA_FIRST` payload (after the channel ID).
+/// Returns `.Some(msg)` when the entire message fit in this single PDU (trimming any
+/// trailing padding bytes), or `.None` while waiting for continuation chunks.
+pub fn Reassembler.push_first(
+    mut r: Reassembler,
+    channel_id: u32,
+    len_sel: u8,
+    remaining: [u8],
+) -> Option<Vec<u8>> fails { Error } {
+    let (total, payload) = read_length(remaining, len_sel)?
+    if total > r.max_message_size {
+        let _ = r.partial.remove(channel_id)
+        fail .MessageTooLarge { size: total, limit: r.max_message_size }
+    }
+    if total <= payload.len() {
+        let _ = r.partial.remove(channel_id)
+        let out = std.bytes.Bytes.with_capacity(total)
+        out.push_bytes(payload[0..total])
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    if !r.partial.contains(channel_id) && r.partial.len() >= MAX_PARTIAL_MESSAGES {
+        fail .TooManyPartialMessages { count: r.partial.len(), limit: MAX_PARTIAL_MESSAGES }
+    }
+    let init_cap = if total < 65536 { total } else { 65536 }
+    let cap = if init_cap < payload.len() { payload.len() } else { init_cap }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    buf.push_bytes(payload)
+    r.partial.insert(channel_id, PartialMessage { buf, total })
+    .None
+}
+
+/// Processes a `DYNVC_DATA` payload (after the channel ID).
+/// If a fragmented message is active for `channel_id`, appends the chunk and returns
+/// `.Some(msg)` once `total` bytes have been collected. Otherwise returns `.Some(payload)`.
+pub fn Reassembler.push_data(
+    mut r: Reassembler,
+    channel_id: u32,
+    remaining: [u8],
+) -> Option<Vec<u8>> fails { Error } {
+    if !r.partial.contains(channel_id) {
+        let out = std.bytes.Bytes.with_capacity(remaining.len())
+        out.push_bytes(remaining)
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    let entry = r.partial.remove(channel_id)
+    let .Some(p) = entry else {
+        let out = std.bytes.Bytes.with_capacity(remaining.len())
+        out.push_bytes(remaining)
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    let cur = p.buf.len()
+    if remaining.len() > r.max_message_size - cur {
+        let size = if remaining.len() > std.u64.MAX - cur {
+            std.u64.MAX
+        } else {
+            cur + remaining.len()
+        }
+        fail .MessageTooLarge {
+            size,
+            limit: r.max_message_size,
+        }
+    }
+    p.buf.push_bytes(remaining)
+    if p.buf.len() < p.total {
+        r.partial.insert(channel_id, p)
+        return .None
+    }
+    p.buf.truncate(p.total)
+    .Some(std.bytes.Bytes.into_vec(move p.buf))
+}
+
+/// Tracks open dynamic virtual channel ID <-> name bindings and prevents ID collisions
+/// or reserved ID 0 reuse, automatically evicting stale partial reassembly state.
+pub struct ChannelTable {
+    priv by_id: Map<u32, str>
+    priv by_name: Map<str, u32>
+    priv reassembler: Reassembler
+}
+
+/// Creates a new `ChannelTable` with the given maximum reassembly size.
+pub fn ChannelTable.new(max_message_size: u64) -> ChannelTable {
+    ChannelTable {
+        by_id: Map.new(),
+        by_name: Map.new(),
+        reassembler: Reassembler.new(max_message_size),
+    }
+}
+
+/// Creates a new `ChannelTable` with the default 64 MiB reassembly limit.
+pub fn ChannelTable.default() -> ChannelTable {
+    ChannelTable.new(MAX_DYNAMIC_MESSAGE)
+}
+
+/// Opens `channel_id` for `name`. Rejects `channel_id == 0` or opens past `MAX_OPEN_CHANNELS`
+/// with `false`. If `channel_id` or `name` was previously bound, evicts the prior binding and
+/// discards its partial reassembly buffer before installing the new mapping.
+pub fn ChannelTable.open(mut t: ChannelTable, channel_id: u32, name: str) -> bool {
+    if channel_id == 0 {
+        return false
+    }
+    let replaces_existing = t.by_id.contains(channel_id) || t.by_name.contains(name)
+    if !replaces_existing && t.by_id.len() >= MAX_OPEN_CHANNELS {
+        return false
+    }
+    let _ = t.close(channel_id)
+    if t.by_name.remove(name) is .Some(old_id) {
+        if old_id != channel_id {
+            let _ = t.by_id.remove(old_id)
+            t.reassembler.evict(old_id)
+        }
+    }
+    t.by_id.insert(channel_id, name.clone())
+    t.by_name.insert(name.clone(), channel_id)
+    true
+}
+
+/// Closes `channel_id`, discarding any partial reassembly state.
+/// Returns the evicted channel name if the channel was open.
+pub fn ChannelTable.close(mut t: ChannelTable, channel_id: u32) -> Option<str> {
+    t.reassembler.evict(channel_id)
+    if t.by_id.remove(channel_id) is .Some(prev_name) {
+        if t.by_name.get_view(prev_name) is .Some(bound_id) {
+            if bound_id == channel_id {
+                let _ = t.by_name.remove(prev_name)
+            }
+        }
+        return .Some(prev_name)
+    }
+    .None
+}
+
+/// Looks up the open channel name for `channel_id`.
+pub fn ChannelTable.name_of(t: ChannelTable, channel_id: u32) -> Option<view str> {
+    t.by_id.get_view(channel_id)
+}
+
+/// Looks up the open channel ID for `name`.
+pub fn ChannelTable.id_of(t: ChannelTable, name: str) -> Option<u32> {
+    t.by_name.get_cloned(name)
+}
+
+/// Feeds a `DYNVC_DATA_FIRST` or `DYNVC_DATA` payload for `channel_id`.
+/// Returns `.None` for unknown/ID-0 channels or incomplete fragmented messages.
+pub fn ChannelTable.receive_data(
+    mut t: ChannelTable,
+    channel_id: u32,
+    first: bool,
+    len_sel: u8,
+    remaining: [u8],
+) -> Option<Vec<u8>> fails { Error } {
+    if channel_id == 0 || !t.by_id.contains(channel_id) {
+        return .None
+    }
+    if first {
+        t.reassembler.push_first(channel_id, len_sel, remaining)?
+    } else {
+        t.reassembler.push_data(channel_id, remaining)?
+    }
+}

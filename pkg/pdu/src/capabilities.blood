@@ -1,0 +1,648 @@
+namespace pdu
+
+// General capability ExtraFlags (MS-RDPBCGR 2.2.7.1.1).
+pub const FASTPATH_OUTPUT_SUPPORTED: u16 = 0x0001
+pub const LONG_CREDENTIALS_SUPPORTED: u16 = 0x0004
+pub const NO_BITMAP_COMPRESSION_HDR: u16 = 0x0400
+priv const DEFAULT_GENERAL_EXTRA_FLAGS: u16 = 0x0405
+
+/// General Capability Set (MS-RDPBCGR 2.2.7.1.1).
+@derive(Copy, Eq, Show)
+pub struct GeneralCapabilitySet {
+    pub os_major_type: u16 = 0x000A
+    pub os_minor_type: u16 = 0x0000
+    pub extra_flags: u16 = DEFAULT_GENERAL_EXTRA_FLAGS
+    pub refresh_rect_support: u8 = 1
+    pub suppress_output_support: u8 = 1
+}
+
+pub fn GeneralCapabilitySet.default_client() -> GeneralCapabilitySet {
+    GeneralCapabilitySet {}
+}
+
+pub fn GeneralCapabilitySet.serialize_into(s: GeneralCapabilitySet, mut out: std.bytes.Bytes) {
+    out.push_u16_le(s.os_major_type)
+    out.push_u16_le(s.os_minor_type)
+    out.push_u16_le(0x0200) // protocolVersion
+    out.push_u16_le(0)      // pad2octetsA
+    out.push_u16_le(0)      // generalCompressionTypes
+    out.push_u16_le(s.extra_flags)
+    out.push_u16_le(0)      // updateCapabilityFlag
+    out.push_u16_le(0)      // remoteUnshareFlag
+    out.push_u16_le(0)      // generalCompressionLevel
+    out.push_byte(s.refresh_rect_support)
+    out.push_byte(s.suppress_output_support)
+}
+
+pub fn GeneralCapabilitySet.serialize(s: GeneralCapabilitySet) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(20)
+    s.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn GeneralCapabilitySet.deserialize(data: [u8]) -> GeneralCapabilitySet fails { Error } {
+    check_remaining(data, 0, 20, "GeneralCapabilitySet")?
+    GeneralCapabilitySet {
+        os_major_type: std.bytes.load_u16_le(data, 0),
+        os_minor_type: std.bytes.load_u16_le(data, 2),
+        extra_flags: std.bytes.load_u16_le(data, 10),
+        refresh_rect_support: data[18],
+        suppress_output_support: data[19],
+    }
+}
+
+// BitmapCapabilitySet drawing flags (MS-RDPBCGR 2.2.7.1.2).
+pub const DRAW_ALLOW_DYNAMIC_COLOR_FIDELITY: u8 = 0x02
+pub const DRAW_ALLOW_COLOR_SUBSAMPLING: u8 = 0x04
+pub const DRAW_ALLOW_SKIP_ALPHA: u8 = 0x08
+priv const DEFAULT_BITMAP_DRAWING_FLAGS: u8 = 0x0A
+
+/// Bitmap Capability Set (MS-RDPBCGR 2.2.7.1.2).
+@derive(Copy, Eq, Show)
+pub struct BitmapCapabilitySet {
+    pub preferred_bits_per_pixel: u16 = 0x0020
+    pub receive_1bpp: u16 = 0x0001
+    pub receive_4bpp: u16 = 0x0001
+    pub receive_8bpp: u16 = 0x0001
+    pub desktop_width: u16 = 0
+    pub desktop_height: u16 = 0
+    pub desktop_resize_flag: u16 = 0x0001
+    pub drawing_flags: u8 = DEFAULT_BITMAP_DRAWING_FLAGS
+}
+
+pub fn BitmapCapabilitySet.new(desktop_width: u16, desktop_height: u16) -> BitmapCapabilitySet {
+    BitmapCapabilitySet { desktop_width, desktop_height }
+}
+
+pub fn BitmapCapabilitySet.serialize_into(s: BitmapCapabilitySet, mut out: std.bytes.Bytes) {
+    out.push_u16_le(s.preferred_bits_per_pixel)
+    out.push_u16_le(s.receive_1bpp)
+    out.push_u16_le(s.receive_4bpp)
+    out.push_u16_le(s.receive_8bpp)
+    out.push_u16_le(s.desktop_width)
+    out.push_u16_le(s.desktop_height)
+    out.push_u16_le(0)      // pad2octets
+    out.push_u16_le(s.desktop_resize_flag)
+    out.push_u16_le(0x0001) // bitmapCompressionFlag
+    out.push_byte(0)        // highColorFlags
+    out.push_byte(s.drawing_flags)
+    out.push_u16_le(0x0001) // multipleRectangleSupport
+    out.push_u16_le(0)      // pad2octetsB
+}
+
+pub fn BitmapCapabilitySet.serialize(s: BitmapCapabilitySet) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24)
+    s.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn BitmapCapabilitySet.deserialize(data: [u8]) -> BitmapCapabilitySet fails { Error } {
+    check_remaining(data, 0, 24, "BitmapCapabilitySet")?
+    BitmapCapabilitySet {
+        preferred_bits_per_pixel: std.bytes.load_u16_le(data, 0),
+        receive_1bpp: std.bytes.load_u16_le(data, 2),
+        receive_4bpp: std.bytes.load_u16_le(data, 4),
+        receive_8bpp: std.bytes.load_u16_le(data, 6),
+        desktop_width: std.bytes.load_u16_le(data, 8),
+        desktop_height: std.bytes.load_u16_le(data, 10),
+        desktop_resize_flag: std.bytes.load_u16_le(data, 14),
+        drawing_flags: data[19],
+    }
+}
+
+priv const DEFAULT_ORDER_FLAGS: u16 = 0x000A
+
+/// Order Capability Set (MS-RDPBCGR 2.2.7.1.3).
+@derive(Copy, Eq, Show)
+pub struct OrderCapabilitySet {
+    pub order_flags: u16 = DEFAULT_ORDER_FLAGS
+    pub order_support: [u8; 32] = [0; 32]
+    pub text_flags: u16 = 0
+    pub order_support_ex_flags: u16 = 0
+    pub desktop_save_size: u32 = 230_400
+    pub text_ansi_code_page: u16 = 0
+}
+
+pub fn OrderCapabilitySet.default_client() -> OrderCapabilitySet {
+    OrderCapabilitySet {}
+}
+
+pub fn OrderCapabilitySet.serialize_into(s: OrderCapabilitySet, mut out: std.bytes.Bytes) {
+    for _ in 0..16 { out.push_byte(0) } // terminalDescriptor
+    out.push_u32_le(0)                  // pad4octetsA
+    out.push_u16_le(1)                  // desktopSaveXGranularity
+    out.push_u16_le(20)                 // desktopSaveYGranularity
+    out.push_u16_le(0)                  // pad2octetsA
+    out.push_u16_le(1)                  // maximumOrderLevel = ORD_LEVEL_1_ORDERS
+    out.push_u16_le(0)                  // numberFonts
+    out.push_u16_le(s.order_flags)
+    out.push_bytes(s.order_support)
+    out.push_u16_le(s.text_flags)
+    out.push_u16_le(s.order_support_ex_flags)
+    out.push_u32_le(0)                  // pad4octetsB
+    out.push_u32_le(s.desktop_save_size)
+    out.push_u16_le(0)                  // pad2octetsC
+    out.push_u16_le(0)                  // pad2octetsD
+    out.push_u16_le(s.text_ansi_code_page)
+    out.push_u16_le(0)                  // pad2octetsE
+}
+
+pub fn OrderCapabilitySet.serialize(s: OrderCapabilitySet) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(84)
+    s.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Bitmap Cache Capability Set rev 1 (MS-RDPBCGR 2.2.7.1.4.1).
+@derive(Copy, Eq, Show)
+pub struct BitmapCacheCapabilitySetRev1 {
+    pub cache0_entries: u16 = 0
+    pub cache0_max_cell_size: u16 = 0
+    pub cache1_entries: u16 = 0
+    pub cache1_max_cell_size: u16 = 0
+    pub cache2_entries: u16 = 0
+    pub cache2_max_cell_size: u16 = 0
+}
+
+pub fn BitmapCacheCapabilitySetRev1.default_client() -> BitmapCacheCapabilitySetRev1 {
+    BitmapCacheCapabilitySetRev1 {}
+}
+
+pub fn BitmapCacheCapabilitySetRev1.serialize_into(s: BitmapCacheCapabilitySetRev1, mut out: std.bytes.Bytes) {
+    for _ in 0..24 { out.push_byte(0) } // padding
+    out.push_u16_le(s.cache0_entries)
+    out.push_u16_le(s.cache0_max_cell_size)
+    out.push_u16_le(s.cache1_entries)
+    out.push_u16_le(s.cache1_max_cell_size)
+    out.push_u16_le(s.cache2_entries)
+    out.push_u16_le(s.cache2_max_cell_size)
+}
+
+pub fn BitmapCacheCapabilitySetRev1.serialize(s: BitmapCacheCapabilitySetRev1) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(36)
+    s.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Pointer Capability Set (MS-RDPBCGR 2.2.7.1.5).
+@derive(Copy, Eq, Show)
+pub struct PointerCapabilitySet {
+    pub color_pointer_flag: u16 = 1
+    pub color_pointer_cache_size: u16 = 100
+    pub pointer_cache_size: u16 = 100
+}
+
+pub fn PointerCapabilitySet.default_client() -> PointerCapabilitySet {
+    PointerCapabilitySet {}
+}
+
+pub fn PointerCapabilitySet.serialize_into(s: PointerCapabilitySet, mut out: std.bytes.Bytes) {
+    out.push_u16_le(s.color_pointer_flag)
+    out.push_u16_le(s.color_pointer_cache_size)
+    out.push_u16_le(s.pointer_cache_size)
+}
+
+pub fn PointerCapabilitySet.serialize(s: PointerCapabilitySet) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(6)
+    s.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Large pointer capability flags (MS-RDPBCGR 2.2.7.2.7).
+pub const LARGE_POINTER_FLAG_96X96: u16 = 0x0001
+pub const LARGE_POINTER_FLAG_384X384: u16 = 0x0002
+priv const DEFAULT_LARGE_POINTER_FLAGS: u16 = 0x0003
+
+/// Large Pointer Capability Set (MS-RDPBCGR 2.2.7.2.7).
+@derive(Copy, Eq, Show)
+pub struct LargePointerCapabilitySet {
+    pub large_pointer_support_flags: u16 = DEFAULT_LARGE_POINTER_FLAGS
+}
+
+pub fn LargePointerCapabilitySet.default_client() -> LargePointerCapabilitySet {
+    LargePointerCapabilitySet {}
+}
+
+pub fn LargePointerCapabilitySet.serialize_into(s: LargePointerCapabilitySet, mut out: std.bytes.Bytes) {
+    out.push_u16_le(s.large_pointer_support_flags)
+}
+
+pub fn LargePointerCapabilitySet.serialize(s: LargePointerCapabilitySet) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2)
+    s.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Input capability flags (MS-RDPBCGR 2.2.7.1.6).
+pub const INPUT_FLAG_SCANCODES: u16 = 0x0001
+pub const INPUT_FLAG_MOUSEX: u16 = 0x0004
+pub const INPUT_FLAG_FASTPATH_INPUT: u16 = 0x0008
+pub const INPUT_FLAG_UNICODE: u16 = 0x0010
+pub const INPUT_FLAG_FASTPATH_INPUT2: u16 = 0x0020
+priv const DEFAULT_INPUT_FLAGS: u16 = 0x0035
+
+/// Input Capability Set (MS-RDPBCGR 2.2.7.1.6).
+/// Larger than 64 bytes so intentionally not `Copy`.
+@derive(Eq, Show)
+pub struct InputCapabilitySet {
+    pub input_flags: u16 = DEFAULT_INPUT_FLAGS
+    pub keyboard_layout: u32 = 0x00000409
+    pub keyboard_type: u32 = KEYBOARD_TYPE_IBM_101_102
+    pub keyboard_sub_type: u32 = 0
+    pub keyboard_function_key: u32 = 12
+    pub ime_file_name: [u8; 64] = [0; 64]
+}
+
+pub fn InputCapabilitySet.default_client() -> InputCapabilitySet {
+    InputCapabilitySet {}
+}
+
+pub fn InputCapabilitySet.serialize_into(s: InputCapabilitySet, mut out: std.bytes.Bytes) {
+    out.push_u16_le(s.input_flags)
+    out.push_u16_le(0) // pad2octetsA
+    out.push_u32_le(s.keyboard_layout)
+    out.push_u32_le(s.keyboard_type)
+    out.push_u32_le(s.keyboard_sub_type)
+    out.push_u32_le(s.keyboard_function_key)
+    out.push_bytes(s.ime_file_name)
+}
+
+pub fn InputCapabilitySet.serialize(s: InputCapabilitySet) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(84)
+    s.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Brush support level (MS-RDPBCGR 2.2.7.1.7).
+@derive(Copy, Eq, Show)
+pub enum BrushSupportLevel {
+    Default
+    Color8x8
+    Full
+    Unknown(u32)
+}
+
+pub fn BrushSupportLevel.to_u32(level: BrushSupportLevel) -> u32 {
+    match level {
+        .Default => 0,
+        .Color8x8 => 1,
+        .Full => 2,
+        .Unknown(v) => v,
+    }
+}
+
+/// Brush Capability Set (MS-RDPBCGR 2.2.7.1.7).
+@derive(Copy, Eq, Show)
+pub struct BrushCapabilitySet {
+    pub brush_support_level: BrushSupportLevel = .Default
+}
+
+pub fn BrushCapabilitySet.default_client() -> BrushCapabilitySet {
+    BrushCapabilitySet {}
+}
+
+pub fn BrushCapabilitySet.serialize_into(s: BrushCapabilitySet, mut out: std.bytes.Bytes) {
+    out.push_u32_le(s.brush_support_level.to_u32())
+}
+
+pub fn BrushCapabilitySet.serialize(s: BrushCapabilitySet) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    s.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Glyph cache entry definition (`TS_CACHE_DEFINITION`, MS-RDPBCGR 2.2.7.1.8).
+@derive(Copy, Eq, Show)
+pub struct CacheDefinition {
+    pub cache_entries: u16 = 0
+    pub cache_max_cell_size: u16 = 0
+}
+
+pub fn CacheDefinition.serialize_into(d: CacheDefinition, mut out: std.bytes.Bytes) {
+    out.push_u16_le(d.cache_entries)
+    out.push_u16_le(d.cache_max_cell_size)
+}
+
+pub fn CacheDefinition.serialize(d: CacheDefinition) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    d.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Glyph support level (MS-RDPBCGR 2.2.7.1.8).
+@derive(Copy, Eq, Show)
+pub enum GlyphSupportLevel {
+    None
+    Partial
+    Full
+    Encode
+    Unknown(u16)
+}
+
+pub fn GlyphSupportLevel.to_u16(level: GlyphSupportLevel) -> u16 {
+    match level {
+        .None => 0,
+        .Partial => 1,
+        .Full => 2,
+        .Encode => 3,
+        .Unknown(v) => v,
+    }
+}
+
+/// Glyph Cache Capability Set (MS-RDPBCGR 2.2.7.1.8).
+@derive(Copy, Eq, Show)
+pub struct GlyphCacheCapabilitySet {
+    pub glyph_cache: [CacheDefinition; 10] = [CacheDefinition {}; 10]
+    pub frag_cache: u32 = 0
+    pub glyph_support_level: GlyphSupportLevel = .None
+}
+
+pub fn GlyphCacheCapabilitySet.default_client() -> GlyphCacheCapabilitySet {
+    GlyphCacheCapabilitySet {}
+}
+
+pub fn GlyphCacheCapabilitySet.serialize_into(s: GlyphCacheCapabilitySet, mut out: std.bytes.Bytes) {
+    for i in 0..10 {
+        s.glyph_cache[i].serialize_into(mut out)
+    }
+    out.push_u32_le(s.frag_cache)
+    out.push_u16_le(s.glyph_support_level.to_u16())
+    out.push_u16_le(0) // pad2octets
+}
+
+pub fn GlyphCacheCapabilitySet.serialize(s: GlyphCacheCapabilitySet) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48)
+    s.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Offscreen Bitmap Cache Capability Set (MS-RDPBCGR 2.2.7.1.9).
+@derive(Copy, Eq, Show)
+pub struct OffscreenBitmapCacheCapabilitySet {
+    pub offscreen_support_level: u32 = 0
+    pub offscreen_cache_size: u16 = 0
+    pub offscreen_cache_entries: u16 = 0
+}
+
+pub fn OffscreenBitmapCacheCapabilitySet.default_client() -> OffscreenBitmapCacheCapabilitySet {
+    OffscreenBitmapCacheCapabilitySet {}
+}
+
+pub fn OffscreenBitmapCacheCapabilitySet.serialize_into(s: OffscreenBitmapCacheCapabilitySet, mut out: std.bytes.Bytes) {
+    out.push_u32_le(s.offscreen_support_level)
+    out.push_u16_le(s.offscreen_cache_size)
+    out.push_u16_le(s.offscreen_cache_entries)
+}
+
+pub fn OffscreenBitmapCacheCapabilitySet.serialize(s: OffscreenBitmapCacheCapabilitySet) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    s.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Largest virtual channel chunk a client may accept (MS-RDPBCGR 2.2.7.1.10).
+pub const MAX_VC_CHUNK_SIZE: u32 = 16256
+
+/// Virtual Channel Capability Set (MS-RDPBCGR 2.2.7.1.10).
+@derive(Copy, Eq, Show)
+pub struct VirtualChannelCapabilitySet {
+    pub flags: u32 = 0
+    pub vc_chunk_size: u32 = MAX_VC_CHUNK_SIZE
+}
+
+pub fn VirtualChannelCapabilitySet.default_client() -> VirtualChannelCapabilitySet {
+    VirtualChannelCapabilitySet {}
+}
+
+pub fn VirtualChannelCapabilitySet.serialize_into(s: VirtualChannelCapabilitySet, mut out: std.bytes.Bytes) {
+    out.push_u32_le(s.flags)
+    out.push_u32_le(s.vc_chunk_size)
+}
+
+pub fn VirtualChannelCapabilitySet.serialize(s: VirtualChannelCapabilitySet) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    s.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn VirtualChannelCapabilitySet.deserialize(data: [u8]) -> VirtualChannelCapabilitySet fails { Error } {
+    check_remaining(data, 0, 4, "VirtualChannelCapabilitySet")?
+    let flags = std.bytes.load_u32_le(data, 0)
+    let vc_chunk_size = if data.len() >= 8 { std.bytes.load_u32_le(data, 4) } else { 0u32 }
+    VirtualChannelCapabilitySet { flags, vc_chunk_size }
+}
+
+/// Sound Capability Set (MS-RDPBCGR 2.2.7.1.11).
+@derive(Copy, Eq, Show)
+pub struct SoundCapabilitySet {
+    pub sound_flags: u16 = 0
+}
+
+pub fn SoundCapabilitySet.default_client() -> SoundCapabilitySet {
+    SoundCapabilitySet {}
+}
+
+pub fn SoundCapabilitySet.serialize_into(s: SoundCapabilitySet, mut out: std.bytes.Bytes) {
+    out.push_u16_le(s.sound_flags)
+    out.push_u16_le(0) // pad2octetsA
+}
+
+pub fn SoundCapabilitySet.serialize(s: SoundCapabilitySet) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    s.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Multifragment Update Capability Set (MS-RDPBCGR 2.2.7.2.6).
+@derive(Copy, Eq, Show)
+pub struct MultifragmentUpdateCapabilitySet {
+    pub max_request_size: u32 = 0
+}
+
+pub fn MultifragmentUpdateCapabilitySet.default_client() -> MultifragmentUpdateCapabilitySet {
+    MultifragmentUpdateCapabilitySet {}
+}
+
+pub fn MultifragmentUpdateCapabilitySet.serialize_into(s: MultifragmentUpdateCapabilitySet, mut out: std.bytes.Bytes) {
+    out.push_u32_le(s.max_request_size)
+}
+
+pub fn MultifragmentUpdateCapabilitySet.serialize(s: MultifragmentUpdateCapabilitySet) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    s.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Surface command flags (MS-RDPBCGR 2.2.7.2.9).
+pub const SURF_CMD_SET_SURFACE_BITS: u32 = 0x00000002
+pub const SURF_CMD_FRAME_MARKER: u32 = 0x00000010
+pub const SURF_CMD_STREAM_SURF_BITS: u32 = 0x00000040
+priv const DEFAULT_SURFACE_CMD_FLAGS: u32 = 0x00000052
+
+/// Surface Commands Capability Set (MS-RDPBCGR 2.2.7.2.9).
+@derive(Copy, Eq, Show)
+pub struct SurfaceCommandsCapabilitySet {
+    pub cmd_flags: u32 = DEFAULT_SURFACE_CMD_FLAGS
+}
+
+pub fn SurfaceCommandsCapabilitySet.default_client() -> SurfaceCommandsCapabilitySet {
+    SurfaceCommandsCapabilitySet {}
+}
+
+pub fn SurfaceCommandsCapabilitySet.serialize_into(s: SurfaceCommandsCapabilitySet, mut out: std.bytes.Bytes) {
+    out.push_u32_le(s.cmd_flags)
+    out.push_u32_le(0) // reserved
+}
+
+pub fn SurfaceCommandsCapabilitySet.serialize(s: SurfaceCommandsCapabilitySet) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    s.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// NSCodec GUID (`CA8D1BB9-000F-154F-589F-AE2D1A87E2D6`) in little-endian wire format.
+pub const NS_CODEC_GUID: [u8; 16] = [
+    0xB9, 0x1B, 0x8D, 0xCA, 0x0F, 0x00, 0x4F, 0x15,
+    0x58, 0x9F, 0xAE, 0x2D, 0x1A, 0x87, 0xE2, 0xD6,
+]
+
+/// RemoteFX GUID (`76772F12-BD72-4463-AFB3-B73C9C6F7886`) in little-endian wire format.
+pub const REMOTE_FX_GUID: [u8; 16] = [
+    0x12, 0x2F, 0x77, 0x76, 0x72, 0xBD, 0x63, 0x44,
+    0xAF, 0xB3, 0xB7, 0x3C, 0x9C, 0x6F, 0x78, 0x86,
+]
+
+/// RemoteFX-Image GUID (`2744CCD4-9D8A-4E74-803C-0ECBEEA19C54`) in little-endian wire format.
+pub const REMOTE_FX_IMAGE_GUID: [u8; 16] = [
+    0xD4, 0xCC, 0x44, 0x27, 0x8A, 0x9D, 0x74, 0x4E,
+    0x80, 0x3C, 0x0E, 0xCB, 0xEE, 0xA1, 0x9C, 0x54,
+]
+
+// MS-RDPRFX 2.2.1.1 client capability constants.
+pub const RFX_CAPTURE_NON_CAC: u32 = 0x00000001
+pub const RFX_BLOCK_CAPS: u16 = 0xCBC0
+pub const RFX_BLOCK_CAPSET: u16 = 0xCBC1
+pub const RFX_CAPSET_TYPE: u16 = 0xCFC0
+pub const RFX_VERSION_1_0: u16 = 0x0100
+pub const RFX_TILE_SIZE_64: u16 = 0x0040
+pub const RFX_COL_CONV_ICT: u8 = 0x01
+pub const RFX_TRANSFORM_DWT_53: u8 = 0x01
+pub const RFX_ENTROPY_RLGR1: u8 = 0x01
+pub const RFX_ENTROPY_RLGR3: u8 = 0x04
+
+/// NSCodec properties payload.
+@derive(Copy, Eq, Show)
+pub struct NSCodecCapabilitySet {
+    pub allow_dynamic_fidelity: u8 = 1
+    pub allow_subsampling: u8 = 1
+    pub color_loss_level: u8 = 1
+}
+
+pub fn NSCodecCapabilitySet.serialize(c: NSCodecCapabilitySet) -> Vec<u8> {
+    let out: Vec<u8> = [c.allow_dynamic_fidelity, c.allow_subsampling, c.color_loss_level]
+    out
+}
+
+/// Bitmap codec entry (`TS_BITMAPCODEC`, MS-RDPBCGR 2.2.7.2.10.1).
+@derive(Eq, Show)
+pub struct BitmapCodec {
+    pub codec_guid: [u8; 16] = [0; 16]
+    pub codec_id: u8 = 0
+    pub codec_properties: Vec<u8> = []
+}
+
+pub fn BitmapCodec.serialize_into(c: BitmapCodec, mut out: std.bytes.Bytes) fails { Error } {
+    if c.codec_properties.len() > std.u16.MAX.to_u64() {
+        fail Error.Overflow { msg: "BitmapCodec properties exceed 65535 bytes" }
+    }
+    out.push_bytes(c.codec_guid)
+    out.push_byte(c.codec_id)
+    out.push_u16_le(c.codec_properties.len().to_u16())
+    out.push_bytes(c.codec_properties)
+}
+
+pub fn BitmapCodec.serialize(c: BitmapCodec) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(19 + c.codec_properties.len())
+    c.serialize_into(mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Bitmap Codecs Capability Set (`TS_BITMAPCODECS_CAPABILITYSET`, MS-RDPBCGR 2.2.7.2.10).
+@derive(Eq, Show)
+pub struct BitmapCodecsCapabilitySet {
+    pub codecs: Vec<BitmapCodec> = []
+}
+
+pub fn BitmapCodecsCapabilitySet.serialize_into(s: BitmapCodecsCapabilitySet, mut out: std.bytes.Bytes) fails { Error } {
+    if s.codecs.len() > std.u8.MAX.to_u64() {
+        fail Error.Overflow { msg: "BitmapCodecsCapabilitySet codec count exceeds 255" }
+    }
+    out.push_byte(s.codecs.len().to_u8())
+    for codec in s.codecs {
+        codec.serialize_into(mut out)?
+    }
+}
+
+pub fn BitmapCodecsCapabilitySet.serialize(s: BitmapCodecsCapabilitySet) -> Vec<u8> fails { Error } {
+    let size: u64 = 1
+    for codec in s.codecs {
+        size += 19 + codec.codec_properties.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(size)
+    s.serialize_into(mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes the 49-byte `TS_RFX_CLNT_CAPS_CONTAINER` (MS-RDPRFX 2.2.1.1) advertising
+/// RLGR1 and RLGR3, 64x64 tiles, YCbCr ICT, DWT 5/3, and video + image modes.
+pub fn rfx_client_caps_container() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(49)
+    // TS_RFX_CLNT_CAPS_CONTAINER (12 bytes)
+    out.push_u32_le(49)                  // length
+    out.push_u32_le(RFX_CAPTURE_NON_CAC) // captureFlags
+    out.push_u32_le(37)                  // capsLength
+    // TS_RFX_CAPS (8 bytes; blockLen is header-only per MS-RDPRFX 2.2.1.1.1)
+    out.push_u16_le(RFX_BLOCK_CAPS)
+    out.push_u32_le(8)
+    out.push_u16_le(1)                   // numCapsets
+    // TS_RFX_CAPSET (13-byte header + 2 * 8-byte ICAP = 29 bytes)
+    out.push_u16_le(RFX_BLOCK_CAPSET)
+    out.push_u32_le(29)
+    out.push_byte(0x01)                  // codecId (MUST be 0x01)
+    out.push_u16_le(RFX_CAPSET_TYPE)
+    out.push_u16_le(2)                   // numIcaps
+    out.push_u16_le(8)                   // icapLen
+    // TS_RFX_ICAP[0]: RLGR1 (8 bytes)
+    out.push_u16_le(RFX_VERSION_1_0)
+    out.push_u16_le(RFX_TILE_SIZE_64)
+    out.push_byte(0x00)
+    out.push_byte(RFX_COL_CONV_ICT)
+    out.push_byte(RFX_TRANSFORM_DWT_53)
+    out.push_byte(RFX_ENTROPY_RLGR1)
+    // TS_RFX_ICAP[1]: RLGR3 (8 bytes)
+    out.push_u16_le(RFX_VERSION_1_0)
+    out.push_u16_le(RFX_TILE_SIZE_64)
+    out.push_byte(0x00)
+    out.push_byte(RFX_COL_CONV_ICT)
+    out.push_byte(RFX_TRANSFORM_DWT_53)
+    out.push_byte(RFX_ENTROPY_RLGR3)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a `BitmapCodecsCapabilitySet` advertising NSCodec (id 1) + RemoteFX (id 2).
+pub fn new_bitmap_codecs_with_rfx_capability_set() -> CapabilitySet {
+    let nscodec = NSCodecCapabilitySet {}
+    let codecs: Vec<BitmapCodec> = [
+        BitmapCodec {
+            codec_guid: NS_CODEC_GUID,
+            codec_id: 1,
+            codec_properties: nscodec.serialize(),
+        },
+        BitmapCodec {
+            codec_guid: REMOTE_FX_GUID,
+            codec_id: 2,
+            codec_properties: rfx_client_caps_container(),
+        },
+    ]
+    CapabilitySet.BitmapCodecs(BitmapCodecsCapabilitySet { codecs })
+}

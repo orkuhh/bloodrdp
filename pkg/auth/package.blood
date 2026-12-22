@@ -1,0 +1,6 @@
+Package {
+    name: "auth"
+    caps: [.Clock, .Random]
+    deps: [Dep { name: "wire" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

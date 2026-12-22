@@ -1,0 +1,54 @@
+namespace wire
+
+/// Maximum allowed primary RDP framebuffer width in pixels.
+pub const MAX_FRAMEBUFFER_WIDTH: u64 = 8192
+
+/// Maximum allowed primary RDP framebuffer height in pixels.
+pub const MAX_FRAMEBUFFER_HEIGHT: u64 = 8192
+
+/// Maximum allowed primary RDP RGBA32 framebuffer size in bytes (256 MiB).
+pub const MAX_FRAMEBUFFER_BYTES: u64 = 256 * 1024 * 1024
+
+/// Validates framebuffer dimensions against 1..=8192 side limits and the 256 MiB RGBA32 budget
+/// without integer overflow. Returns the exact RGBA32 byte size (`width * height * 4`).
+pub fn validate_framebuffer_dimensions(width: u64, height: u64) -> u64 fails { DimensionError } {
+    if width == 0 || height == 0 || width > MAX_FRAMEBUFFER_WIDTH || height > MAX_FRAMEBUFFER_HEIGHT {
+        fail DimensionError {
+            width,
+            height,
+            msg: "framebuffer dimensions ${width}x${height} out of bounds (1..=${MAX_FRAMEBUFFER_WIDTH} x 1..=${MAX_FRAMEBUFFER_HEIGHT})",
+        }
+    }
+    let n = width * height * 4
+    if n == 0 || n > MAX_FRAMEBUFFER_BYTES {
+        fail DimensionError {
+            width,
+            height,
+            msg: "framebuffer byte size $n exceeds $MAX_FRAMEBUFFER_BYTES byte budget",
+        }
+    }
+    n
+}
+
+/// Wraps `data` with a 4-byte RDP Basic Security Header (`flag: u16 LE`, `flagsHi: 0u16 LE`).
+pub fn wrap_security_flag(flag: u16, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4 + data.len())
+    wrap_security_flag_into(flag, data, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Appends a 4-byte RDP Basic Security Header followed by `data` into `out`.
+pub fn wrap_security_flag_into(flag: u16, data: [u8], mut out: std.bytes.Bytes) {
+    out.push_u16_le(flag)
+    out.push_u16_le(0)
+    out.push_bytes(data)
+}
+
+/// Reads the 4-byte RDP Basic Security Header from the start of `data`, returning `(flag, 4)`.
+pub fn unwrap_security_flag(data: [u8]) -> (u16, u64) fails { FormatError } {
+    if data.len() < 4 {
+        fail FormatError { msg: "truncated security header (${data.len()} bytes)" }
+    }
+    let flag: u16 = data[0].to_u16() | (data[1].to_u16() << 8)
+    (flag, 4)
+}

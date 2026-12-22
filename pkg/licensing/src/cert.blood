@@ -1,0 +1,246 @@
+namespace licensing
+
+/// Certificate chain version for proprietary Microsoft RSA certificates.
+pub const CERT_CHAIN_VERSION_1: u32 = 0x00000001
+
+/// Certificate chain version for X.509 certificate chains.
+pub const CERT_CHAIN_VERSION_2: u32 = 0x00000002
+
+/// Magic header (`"RSA1"`) for `RSA_PUBLIC_KEY` blobs (MS-RDPBCGR 2.2.1.4.3.1.1.1).
+pub const RSA_MAGIC: u32 = 0x31415352
+
+/// Maximum accepted certificate count in a v2 X.509 chain.
+priv const MAX_CERT_CHAIN_LEN: u32 = 16
+
+/// Maximum DER length accepted by `tls.DerReader.new`.
+priv const MAX_DER_LEN: u64 = 0xFFFF_FFFF
+
+/// ASN.1 DER tags used when parsing X.509 SubjectPublicKeyInfo.
+priv const DER_INTEGER: u8 = 0x02
+priv const DER_BIT_STRING: u8 = 0x03
+priv const DER_NULL: u8 = 0x05
+priv const DER_OID: u8 = 0x06
+priv const DER_SEQUENCE: u8 = 0x30
+priv const DER_CTX_VERSION: u8 = 0xA0
+priv const DER_CTX_ISSUER_UID: u8 = 0x81
+priv const DER_CTX_SUBJECT_UID: u8 = 0x82
+priv const DER_CTX_EXTENSIONS: u8 = 0xA3
+
+/// DER-encoded contents of `rsaEncryption` OID (`1.2.840.113549.1.1.1`).
+priv const OID_RSA_ENCRYPTION: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
+
+priv fn span_slice(src: [u8], sp: std.bytes.Span) -> [u8] from { src } {
+    let start = sp.off.to_u64()
+    src[start..(start + sp.len.to_u64())]
+}
+
+priv fn read_u16_le_checked(data: [u8], pos: u64) -> u16 fails { Error } {
+    if pos + 2 > data.len() {
+        fail .Truncated
+    }
+    data[pos].to_u16() | (data[pos + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le_checked(data: [u8], pos: u64) -> u32 fails { Error } {
+    if pos + 4 > data.len() {
+        fail .Truncated
+    }
+    data[pos].to_u32()
+        | (data[pos + 1].to_u32() << 8)
+        | (data[pos + 2].to_u32() << 16)
+        | (data[pos + 3].to_u32() << 24)
+}
+
+/// Parses an `RSA_PUBLIC_KEY` blob (MS-RDPBCGR 2.2.1.4.3.1.1.1), whose modulus is little-endian.
+pub fn parse_rsa_public_key_blob(b: [u8]) -> RsaPublicKey fails { Error } {
+    if b.len() < 20 {
+        fail .BadRsaKey
+    }
+    let magic = read_u32_le_checked(b, 0)?
+    if magic != RSA_MAGIC {
+        fail .BadRsaKey
+    }
+    let key_len = read_u32_le_checked(b, 4)?.to_u64()
+    let bit_len = read_u32_le_checked(b, 8)?.to_u64()
+    let exp = read_u32_le_checked(b, 16)?.to_u64()
+    if bit_len == 0 || bit_len > MAX_RSA_BITS || (bit_len % 8) != 0 {
+        fail .BadRsaKey
+    }
+    let mod_len = bit_len / 8
+    if key_len < mod_len || b.len() - 20 < mod_len {
+        fail .BadRsaKey
+    }
+    let modulus_be: Vec<u8> = Vec.with_capacity<u8>(mod_len)
+    let i = mod_len
+    while i > 0 {
+        i -= 1
+        modulus_be.push(b[20 + i])
+    }
+    let key = RsaPublicKey { modulus_be, exponent: exp }
+    validate_rsa_key(key)?
+    key
+}
+
+/// Parses an X.509 certificate DER buffer to extract and validate an RSA public key
+/// with Wave 1 bounds (512..=16384 bits, odd modulus, odd exponent >= 3).
+/// Uses `tls.DerReader` directly so valid 512/1024-bit and legacy-exponent certs work
+/// even though `tls.Cert.parse` enforces a 2048-bit / `e >= 65537` TLS peer profile.
+priv fn parse_x509_rsa_key(der: [u8]) -> RsaPublicKey fails { Error } {
+    if der.len() == 0 || der.len() > MAX_DER_LEN {
+        fail .BadCertificate
+    }
+    let key_bits_span: std.bytes.Span = std.bytes.Span { off: 0, len: 0 }
+    let has_null_or_absent = false
+
+    let top = tls.DerReader.new(der)
+    try {
+        let cert_item = top.expect(der, DER_SEQUENCE)?
+        top.finish()?
+        let outer = top.enter(cert_item)?
+        let tbs_item = outer.expect(der, DER_SEQUENCE)?
+        let _sig_alg = outer.expect(der, DER_SEQUENCE)?
+        let sig_val_item = outer.expect(der, DER_BIT_STRING)?
+        let sig_bits = tls.der_bits(der, sig_val_item)?
+        if sig_bits.unused != 0 {
+            fail .BadCertificate
+        }
+        outer.finish()?
+
+        let tbs = outer.enter(tbs_item)?
+        if tbs.peek(der) is .Some(tag) && tag == DER_CTX_VERSION {
+            let wrap = tbs.next(der)?
+            let inner = tbs.enter(wrap)?
+            let _ver = tls.der_u64(der, inner.expect(der, DER_INTEGER)?)?
+            inner.finish()?
+        }
+        let _serial = tls.der_int(der, tbs.expect(der, DER_INTEGER)?)?
+        let _tbs_sig = tbs.expect(der, DER_SEQUENCE)?
+        let _issuer = tbs.expect(der, DER_SEQUENCE)?
+        let _validity = tbs.expect(der, DER_SEQUENCE)?
+        let _subject = tbs.expect(der, DER_SEQUENCE)?
+        let spki_item = tbs.expect(der, DER_SEQUENCE)?
+
+        // Optional trailing fields in RFC 5280 TBSCertificate order: [1], [2], [3].
+        if tbs.peek(der) is .Some(tag) && tag == DER_CTX_ISSUER_UID {
+            let _ = tbs.next(der)?
+        }
+        if tbs.peek(der) is .Some(tag) && tag == DER_CTX_SUBJECT_UID {
+            let _ = tbs.next(der)?
+        }
+        if tbs.peek(der) is .Some(tag) && tag == DER_CTX_EXTENSIONS {
+            let _ = tbs.next(der)?
+        }
+        tbs.finish()?
+
+        let spki_r = tbs.enter(spki_item)?
+        let alg_item = spki_r.expect(der, DER_SEQUENCE)?
+        let pk_item = spki_r.expect(der, DER_BIT_STRING)?
+        let pk_bits = tls.der_bits(der, pk_item)?
+        spki_r.finish()?
+        if pk_bits.unused != 0 {
+            fail .BadCertificate
+        }
+
+        let alg_r = spki_r.enter(alg_item)?
+        let spki_alg_oid = tls.der_oid(der, alg_r.expect(der, DER_OID)?)?
+        if !std.bytes.eq(span_slice(der, spki_alg_oid), OID_RSA_ENCRYPTION) {
+            if !alg_r.done() {
+                let _ = alg_r.next(der)?
+                alg_r.finish()?
+            }
+            fail .NoRsaKey
+        }
+        if alg_r.done() {
+            has_null_or_absent = true
+        } else {
+            let param = alg_r.expect(der, DER_NULL)?
+            tls.der_null(der, param)?
+            alg_r.finish()?
+            has_null_or_absent = true
+        }
+        key_bits_span = pk_bits.bytes
+    } catch {
+        tls.BadDer { .. } => fail .BadCertificate,
+        _ => ?,
+    }
+    if !has_null_or_absent {
+        fail .BadRsaKey
+    }
+
+    let key_der = span_slice(der, key_bits_span)
+    let key_r = tls.DerReader.new(key_der)
+    let n_span: std.bytes.Span = std.bytes.Span { off: 0, len: 0 }
+    let e_span: std.bytes.Span = std.bytes.Span { off: 0, len: 0 }
+    try {
+        let seq = key_r.expect(key_der, DER_SEQUENCE)?
+        key_r.finish()?
+        let fields = key_r.enter(seq)?
+        n_span = tls.der_uint(key_der, fields.expect(key_der, DER_INTEGER)?)?
+        e_span = tls.der_uint(key_der, fields.expect(key_der, DER_INTEGER)?)?
+        fields.finish()?
+    } catch {
+        tls.BadDer { .. } => fail .BadRsaKey,
+    }
+
+    let e_bytes = span_slice(key_der, e_span)
+    if e_bytes.len() == 0 || e_bytes.len() > 8 {
+        fail .BadRsaKey
+    }
+    let exp: u64 = 0
+    for b in e_bytes {
+        exp = (exp << 8) | b.to_u64()
+    }
+    let n_bytes = span_slice(key_der, n_span)
+    let modulus_be: Vec<u8> = Vec.with_capacity<u8>(n_bytes.len())
+    for b in n_bytes {
+        modulus_be.push(b)
+    }
+    let key = RsaPublicKey { modulus_be, exponent: exp }
+    validate_rsa_key(key)?
+    key
+}
+
+/// Parses a server licensing certificate (MS-RDPBCGR 2.2.1.4.3.1): either a
+/// proprietary v1 RSA key certificate or a v2 X.509 certificate chain whose
+/// final certificate is the server's leaf certificate.
+pub fn parse_server_certificate(cert: [u8]) -> RsaPublicKey fails { Error } {
+    if cert.len() < 4 {
+        fail .BadCertificate
+    }
+    let raw_version = read_u32_le_checked(cert, 0)?
+    let version = raw_version & 0x7FFF_FFFF
+    match version {
+        CERT_CHAIN_VERSION_1 => {
+            // Skip dwVersion (4), dwSigAlgId (4), dwKeyAlgId (4), and wPublicKeyBlobType (2).
+            if cert.len() < 16 {
+                fail .BadCertificate
+            }
+            let blob_len = read_u16_le_checked(cert, 14)?.to_u64()
+            if cert.len() - 16 < blob_len {
+                fail .BadCertificate
+            }
+            parse_rsa_public_key_blob(cert[16..(16 + blob_len)])?
+        }
+        CERT_CHAIN_VERSION_2 => {
+            let count = read_u32_le_checked(cert, 4)?
+            if count == 0 || count > MAX_CERT_CHAIN_LEN {
+                fail .BadCertificate
+            }
+            let pos: u64 = 8
+            let leaf_start: u64 = 0
+            let leaf_end: u64 = 0
+            for _ in 0..count {
+                let size = read_u32_le_checked(cert, pos)?.to_u64()
+                pos += 4
+                if size > cert.len() - pos {
+                    fail .BadCertificate
+                }
+                leaf_start = pos
+                leaf_end = pos + size
+                pos += size
+            }
+            parse_x509_rsa_key(cert[leaf_start..leaf_end])?
+        }
+        _ => fail .UnknownCertVersion { version },
+    }
+}

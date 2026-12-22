@@ -1,0 +1,439 @@
+namespace audio
+
+// Audio virtual channel names (MS-RDPEA / MS-RDPEAI).
+pub const CHANNEL_RDPSND: str = "rdpsnd"
+pub const CHANNEL_AUDIN: str = "audin"
+
+// RDPSND message types (MS-RDPEA 2.2.2).
+pub const MSG_CLOSE: u8 = 0x01
+pub const MSG_WAVE: u8 = 0x02
+pub const MSG_SET_VOLUME: u8 = 0x03
+pub const MSG_SET_PITCH: u8 = 0x04
+pub const MSG_WAVE_CONFIRM: u8 = 0x05
+pub const MSG_TRAINING: u8 = 0x06
+pub const MSG_FORMATS: u8 = 0x07
+pub const MSG_CRYPT_KEY: u8 = 0x08
+pub const MSG_WAVE_ENCRYPT: u8 = 0x09
+pub const MSG_UDP_WAVE: u8 = 0x0A
+pub const MSG_UDP_WAVE_LAST: u8 = 0x0B
+pub const MSG_QUALITY_MODE: u8 = 0x0C
+pub const MSG_WAVE2: u8 = 0x0D
+
+// WAVE format identifiers.
+pub const FORMAT_PCM: u16 = 0x0001
+pub const FORMAT_ADPCM: u16 = 0x0002
+pub const FORMAT_A_LAW: u16 = 0x0006
+pub const FORMAT_MU_LAW: u16 = 0x0007
+pub const FORMAT_GSM610: u16 = 0x0031
+pub const FORMAT_MP3: u16 = 0x0055
+pub const FORMAT_AAC: u16 = 0x00FF
+
+// Client capability flags (MS-RDPEA).
+pub const TSSNDCAPS_ALIVE: u32 = 0x00000001
+pub const TSSNDCAPS_VOLUME: u32 = 0x00000002
+pub const TSSNDCAPS_PITCH: u32 = 0x00000004
+
+// Quality mode constants (MS-RDPEA 2.2.2.3).
+pub const QUALITY_MODE_DYNAMIC: u16 = 0x0000
+pub const QUALITY_MODE_MEDIUM: u16 = 0x0001
+pub const QUALITY_MODE_HIGH: u16 = 0x0002
+
+// PCM validation bounds.
+pub const MIN_RDP_AUDIO_SAMPLE_RATE: i64 = 8000
+pub const MAX_AUDIO_SAMPLE_RATE: i64 = 192000
+
+/// Failure returned when parsing malformed RDPSND or static virtual channel PDUs.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    TooShort { need: u64, got: u64 }
+    ExcessiveFormatCount { count: u16, remaining: u64 }
+    ExtraDataTooLarge { size: u16, remaining: u64 }
+}
+
+/// Validates PCM format parameters for local playback buffers.
+pub fn valid_play_format(sample_rate: i64, channels: i64, bits_per_sample: i64) -> bool {
+    sample_rate >= 1
+        && sample_rate <= MAX_AUDIO_SAMPLE_RATE
+        && (channels == 1 || channels == 2)
+        && (bits_per_sample == 8 || bits_per_sample == 16)
+}
+
+/// Validates PCM format parameters offered or delivered over RDPSND.
+pub fn valid_rdp_audio_format(sample_rate: i64, channels: i64, bits_per_sample: i64) -> bool {
+    sample_rate >= MIN_RDP_AUDIO_SAMPLE_RATE
+        && sample_rate <= MAX_AUDIO_SAMPLE_RATE
+        && (channels == 1 || channels == 2)
+        && (bits_per_sample == 8 || bits_per_sample == 16)
+}
+
+/// RDPSND 4-byte PDU header (MS-RDPEA 2.2.1).
+@derive(Copy, Eq, Show)
+pub struct PduHeader {
+    pub msg_type: u8
+    pub reserved: u8
+    pub body_size: u16
+}
+
+/// Encodes an RDPSND PDU header into 4 bytes.
+pub fn PduHeader.encode(h: PduHeader) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_byte(h.msg_type)
+    out.push_byte(h.reserved)
+    out.push_u16_le(h.body_size)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses an RDPSND 4-byte PDU header and returns `(header, body)` without copying.
+pub fn parse_pdu(data: [u8]) -> (PduHeader, [u8]) fails { Error } {
+    if data.len() < 4 {
+        fail .TooShort { need: 4, got: data.len() }
+    }
+    let hdr = PduHeader {
+        msg_type: data[0],
+        reserved: data[1],
+        body_size: std.bytes.load_u16_le(data, 2),
+    }
+    (hdr, data[4..data.len()])
+}
+
+/// Audio format descriptor (`AUDIO_FORMAT`, MS-RDPEA 2.2.2.1.1).
+@derive(Eq, Show)
+pub struct Format {
+    pub format_tag: u16
+    pub channels: u16
+    pub samples_per_sec: u32
+    pub avg_bytes_per_sec: u32
+    pub block_align: u16
+    pub bits_per_sample: u16
+    pub extra_data: Vec<u8>
+}
+
+/// Appends the wire encoding of `Format` to `out`, deriving `cbSize` from `extra_data.len()`.
+pub fn Format.encode_into(f: Format, mut out: std.bytes.Bytes) {
+    let max_extra = std.u16.MAX.to_u64()
+    let extra_len = if f.extra_data.len() > max_extra { max_extra } else { f.extra_data.len() }
+    out.push_u16_le(f.format_tag)
+    out.push_u16_le(f.channels)
+    out.push_u32_le(f.samples_per_sec)
+    out.push_u32_le(f.avg_bytes_per_sec)
+    out.push_u16_le(f.block_align)
+    out.push_u16_le(f.bits_per_sample)
+    out.push_u16_le(extra_len.to_u16())
+    if extra_len > 0 {
+        out.push_bytes(f.extra_data.view_of()[0..extra_len])
+    }
+}
+
+/// Encodes an `Format` to wire format.
+pub fn Format.encode(f: Format) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(18 + f.extra_data.len())
+    f.encode_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses one `Format` from `data`, returning `(format, bytes_consumed)`.
+pub fn parse_audio_format(data: [u8]) -> (Format, u64) fails { Error } {
+    if data.len() < 18 {
+        fail .TooShort { need: 18, got: data.len() }
+    }
+    let format_tag = std.bytes.load_u16_le(data, 0)
+    let channels = std.bytes.load_u16_le(data, 2)
+    let samples_per_sec = std.bytes.load_u32_le(data, 4)
+    let avg_bytes_per_sec = std.bytes.load_u32_le(data, 8)
+    let block_align = std.bytes.load_u16_le(data, 12)
+    let bits_per_sample = std.bytes.load_u16_le(data, 14)
+    let extra_size = std.bytes.load_u16_le(data, 16)
+    let rem = data.len() - 18
+    if extra_size.to_u64() > rem {
+        fail .ExtraDataTooLarge { size: extra_size, remaining: rem }
+    }
+    let extra_buf = std.bytes.Bytes.with_capacity(extra_size.to_u64())
+    if extra_size > 0 {
+        extra_buf.push_bytes(data[18..18 + extra_size.to_u64()])
+    }
+    let fmt = Format {
+        format_tag,
+        channels,
+        samples_per_sec,
+        avg_bytes_per_sec,
+        block_align,
+        bits_per_sample,
+        extra_data: std.bytes.Bytes.into_vec(move extra_buf),
+    }
+    (fmt, 18 + extra_size.to_u64())
+}
+
+/// Returns a human-readable description of the audio format.
+pub fn Format.describe(f: Format) -> str {
+    let name = if f.format_tag == FORMAT_PCM {
+        "PCM"
+    } else if f.format_tag == FORMAT_ADPCM {
+        "ADPCM"
+    } else if f.format_tag == FORMAT_A_LAW {
+        "A-Law"
+    } else if f.format_tag == FORMAT_MU_LAW {
+        "µ-Law"
+    } else if f.format_tag == FORMAT_GSM610 {
+        "GSM 6.10"
+    } else if f.format_tag == FORMAT_AAC {
+        "AAC"
+    } else if f.format_tag == FORMAT_MP3 {
+        "MP3"
+    } else {
+        "tag=${f.format_tag}"
+    }
+    "$name ${f.samples_per_sec}Hz ${f.channels}ch ${f.bits_per_sample}bit"
+}
+
+/// Server audio format list (`SNDC_FORMATS`).
+@derive(Eq, Show)
+pub struct ServerFormatsPdu {
+    pub flags: u32
+    pub volume: u32
+    pub pitch: u32
+    pub dgram_port: u16
+    pub num_formats: u16
+    pub last_block_confirmed: u8
+    pub version: u16
+    pub pad: u8
+    pub formats: Vec<Format>
+}
+
+/// Parses a `ServerFormatsPdu` body from wire bytes.
+pub fn parse_server_audio_formats(data: [u8]) -> ServerFormatsPdu fails { Error } {
+    if data.len() < 20 {
+        fail .TooShort { need: 20, got: data.len() }
+    }
+    let flags = std.bytes.load_u32_le(data, 0)
+    let volume = std.bytes.load_u32_le(data, 4)
+    let pitch = std.bytes.load_u32_le(data, 8)
+    let dgram_port = std.bytes.load_u16_le(data, 12)
+    let num_formats = std.bytes.load_u16_le(data, 14)
+    let last_block_confirmed = data[16]
+    let version = std.bytes.load_u16_le(data, 17)
+    let pad = data[19]
+    let rem = data.len() - 20
+    if num_formats.to_u64() > rem / 18 {
+        fail .ExcessiveFormatCount { count: num_formats, remaining: rem }
+    }
+    let formats: Vec<Format> = Vec.with_capacity(num_formats.to_u64())
+    let off: u64 = 20
+    for _ in 0..num_formats.to_u64() {
+        let (fmt, consumed) = parse_audio_format(data[off..data.len()])?
+        formats.push(fmt)
+        off += consumed
+    }
+    ServerFormatsPdu {
+        flags,
+        volume,
+        pitch,
+        dgram_port,
+        num_formats,
+        last_block_confirmed,
+        version,
+        pad,
+        formats,
+    }
+}
+
+/// Client audio format response (`SNDC_FORMATS`).
+@derive(Eq, Show)
+pub struct ClientFormatsPdu {
+    pub flags: u32
+    pub volume: u32
+    pub pitch: u32
+    pub dgram_port: u16
+    pub last_block_confirmed: u8
+    pub version: u16
+    pub pad: u8
+    pub formats: Vec<Format>
+}
+
+/// Encodes a `ClientFormatsPdu`, deriving `wNumberOfFormats` from `formats.len()`.
+pub fn ClientFormatsPdu.encode(c: ClientFormatsPdu) -> Vec<u8> {
+    let max_fmts = std.u16.MAX.to_u64()
+    let count = if c.formats.len() > max_fmts { max_fmts } else { c.formats.len() }
+    let out = std.bytes.Bytes.with_capacity(20 + count * 18)
+    out.push_u32_le(c.flags)
+    out.push_u32_le(c.volume)
+    out.push_u32_le(c.pitch)
+    out.push_u16_le(c.dgram_port)
+    out.push_u16_le(count.to_u16())
+    out.push_byte(c.last_block_confirmed)
+    out.push_u16_le(c.version)
+    out.push_byte(c.pad)
+    for i in 0..count {
+        c.formats[i].encode_into(mut out)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `SNDC_TRAINING` PDU (MS-RDPEA 2.2.3.1).
+@derive(Eq, Show)
+pub struct TrainingPdu {
+    pub timestamp: u16
+    pub pack_size: u16
+    pub data: Vec<u8>
+}
+
+/// Parses an `SNDC_TRAINING` PDU body.
+/// `pack_size` counts the full PDU including its 4-byte header; `data` holds whatever follows.
+pub fn parse_training(data: [u8]) -> TrainingPdu fails { Error } {
+    if data.len() < 4 {
+        fail .TooShort { need: 4, got: data.len() }
+    }
+    let timestamp = std.bytes.load_u16_le(data, 0)
+    let pack_size = std.bytes.load_u16_le(data, 2)
+    let tail = std.bytes.Bytes.with_capacity(data.len() - 4)
+    if data.len() > 4 {
+        tail.push_bytes(data[4..data.len()])
+    }
+    TrainingPdu {
+        timestamp,
+        pack_size,
+        data: std.bytes.Bytes.into_vec(move tail),
+    }
+}
+
+/// Encodes an `SNDC_TRAINING_CONFIRM` body (4 bytes).
+pub fn encode_training_confirm(timestamp: u16, pack_size: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_u16_le(timestamp)
+    out.push_u16_le(pack_size)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `SNDC_WAVE` first-part header (`WaveInfoPDU`).
+@derive(Copy, Eq, Show)
+pub struct WaveHeader {
+    pub timestamp: u16
+    pub format_no: u16
+    pub block_no: u8
+    pub pad0: u8
+    pub pad1: u8
+    pub pad2: u8
+    pub initial_data: [u8; 4]
+}
+
+/// Parses an `SNDC_WAVE` header body (12 bytes minimum).
+pub fn parse_wave_header(data: [u8]) -> WaveHeader fails { Error } {
+    if data.len() < 12 {
+        fail .TooShort { need: 12, got: data.len() }
+    }
+    WaveHeader {
+        timestamp: std.bytes.load_u16_le(data, 0),
+        format_no: std.bytes.load_u16_le(data, 2),
+        block_no: data[4],
+        pad0: data[5],
+        pad1: data[6],
+        pad2: data[7],
+        initial_data: [data[8], data[9], data[10], data[11]],
+    }
+}
+
+/// `SNDC_WAVE2` header (`Wave2PDU`).
+/// Bytes 8..12 carry `dwAudioTimeStamp` (not a payload length); `data_size` preserves
+/// the Go field name for compatibility.
+@derive(Copy, Eq, Show)
+pub struct Wave2Header {
+    pub timestamp: u16
+    pub format_no: u16
+    pub block_no: u8
+    pub pad0: u8
+    pub pad1: u8
+    pub pad2: u8
+    pub data_size: u32
+}
+
+/// Parsed `SNDC_WAVE2` PDU with owned payload.
+@derive(Eq, Show)
+pub struct Wave2Pdu {
+    pub header: Wave2Header
+    pub data: Vec<u8>
+}
+
+/// Parses an `SNDC_WAVE2` body (12 bytes minimum) without copying the payload.
+pub fn parse_wave2_header(data: [u8]) -> (Wave2Header, [u8]) fails { Error } {
+    if data.len() < 12 {
+        fail .TooShort { need: 12, got: data.len() }
+    }
+    let hdr = Wave2Header {
+        timestamp: std.bytes.load_u16_le(data, 0),
+        format_no: std.bytes.load_u16_le(data, 2),
+        block_no: data[4],
+        pad0: data[5],
+        pad1: data[6],
+        pad2: data[7],
+        data_size: std.bytes.load_u32_le(data, 8),
+    }
+    (hdr, data[12..data.len()])
+}
+
+/// Parses an `SNDC_WAVE2` body into an owned `Wave2Pdu`.
+pub fn parse_wave2(data: [u8]) -> Wave2Pdu fails { Error } {
+    let (header, payload) = parse_wave2_header(data)?
+    let out = std.bytes.Bytes.with_capacity(payload.len())
+    if payload.len() > 0 {
+        out.push_bytes(payload)
+    }
+    Wave2Pdu {
+        header,
+        data: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+/// Encodes an `SNDC_WAVECONFIRM` body (4 bytes).
+pub fn encode_wave_confirm(timestamp: u16, confirmed_block: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_u16_le(timestamp)
+    out.push_byte(confirmed_block)
+    out.push_byte(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `SNDC_SETVOLUME` PDU (MS-RDPEA 2.2.3.5).
+@derive(Copy, Eq, Show)
+pub struct VolumePdu {
+    pub volume_left: u16
+    pub volume_right: u16
+}
+
+/// Parses an `SNDC_SETVOLUME` body (4 bytes minimum).
+pub fn parse_volume(data: [u8]) -> VolumePdu fails { Error } {
+    if data.len() < 4 {
+        fail .TooShort { need: 4, got: data.len() }
+    }
+    VolumePdu {
+        volume_left: std.bytes.load_u16_le(data, 0),
+        volume_right: std.bytes.load_u16_le(data, 2),
+    }
+}
+
+/// Encodes an `SNDC_SETVOLUME` body (4 bytes).
+pub fn encode_volume(v: VolumePdu) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_u16_le(v.volume_left)
+    out.push_u16_le(v.volume_right)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `SNDC_QUALITYMODE` PDU (MS-RDPEA 2.2.2.3).
+@derive(Copy, Eq, Show)
+pub struct QualityModePdu {
+    pub quality_mode: u16
+}
+
+/// Encodes an `SNDC_QUALITYMODE` body (2 bytes).
+pub fn encode_quality_mode(quality_mode: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2)
+    out.push_u16_le(quality_mode)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a `QualityModePdu` body followed by 2 reserved bytes (4 bytes total, matching Windows).
+pub fn encode_quality_mode_padded(quality_mode: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_u16_le(quality_mode)
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}

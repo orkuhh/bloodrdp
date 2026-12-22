@@ -1,0 +1,409 @@
+namespace fastpath
+
+priv fn assert_bytes_eq(got: [u8], want: [u8]) needs { std.test.Asserts } {
+    assert got.len() == want.len()
+    for i in 0..want.len() {
+        assert got[i] == want[i]
+    }
+}
+
+priv fn build_fastpath(payload: [u8]) -> Vec<u8> {
+    let total = payload.len()
+    if total + 2 <= 0x7F {
+        let out = std.bytes.Bytes.with_capacity(2 + total)
+        out.push_byte(0x00)
+        out.push_byte((total + 2).to_u8())
+        out.push_bytes(payload)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let ext_total = total + 3
+    let out = std.bytes.Bytes.with_capacity(ext_total)
+    out.push_byte(0x00)
+    out.push_byte(0x80 | ((ext_total >> 8) & 0xFF).to_u8())
+    out.push_byte((ext_total & 0xFF).to_u8())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_update(code: UpdateCode, frag: u8, comp: u8, comp_flags: u8, payload: [u8]) -> Vec<u8> {
+    let hdr_byte: u8 = code.to_u8() | ((frag & 0x03) << 4) | ((comp & 0x03) << 6)
+    let out = std.bytes.Bytes.with_capacity(4 + payload.len())
+    out.push_byte(hdr_byte)
+    if (comp & COMPRESSION_USED) != 0 {
+        out.push_byte(comp_flags)
+    }
+    out.push_u16_le(payload.len().to_u16())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- fastpath_test.go ---
+
+test "Protocol receive and buffer capacity growth" {
+    let p_init = Protocol.new()
+    assert p_init.rx_cap() == 32 * 1024
+
+    let payload_buf = std.bytes.Bytes.with_capacity(300)
+    for _ in 0..300 {
+        payload_buf.push_byte(0xAB)
+    }
+    let payload = payload_buf.view_of()
+    let raw_wire = build_fastpath(payload)
+
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.from_rx(raw_wire)))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()) } {
+        // Start with small buffer to verify rx_buf grows and stays reusable.
+        let p = Protocol.with_capacity(8)
+        let got = p.receive()?
+        assert_bytes_eq(got, payload)
+        assert p.rx_cap() >= payload.len()
+        assert p.last_action is .FastPath
+    }
+
+    // Also test receive_from_reader and sans-I/O deserialize_update_pdu.
+    let pipe2 = Shared.new(Mutex.new(wire.MemPipe.from_rx(raw_wire)))
+    defer Shared.release_mutex(move pipe2)
+    provide { wire.Transport.Memory(pipe2.share()) } {
+        let p = Protocol.with_capacity(16)
+        let reader = wire.ByteBufReader.new()
+        let view_bytes = p.receive_from_reader(mut reader)?
+        assert_bytes_eq(view_bytes, payload)
+    }
+
+    let (pdu, used) = deserialize_update_pdu(raw_wire)?
+    assert used == raw_wire.len()
+    assert pdu.action is .FastPath
+    assert_bytes_eq(pdu.data, payload)
+}
+
+test "UpdatePDU errors" {
+    let err_x224 = try {
+        let _ = deserialize_update_pdu(b"\x03")?
+        false
+    } catch {
+        e => e is .UnexpectedX224,
+    }
+    assert err_x224
+
+    let err_checksum = try {
+        let _ = deserialize_update_pdu(b"\x40")?
+        false
+    } catch {
+        e => e is .ChecksumUnsupported,
+    }
+    assert err_checksum
+
+    let err_encrypted = try {
+        let _ = deserialize_update_pdu(b"\x80")?
+        false
+    } catch {
+        e => e is .EncryptedUnsupported,
+    }
+    assert err_encrypted
+
+    let err_short2 = try {
+        let _ = deserialize_update_pdu(b"\x00\x01")?
+        false
+    } catch {
+        e => e is .ShortHeader { .. },
+    }
+    assert err_short2
+
+    let err_short3 = try {
+        let _ = deserialize_update_pdu(b"\x00\x80\x02")?
+        false
+    } catch {
+        e => e is .ShortHeader { .. },
+    }
+    assert err_short3
+
+    let err_trunc_max = try {
+        let _ = deserialize_update_pdu(b"\x00\xFF\xFF")?
+        false
+    } catch {
+        e => e is .Truncated { need: 0x7FFF, got: 3 },
+    }
+    assert err_trunc_max
+}
+
+// --- updates_test.go ---
+
+test "next_update_range parses sequential and compressed updates" {
+    let u1 = build_update(.PtrPosition, FRAGMENT_SINGLE, 0, 0, b"\x0A\x00\x14\x00")
+    let u2 = build_update(.Bitmap, FRAGMENT_FIRST, COMPRESSION_USED, 0x20, b"\xAA\xBB")
+    let stream_buf = std.bytes.Bytes.new()
+    stream_buf.push_bytes(u1)
+    stream_buf.push_bytes(u2)
+    let stream = stream_buf.view_of()
+
+    let (hdr1, s1, e1, next1) = next_update_range(stream)?
+    assert hdr1.code is .PtrPosition
+    assert hdr1.fragmentation == FRAGMENT_SINGLE
+    assert hdr1.compression == 0
+    assert_bytes_eq(stream[s1..e1], b"\x0A\x00\x14\x00")
+
+    let rest = stream[next1..]
+    let (hdr2, s2, e2, next2) = next_update_range(rest)?
+    assert hdr2.code is .Bitmap
+    assert hdr2.fragmentation == FRAGMENT_FIRST
+    assert hdr2.compression == COMPRESSION_USED
+    assert hdr2.compression_flags == 0x20
+    assert_bytes_eq(rest[s2..e2], b"\xAA\xBB")
+    assert next2 == rest.len()
+
+    let bad1 = try { let _ = next_update_range(b"\x01\x02")?; false } catch { e => e is .Malformed { .. } }
+    let bad2 = try { let _ = next_update_range(b"\x80\x00\x00")?; false } catch { e => e is .Malformed { .. } }
+    let bad3 = try { let _ = next_update_range(b"\x01\x05\x00\xAA")?; false } catch { e => e is .Malformed { .. } }
+    assert bad1 && bad2 && bad3
+}
+
+test "parse_bitmap_update and zero-copy spans" {
+    let raw_buf = std.bytes.Bytes.new()
+    raw_buf.push_u16_le(UPDATE_TYPE_BITMAP)
+    raw_buf.push_u16_le(2)
+
+    let data1: [u8; 4] = [1, 2, 3, 4]
+    raw_buf.push_u16_le(0)
+    raw_buf.push_u16_le(0)
+    raw_buf.push_u16_le(15)
+    raw_buf.push_u16_le(15)
+    raw_buf.push_u16_le(16)
+    raw_buf.push_u16_le(16)
+    raw_buf.push_u16_le(32)
+    raw_buf.push_u16_le(BITMAP_FLAG_COMPRESSED | BITMAP_FLAG_NO_COMPRESSION_HDR)
+    raw_buf.push_u16_le(data1.len().to_u16())
+    raw_buf.push_bytes(data1)
+
+    let data2: [u8; 2] = [9, 8]
+    raw_buf.push_u16_le(16)
+    raw_buf.push_u16_le(32)
+    raw_buf.push_u16_le(31)
+    raw_buf.push_u16_le(47)
+    raw_buf.push_u16_le(16)
+    raw_buf.push_u16_le(16)
+    raw_buf.push_u16_le(24)
+    raw_buf.push_u16_le(0)
+    raw_buf.push_u16_le(data2.len().to_u16())
+    raw_buf.push_bytes(data2)
+
+    let raw = raw_buf.view_of()
+    let spans = parse_bitmap_update_spans(raw)?
+    assert spans.len() == 2
+    assert spans[0].data_start == 22 && spans[0].data_end == 26
+    assert_bytes_eq(raw[spans[0].data_start..spans[0].data_end], data1)
+
+    let rects = parse_bitmap_update(raw)?
+    assert rects.len() == 2
+    assert rects[0].bits_per_pixel == 32
+    assert_bytes_eq(rects[0].data, data1)
+    assert rects[1].dest_left == 16 && rects[1].dest_top == 32
+    assert_bytes_eq(rects[1].data, data2)
+
+    let short_ok = try { let _ = parse_bitmap_update(raw[0..3])?; false } catch { e => e is .Malformed { .. } }
+    let bad_type = std.bytes.Bytes.new()
+    bad_type.push_bytes(raw)
+    bad_type.put_u16_le(0, 0x0002)
+    let type_ok = try { let _ = parse_bitmap_update(bad_type.view_of())?; false } catch { e => e is .Malformed { .. } }
+    let count_ok = try { let _ = parse_bitmap_update(b"\x01\x00\xFF\x00")?; false } catch { e => e is .Malformed { .. } }
+    let trunc_ok = try { let _ = parse_bitmap_update(raw[0..(raw.len() - 1)])?; false } catch { e => e is .Malformed { .. } }
+    assert short_ok && type_ok && count_ok && trunc_ok
+}
+
+test "pointer parsers and overflow rejection" {
+    let pos = parse_pointer_position(b"\x10\x00\x20\x01")?
+    assert pos.x == 16 && pos.y == 288
+    let pos_short = try { let _ = parse_pointer_position(b"\x01\x02\x03")?; false } catch { e => e is .Malformed { .. } }
+    assert pos_short
+
+    let xor_mask: [u8; 4] = [0xAA, 0xBB, 0xCC, 0xDD]
+    let and_mask: [u8; 2] = [0x0F, 0xF0]
+    let color_buf = std.bytes.Bytes.new()
+    color_buf.push_u16_le(5)
+    color_buf.push_u16_le(2)
+    color_buf.push_u16_le(3)
+    color_buf.push_u16_le(16)
+    color_buf.push_u16_le(16)
+    color_buf.push_u16_le(and_mask.len().to_u16())
+    color_buf.push_u16_le(xor_mask.len().to_u16())
+    color_buf.push_bytes(xor_mask)
+    color_buf.push_bytes(and_mask)
+    let color_raw = color_buf.view_of()
+
+    let cp = parse_pointer_color(color_raw)?
+    assert cp.cache_index == 5 && cp.hot_spot_x == 2 && cp.hot_spot_y == 3
+    assert_bytes_eq(cp.xor_mask, xor_mask)
+    assert_bytes_eq(cp.and_mask, and_mask)
+
+    let c_short = try { let _ = parse_pointer_color(color_raw[0..13])?; false } catch { e => e is .Malformed { .. } }
+    let c_trunc = try { let _ = parse_pointer_color(color_raw[0..(color_raw.len() - 1)])?; false } catch { e => e is .Malformed { .. } }
+    assert c_short && c_trunc
+
+    let new_buf = std.bytes.Bytes.new()
+    new_buf.push_u16_le(32)
+    new_buf.push_bytes(color_raw)
+    let np = parse_pointer_new(new_buf.view_of())?
+    assert np.xor_bpp == 32 && np.color.cache_index == 5
+    assert_bytes_eq(np.color.xor_mask, xor_mask)
+
+    let large_buf = std.bytes.Bytes.new()
+    large_buf.push_u16_le(32)
+    large_buf.push_u16_le(9)
+    large_buf.push_u16_le(4)
+    large_buf.push_u16_le(8)
+    large_buf.push_u16_le(96)
+    large_buf.push_u16_le(96)
+    large_buf.push_u32_le(and_mask.len().to_u32())
+    large_buf.push_u32_le(xor_mask.len().to_u32())
+    large_buf.push_bytes(xor_mask)
+    large_buf.push_bytes(and_mask)
+    let large_raw = large_buf.view_of()
+
+    let lp = parse_pointer_large(large_raw)?
+    assert lp.xor_bpp == 32 && lp.cache_index == 9 && lp.width == 96
+    assert_bytes_eq(lp.xor_mask, xor_mask)
+    assert_bytes_eq(lp.and_mask, and_mask)
+
+    let ov = std.bytes.Bytes.new()
+    ov.push_bytes(large_raw)
+    ov.put_u32_le(12, 0xFFFFFFFF)
+    ov.put_u32_le(16, 0xFFFFFFFF)
+    let ov_rejected = try {
+        let _ = parse_pointer_large(ov.view_of())?
+        false
+    } catch {
+        e => e is .Malformed { .. },
+    }
+    assert ov_rejected
+
+    let idx = parse_pointer_cached(b"\x07\x00")?
+    assert idx == 7
+    let cached_short = try { let _ = parse_pointer_cached(b"\x07")?; false } catch { e => e is .Malformed { .. } }
+    assert cached_short
+}
+
+test "parse_updates decodes typed stream including palette, sync, system pointers, and raw" {
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(build_update(.Synchronize, FRAGMENT_SINGLE, 0, 0, b"\x00\x00\x00\x00"))
+    stream.push_bytes(build_update(.PtrNull, FRAGMENT_SINGLE, 0, 0, b""))
+    stream.push_bytes(build_update(.PtrDefault, FRAGMENT_SINGLE, 0, 0, b""))
+    stream.push_bytes(build_update(.PtrPosition, FRAGMENT_SINGLE, 0, 0, b"\x01\x00\x02\x00"))
+    stream.push_bytes(build_update(.PtrCached, FRAGMENT_SINGLE, 0, 0, b"\x03\x00"))
+    stream.push_bytes(build_update(.SurfaceCommands, FRAGMENT_SINGLE, 0, 0, b"\xDE\xAD"))
+    stream.push_bytes(build_update(.Orders, FRAGMENT_SINGLE, 0, 0, b"\xBE\xEF"))
+
+    let pal = std.bytes.Bytes.new()
+    pal.push_u16_le(UPDATE_TYPE_PALETTE)
+    pal.push_u16_le(0)
+    pal.push_u32_le(1)
+    pal.push_byte(0x11)
+    pal.push_byte(0x22)
+    pal.push_byte(0x33)
+    stream.push_bytes(build_update(.Palette, FRAGMENT_SINGLE, 0, 0, pal.view_of()))
+
+    let parsed = parse_updates(stream.view_of())?
+    assert parsed.len() == 8
+    assert parsed[0] is .Synchronize
+    assert parsed[1] is .PointerSystem { is_default: false }
+    assert parsed[2] is .PointerSystem { is_default: true }
+    assert parsed[3] is .PointerPosition(p) && p.x == 1 && p.y == 2
+    assert parsed[4] is .PointerCached(3)
+    assert parsed[5] is .SurfaceCommands(sc) && sc.len() == 2
+    assert parsed[6] is .Raw { .. }
+    assert parsed[7] is .Palette(pd) && pd.entries.len() == 1 && pd.entries[0].green == 0x22
+}
+
+// --- Input encoding & zero-alloc @budget test ---
+
+test "MOUSE_WHEEL_MASK and FastPath input PDU headers" {
+    let neg_120: i16 = -120
+    let flags = PTRFLAGS_WHEEL | (neg_120.to_u16() & MOUSE_WHEEL_MASK)
+    assert flags == 0x0388
+
+    // Extended count (16 events) uses hdr0 = 0x00 and separate numEvents byte.
+    let ev = std.bytes.Bytes.new()
+    for i in 0..16 {
+        append_sync_event(mut ev, (i & 0x0F).to_u8())
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    encode_input_pdu_into(16, ev.view_of(), mut out)?
+    let bytes = out.view_of()
+    assert bytes[0] == 0x00
+    assert bytes[1] == 19 // 2 header + 1 ext count + 16 payload
+    assert bytes[2] == 16
+    assert bytes.len() == 19
+
+    let zero_rejected = try {
+        let _ = encode_input_pdu_into(0, b"", mut out)?
+        false
+    } catch {
+        e => e is .Malformed { .. },
+    }
+    assert zero_rejected
+
+    // Oversized input payload must fail TooBigPacket.
+    let huge = std.bytes.Bytes.with_capacity(0x7FFF)
+    huge.resize(0x7FFF, 0)
+    let big_rejected = try {
+        let _ = encode_input_pdu_into(1, huge.view_of(), mut out)?
+        false
+    } catch {
+        e => e is .TooBigPacket { .. },
+    }
+    assert big_rejected
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_all_input_events_zero_alloc(
+    mut events_buf: std.bytes.Bytes,
+    mut pdu_buf: std.bytes.Bytes,
+) -> bool {
+    events_buf.clear()
+    pdu_buf.clear()
+    append_scancode_event(mut events_buf, KBDFLAGS_EXTENDED, 0x1D)
+    append_unicode_event(mut events_buf, 0x0041, false)
+    append_mouse_event(mut events_buf, PTRFLAGS_WHEEL | 0x0188, 100, 200)
+    append_extended_mouse_event(mut events_buf, PTRXFLAGS_DOWN | PTRXFLAGS_BUTTON1, 50, 60)
+    append_sync_event(mut events_buf, SYNCFLAGS_NUM_LOCK | SYNCFLAGS_CAPS_LOCK)
+
+    let ok = try {
+        encode_input_pdu_into(5, events_buf.view_of(), mut pdu_buf)?
+        true
+    } catch {
+        e => e is .TooBigPacket { .. } && false,
+    }
+
+    let s1 = encode_single_input_pdu_scancode(KBDFLAGS_RELEASE, 0x1E)
+    let s2 = encode_single_input_pdu_unicode(0x0042, true)
+    let s3 = encode_single_input_pdu_mouse(PTRFLAGS_MOVE, 10, 20)
+    let s4 = encode_single_input_pdu_extended_mouse(PTRXFLAGS_BUTTON2, 30, 40)
+    let s5 = encode_single_input_pdu_sync(SYNCFLAGS_SCROLL_LOCK)
+
+    ok
+        && events_buf.len() == 20
+        && pdu_buf.len() == 22
+        && s1[0] == 0x04 && s1[1] == 0x04
+        && s2[0] == 0x04 && s2[1] == 0x05
+        && s3[0] == 0x04 && s3[1] == 0x09
+        && s4[0] == 0x04 && s4[1] == 0x09
+        && s5[0] == 0x04 && s5[1] == 0x03
+}
+
+test "zero-alloc FastPath input encoding under @budget(max_heap_allocs: 0)" {
+    let events_buf = std.bytes.Bytes.with_capacity(64)
+    let pdu_buf = std.bytes.Bytes.with_capacity(64)
+    assert encode_all_input_events_zero_alloc(mut events_buf, mut pdu_buf)
+
+    let pdu = pdu_buf.view_of()
+    assert pdu[0] == (5 << 2)
+    assert pdu[1] == 22
+    assert pdu[2] == (FASTPATH_INPUT_EVENT_SCANCODE | KBDFLAGS_EXTENDED)
+    assert pdu[3] == 0x1D
+    assert pdu[4] == FASTPATH_INPUT_EVENT_UNICODE
+    assert std.bytes.load_u16_le(pdu, 5) == 0x0041
+    assert pdu[7] == FASTPATH_INPUT_EVENT_MOUSE
+    assert std.bytes.load_u16_le(pdu, 8) == 0x0388
+    assert pdu[14] == FASTPATH_INPUT_EVENT_MOUSEX
+    assert std.bytes.load_u16_le(pdu, 15) == (PTRXFLAGS_DOWN | PTRXFLAGS_BUTTON1)
+    assert pdu[21] == (FASTPATH_INPUT_EVENT_SYNC | SYNCFLAGS_NUM_LOCK | SYNCFLAGS_CAPS_LOCK)
+}

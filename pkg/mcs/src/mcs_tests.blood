@@ -1,0 +1,213 @@
+namespace mcs
+
+priv fn wrap_mcs_frame(mcs_pdu: [u8]) -> Vec<u8> {
+    let tpdu = std.bytes.Bytes.with_capacity(3 + mcs_pdu.len())
+    x224.encode_data_into(mcs_pdu, mut tpdu)
+    let buf = std.bytes.Bytes.with_capacity(4 + tpdu.len())
+    buf.push_byte(3)
+    buf.push_byte(0)
+    buf.push_u16_be((4 + tpdu.len()).to_u16())
+    buf.push_bytes(tpdu.view_of())
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+test "send validates user id, payload size, and emits valid MCS/X.224/TPKT frame" {
+    let pipe = Shared.new_mutex(wire.MemPipe.new())
+    defer Shared.release_mutex(move pipe)
+    let p = Protocol.new()
+
+    provide { wire.Transport.Memory(pipe.share()) } {
+        p.send(1007, 1003, [0x01, 0x02, 0x03])?
+        let sent = Shared.with_mutex(pipe) { mut m => m.take_tx() }
+        // TPKT(4) + X224(3) + MCS(7) + payload(3) = 17
+        assert sent.len() == 17
+        assert sent[7] == (APP_SEND_DATA_REQUEST << 2)
+        assert sent[8] == 0x00 && sent[9] == 0x06 // 1007 - 1001
+        assert sent[10] == 0x03 && sent[11] == 0xEB // 1003
+        assert sent[12] == 0x70 && sent[13] == 0x03
+        assert sent[14..17].eq([0x01, 0x02, 0x03])
+
+        // Empty payload succeeds.
+        p.send(1007, 1003, b"")?
+        let sent_empty = Shared.with_mutex(pipe) { mut m => m.take_tx() }
+        assert sent_empty.len() == 14
+
+        // User ID below 1001 fails.
+        assert (try p.send(1000, 1003, [0x01])) is .Err(.InvalidUserId { user_id: 1000 })
+
+        // Oversized payload (0x4000 > 0x3FFF) fails.
+        let big = std.bytes.Bytes.zeroed(0x4000)
+        assert (try p.send(1007, 1003, big)) is .Err(.PayloadTooLarge { length: 0x4000 })
+
+        // SVC chunk validation and framing.
+        let bad_prefix = std.bytes.Bytes.zeroed(11)
+        assert (try p.send_svc_chunk(1001, 1003, 1, 3, bad_prefix, [0x01])) is .Err(.InvalidLength { length: 11 })
+        assert (try p.send_svc_chunk(1000, 1003, 1, 3, b"", [0x01])) is .Err(.InvalidUserId { user_id: 1000 })
+
+        p.send_svc_chunk(1007, 1004, 12, 0x03, [0xAA, 0xBB], [0xCC, 0xDD])?
+        let svc = Shared.with_mutex(pipe) { mut m => m.take_tx() }
+        assert svc[14] == 12 && svc[18] == 0x03
+        assert svc[22..26].eq([0xAA, 0xBB, 0xCC, 0xDD])
+
+        // Long extra_hdr (> 18) uses direct tx_buf path.
+        let long_hdr = std.bytes.Bytes.zeroed(20)
+        p.send_with_header(1007, 1003, long_hdr, [0x99])?
+        let long_sent = Shared.with_mutex(pipe) { mut m => m.take_tx() }
+        assert long_sent.len() == 4 + 3 + 7 + 20 + 1
+        assert long_sent[long_sent.len() - 1] == 0x99
+    }
+}
+
+test "decode_send_data_indication and receive_bytes cover errors and PER lengths" {
+    // Fragmented PER length 0xC0 rejected.
+    assert (try decode_send_data_indication([APP_SEND_DATA_INDICATION << 2, 0x00, 0x01, 0x03, 0xEB, 0x70, 0xC0, 0x00])) is .Err(.Encoding(.FragmentedPerLength))
+
+    // Declared length exceeding packet rejected.
+    assert (try decode_send_data_indication([APP_SEND_DATA_INDICATION << 2, 0x00, 0x01, 0x03, 0xEB, 0x70, 0x05, 0xAA, 0xBB])) is .Err(.Malformed { .. })
+
+    // Disconnect ultimatum detected.
+    assert (try decode_send_data_indication([APP_DISCONNECT_PROVIDER_ULTIMATUM << 2, 0x80])) is .Err(.DisconnectUltimatum)
+
+    // Unknown application rejected.
+    assert (try decode_send_data_indication([0x28])) is .Err(.UnknownDomainApplication { application: 10 })
+
+    // Short packet rejected.
+    assert (try decode_send_data_indication([0x68])) is .Err(.Encoding(.UnexpectedEof))
+
+    // Valid short length slices exact payload bytes (ignoring trailing byte).
+    let (ch, off, length) = decode_send_data_indication([APP_SEND_DATA_INDICATION << 2, 0x00, 0x01, 0x03, 0xEB, 0x70, 0x02, 0xAA, 0xBB, 0xFF])?
+    assert ch == 1003 && off == 7 && length == 2
+
+    // Full transport receive_bytes + receive_into + 2-byte PER length round-trip.
+    let pipe = Shared.new_mutex(wire.MemPipe.new())
+    defer Shared.release_mutex(move pipe)
+    let p = Protocol.new()
+    let r = wire.ByteBufReader.new()
+    let ind = std.bytes.Bytes.new()
+    ind.push_bytes([APP_SEND_DATA_INDICATION << 2, 0x00, 0x01, 0x03, 0xEB, 0x70, 0x80, 0x82])
+    let payload = std.bytes.Bytes.zeroed(0x82)
+    payload.set(0, 0x55)
+    payload.set(0x81, 0x77)
+    ind.push_bytes(payload.view_of())
+    let frame = wrap_mcs_frame(ind.view_of())
+
+    provide { wire.Transport.Memory(pipe.share()) } {
+        Shared.with_mutex(pipe) { mut m => m.push_rx(frame) }
+        let (rx_ch, rx_data) = p.receive_bytes()?
+        assert rx_ch == 1003 && rx_data.len() == 0x82
+        assert rx_data[0] == 0x55 && rx_data[0x81] == 0x77
+
+        Shared.with_mutex(pipe) { mut m => m.push_rx(frame) }
+        let out = std.bytes.Bytes.new()
+        let rx_ch2 = p.receive_into(mut r, mut out)?
+        assert rx_ch2 == 1003 && out.view_of().eq(payload.view_of())
+    }
+}
+
+test "attach_user handles optional initiator on non-success result" {
+    let pipe = Shared.new_mutex(wire.MemPipe.new())
+    defer Shared.release_mutex(move pipe)
+    let p = Protocol.new()
+    let reject_frame = wrap_mcs_frame([APP_ATTACH_USER_CONFIRM << 2, RT_USER_REJECTED])
+    let ok_frame = wrap_mcs_frame([APP_ATTACH_USER_CONFIRM << 2, RT_SUCCESSFUL, 0x00, 0x06])
+
+    provide { wire.Transport.Memory(pipe.share()) } {
+        Shared.with_mutex(pipe) { mut m => m.push_rx(reject_frame) }
+        let res = try p.attach_user()
+        assert res is .Err(.UnsuccessfulAttachUser { result }) && result == RT_USER_REJECTED
+
+        Shared.with_mutex(pipe) { mut m => m.push_rx(ok_frame) }
+        let uid = p.attach_user()?
+        assert uid == 1007
+    }
+}
+
+test "join_channels pipelines sorted requests and rejects duplicate or unexpected confirms" {
+    let pipe = Shared.new_mutex(wire.MemPipe.new())
+    defer Shared.release_mutex(move pipe)
+    let p = Protocol.new()
+    let r = wire.ByteBufReader.new()
+
+    let dup_frame = wrap_mcs_frame([APP_CHANNEL_JOIN_CONFIRM << 2, RT_SUCCESSFUL, 0x00, 0x01, 0x03, 0xEB, 0x03, 0xEB])
+    let bad_frame = wrap_mcs_frame([APP_CHANNEL_JOIN_CONFIRM << 2, RT_SUCCESSFUL, 0x00, 0x01, 0x03, 0xF1, 0x03, 0xF1])
+    let ok_1003 = wrap_mcs_frame([APP_CHANNEL_JOIN_CONFIRM << 2, RT_SUCCESSFUL, 0x00, 0x01, 0x03, 0xEB, 0x03, 0xEB])
+    let ok_1004 = wrap_mcs_frame([APP_CHANNEL_JOIN_CONFIRM << 2, RT_SUCCESSFUL, 0x00, 0x01, 0x03, 0xEC, 0x03, 0xEC])
+
+    let two_ch: Map<str, u16> = Map.new()
+    two_ch.insert("a", 1003)
+    two_ch.insert("b", 1004)
+    let one_ch: Map<str, u16> = Map.new()
+    one_ch.insert("a", 1003)
+
+    provide { wire.Transport.Memory(pipe.share()) } {
+        // Duplicate confirm rejected.
+        Shared.with_mutex(pipe) { mut m =>
+            m.push_rx(dup_frame)
+            m.push_rx(dup_frame)
+        }
+        assert (try p.join_channels(1002, two_ch)) is .Err(.DuplicateChannelJoin { channel_id: 1003, .. })
+
+        // Unexpected channel ID rejected.
+        Shared.with_mutex(pipe) { mut m => m.push_rx(bad_frame) }
+        assert (try p.join_channels(1002, one_ch)) is .Err(.UnexpectedChannelJoin { channel_id: 1009 })
+
+        // Valid pipelined join with reader succeeds and sends requests sorted by ID.
+        let _ = Shared.with_mutex(pipe) { mut m => m.take_tx() }
+        Shared.with_mutex(pipe) { mut m =>
+            m.push_rx(ok_1003)
+            m.push_rx(ok_1004)
+        }
+        p.join_channels_with_reader(mut r, 1002, two_ch)?
+        let tx = Shared.with_mutex(pipe) { mut m => m.take_tx() }
+        // Each join frame is 4 (TPKT) + 3 (X224) + 5 (MCS) = 12 bytes.
+        assert tx.len() == 24
+        assert tx[10] == 0x03 && tx[11] == 0xEB
+        assert tx[22] == 0x03 && tx[23] == 0xEC
+    }
+}
+
+test "connect_initial and connect_response round-trip" {
+    let req = encode_connect_initial([0x01, 0x00, 0x08, 0x00])?
+    assert req[0] == 0x7F && req[1] == CONNECT_INITIAL
+
+    // Build a valid MCS Connect Response wrapping a valid GCC Conference Create Response.
+    let gcc_resp: [u8; 22] = [
+        0x00, 0x05, 0x00, 20, 124, 0, 1, 0x0E, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00,
+        'M', 'c', 'D', 'n', 0x00,
+    ]
+    let params = std.bytes.Bytes.new()
+    DomainParameters.target_default().encode_into(mut params)
+    let body = std.bytes.Bytes.new()
+    body.push_bytes([encoding.TAG_ENUMERATED, 0x01, RT_SUCCESSFUL])
+    encoding.ber_write_integer_into(0, mut body)
+    if (try encoding.ber_write_sequence_into(params.view_of(), mut body)) is .Err(e) {
+        fail Error.Encoding(e)
+    }
+    if (try encoding.ber_write_octet_string_into(gcc_resp, mut body)) is .Err(e) {
+        fail Error.Encoding(e)
+    }
+    let resp_pdu = std.bytes.Bytes.new()
+    if (try encoding.ber_write_application_tag_into(CONNECT_RESPONSE, body.len(), mut resp_pdu)) is .Err(e) {
+        fail Error.Encoding(e)
+    }
+    resp_pdu.push_bytes(body.view_of())
+
+    let decoded = decode_connect_response(resp_pdu)?
+    assert decoded.result == RT_SUCCESSFUL
+    assert decoded.called_connect_id == 0
+    assert decoded.domain_parameters == DomainParameters.target_default()
+    assert decoded.gcc.node_id == 1001
+    assert decoded.gcc.user_data_len == 0
+
+    let pipe = Shared.new_mutex(wire.MemPipe.new())
+    defer Shared.release_mutex(move pipe)
+    let p = Protocol.new()
+    let r = wire.ByteBufReader.new()
+    let frame = wrap_mcs_frame(resp_pdu.view_of())
+
+    provide { wire.Transport.Memory(pipe.share()) } {
+        Shared.with_mutex(pipe) { mut m => m.push_rx(frame) }
+        let user_data = p.connect_with_reader(mut r, [0x01, 0x00, 0x08, 0x00])?
+        assert user_data.len() == 0
+    }
+}

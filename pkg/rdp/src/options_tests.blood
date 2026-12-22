@@ -1,0 +1,187 @@
+namespace rdp
+
+test "client config fluent builder and defaults" {
+    let config = ClientConfig.new("rdp.example.com:3390", "alice", "secret", 1280, 720, 32)
+        .with_use_nla(true)
+        .with_channel_binding(true)
+        .with_tls_config(true, "override.example.com")
+        .with_prefer_tls13(true)
+        .with_domain("CORP")
+        .with_workstation("WORKSTATION1")
+        .with_scale(150, 140)
+        .with_keyboard_layout(0x0415)
+        .with_performance_flags(0x1F)
+        .with_console_session(true)
+        .with_enable_rfx(true)
+        .with_display_control(true)
+        .with_graphics(true)
+        .with_audio(true)
+        .with_audio_prefer_pcm(true)
+        .with_static_channel("cliprdr")
+        .with_dynamic_channel("custom::echo")
+
+    let c = Client.new(move config)
+    assert c.init_err.is_none()
+    assert c.dial_addr == "rdp.example.com:3390"
+    assert c.dial_host == "rdp.example.com"
+    assert c.config.use_nla
+    assert c.config.use_channel_binding
+    assert c.config.skip_tls_validation
+    assert c.config.tls_server_name == "override.example.com"
+    assert c.config.prefer_tls13
+    assert c.config.domain == "CORP"
+    assert c.config.workstation == "WORKSTATION1"
+    assert c.config.desktop_scale == 150
+    assert c.config.device_scale == 140
+    assert c.config.keyboard_layout == 0x0415
+    assert c.config.performance_flags == 0x1F
+    assert c.config.console_session
+    assert c.config.enable_rfx
+    assert c.display_control.enabled
+    assert c.graphics.is_some()
+    assert c.audio.is_some()
+    assert c.channels.contains("drdynvc")
+    assert c.channels.contains(audio.CHANNEL_RDPSND)
+    assert c.channels.contains("cliprdr")
+    assert c.display_control.custom_registered.contains("custom::echo")
+    assert c.desktop_size() == (1280u16, 720u16)
+    assert c.net_metrics() == NetMetrics {}
+    assert c.last_error_info() == 0
+    Client.abort(move c)
+}
+
+test "client config with explicit tls verify mode" {
+    let config = ClientConfig.new("rdp.example.com", "alice", "pw", 800, 600, 32)
+        .with_tls_config(true, "sni.example")
+        .with_tls_verify_mode(.CustomVerifier)
+    assert !config.skip_tls_validation
+    assert config.verify_mode_explicit
+    assert config.verify_mode is .CustomVerifier
+    assert config.tls_server_name == "sni.example"
+}
+
+test "client validation errors surface on connect" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.Log.Null, wire.CertVerifier.RejectAll } {
+        let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+        provide { wire.Transport.Memory(move pipe) } {
+            let empty_addr = Client.new(ClientConfig.new("", "u", "p", 800, 600, 32))
+            defer Client.close(move empty_addr)
+            assert (try empty_addr.connect()) is .Err(.InvalidConfig { .. })
+
+            let bad_size = Client.new(ClientConfig.new("example.com", "u", "p", 0, 600, 32))
+            defer Client.close(move bad_size)
+            assert (try bad_size.connect()) is .Err(.InvalidDimensions(_))
+
+            let bad_size_big = Client.new(ClientConfig.new("example.com", "u", "p", 9000, 600, 32))
+            defer Client.close(move bad_size_big)
+            assert (try bad_size_big.connect()) is .Err(.InvalidDimensions(_))
+
+            let bad_dyn_empty = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32).with_dynamic_channel(""))
+            defer Client.close(move bad_dyn_empty)
+            assert (try bad_dyn_empty.connect()) is .Err(.InvalidConfig { .. })
+
+            let bad_dyn_reserved = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32).with_dynamic_channel(GRAPHICS_CHANNEL_NAME))
+            defer Client.close(move bad_dyn_reserved)
+            assert (try bad_dyn_reserved.connect()) is .Err(.InvalidConfig { .. })
+
+            let bad_dyn_disp = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32).with_dynamic_channel(rdpedisp.CHANNEL_NAME))
+            defer Client.close(move bad_dyn_disp)
+            assert (try bad_dyn_disp.connect()) is .Err(.InvalidConfig { .. })
+        }
+    }
+}
+
+test "normalize_rdp_addr handles IPv4, hostnames, and IPv6" {
+    let cases: [(str, str, str); 11] = [
+        ("rdp.example.com", "rdp.example.com:3389", "rdp.example.com"),
+        ("rdp.example.com:3390", "rdp.example.com:3390", "rdp.example.com"),
+        ("rdp.example.com:", "rdp.example.com:3389", "rdp.example.com"),
+        ("127.0.0.1", "127.0.0.1:3389", "127.0.0.1"),
+        ("127.0.0.1:3390", "127.0.0.1:3390", "127.0.0.1"),
+        ("::1", "[::1]:3389", "::1"),
+        ("[::1]", "[::1]:3389", "::1"),
+        ("[::1]:3390", "[::1]:3390", "::1"),
+        ("2001:db8::1", "[2001:db8::1]:3389", "2001:db8::1"),
+        ("fe80::1%en0", "[fe80::1%en0]:3389", "fe80::1%en0"),
+        ("[fe80::1%en0]:3390", "[fe80::1%en0]:3390", "fe80::1%en0"),
+    ]
+    for tc in cases {
+        let (addr, host) = normalize_rdp_addr(tc.0)
+        assert addr == tc.1
+        assert host == tc.2
+    }
+}
+
+test "validate_framebuffer_dimensions enforces bounds" {
+    let bytes = validate_framebuffer_dimensions(1920, 1080)?
+    assert bytes == 1920 * 1080 * 4
+    assert (try validate_framebuffer_dimensions(0, 720)).is_err()
+    assert (try validate_framebuffer_dimensions(1280, 0)).is_err()
+    assert (try validate_framebuffer_dimensions(8193, 720)).is_err()
+    assert (try validate_framebuffer_dimensions(1280, 8193)).is_err()
+}
+
+test "validate_selected_protocol enforces INV-RDP-1" {
+    let rdp_p = pdu.NegotiationProtocol.rdp()
+    let ssl_p = pdu.NegotiationProtocol.ssl()
+    let hybrid_p = pdu.NegotiationProtocol.hybrid()
+    let hybrid_ex_p = pdu.NegotiationProtocol.hybrid_ex()
+    let ssl_or_hybrid = pdu.NegotiationProtocol.with(ssl_p, hybrid_p)
+    let hybrid_and_ex = pdu.NegotiationProtocol.with(hybrid_p, hybrid_ex_p)
+
+    assert (try validate_selected_protocol(ssl_p, ssl_p)).is_ok()
+    assert (try validate_selected_protocol(hybrid_p, hybrid_p)).is_ok()
+    assert (try validate_selected_protocol(ssl_or_hybrid, hybrid_p)).is_ok()
+    assert (try validate_selected_protocol(ssl_or_hybrid, ssl_p)).is_ok()
+
+    assert (try validate_selected_protocol(rdp_p, rdp_p)) is .Err(.ProtocolDowngrade { .. })
+    assert (try validate_selected_protocol(ssl_p, rdp_p)) is .Err(.ProtocolDowngrade { .. })
+    assert (try validate_selected_protocol(hybrid_p, ssl_p)) is .Err(.ProtocolDowngrade { .. })
+    assert (try validate_selected_protocol(ssl_p, hybrid_p)) is .Err(.ProtocolDowngrade { .. })
+    assert (try validate_selected_protocol(hybrid_ex_p, hybrid_ex_p)) is .Err(.UnsupportedProtocol { .. })
+    assert (try validate_selected_protocol(hybrid_and_ex, hybrid_and_ex)) is .Err(.UnsupportedProtocol { .. })
+    assert (try validate_selected_protocol(pdu.NegotiationProtocol.from_u32(0x10), pdu.NegotiationProtocol.from_u32(0x10))) is .Err(.ProtocolDowngrade { .. })
+}
+
+test "session options layout, scale, vc chunk clamping, and domain parsing" {
+    assert resolve_keyboard_layout(0) == 0x0409
+    assert resolve_keyboard_layout(0x0415) == 0x0415
+
+    assert resolve_scale(0, 0) == (100u32, 100u32)
+    assert resolve_scale(99, 140) == (100u32, 100u32)
+    assert resolve_scale(501, 140) == (100u32, 100u32)
+    assert resolve_scale(150, 140) == (150u32, 140u32)
+    assert resolve_scale(200, 180) == (200u32, 180u32)
+    assert resolve_scale(150, 125) == (150u32, 100u32)
+
+    assert clamp_vc_chunk_size(0) == CHANNEL_CHUNK_LENGTH
+    assert clamp_vc_chunk_size(800) == CHANNEL_CHUNK_LENGTH
+    assert clamp_vc_chunk_size(1600) == 1600
+    assert clamp_vc_chunk_size(8192) == 8192
+    assert clamp_vc_chunk_size(65535) == pdu.MAX_VC_CHUNK_SIZE.to_u64()
+
+    let (d1, u1) = parse_domain_user("MYDOM", "alice")
+    assert d1 == "MYDOM" && u1 == "alice"
+    let (d2, u2) = parse_domain_user("MYDOM", "OTHER\\bob")
+    assert d2 == "OTHER" && u2 == "bob"
+    let (d3, u3) = parse_domain_user("MYDOM", "bob@example.com")
+    assert d3 == "" && u3 == "bob@example.com"
+}
+
+test "nla_error maps all NTSTATUS and HRESULT codes" {
+    let bad_cred_codes: [u32; 4] = [0xC000006D, 0x8009030C, 0xC000006A, 0xC0000064]
+    for code in bad_cred_codes {
+        assert nla_error(code).message().contains("incorrect")
+    }
+    assert nla_error(0xC000006E).message().contains("account restrictions")
+    assert nla_error(0xC000006F).message().contains("time of day")
+    assert nla_error(0xC0000070).message().contains("from this computer")
+    assert nla_error(0xC0000071).message().contains("password has expired")
+    assert nla_error(0xC0000224).message().contains("password must be changed")
+    assert nla_error(0xC0000072).message().contains("account is disabled")
+    assert nla_error(0xC0000193).message().contains("account has expired")
+    assert nla_error(0xC0000234).message().contains("locked out")
+    assert nla_error(0xC000015B).message().contains("Remote Desktop")
+    assert nla_error(0xC0000413).message().contains("authentication firewall")
+    assert nla_error(0xDEADBEEF).message().contains("0xDEADBEEF")
+}

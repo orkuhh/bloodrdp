@@ -1,0 +1,265 @@
+namespace pdu
+
+/// Basic Security Header flag for Client Info PDU (`SEC_INFO_PKT`).
+pub const SEC_INFO_PKT: u16 = 0x0040
+
+// Client Info PDU flags (`INFO_*`, MS-RDPBCGR 2.2.1.11.1.1).
+pub const INFO_FLAG_MOUSE: u32 = 0x00000001
+pub const INFO_FLAG_DISABLE_CTRL_ALT_DEL: u32 = 0x00000002
+pub const INFO_FLAG_AUTOLOGON: u32 = 0x00000008
+pub const INFO_FLAG_UNICODE: u32 = 0x00000010
+pub const INFO_FLAG_MAXIMIZE_SHELL: u32 = 0x00000020
+pub const INFO_FLAG_LOGON_NOTIFY: u32 = 0x00000040
+pub const INFO_FLAG_COMPRESSION: u32 = 0x00000080
+pub const INFO_FLAG_ENABLE_WINDOWS_KEY: u32 = 0x00000100
+pub const INFO_FLAG_REMOTE_CONSOLE_AUDIO: u32 = 0x00002000
+pub const INFO_FLAG_FORCE_ENCRYPTED_CS_PDU: u32 = 0x00004000
+pub const INFO_FLAG_RAIL: u32 = 0x00008000
+pub const INFO_FLAG_LOGON_ERRORS: u32 = 0x00010000
+pub const INFO_FLAG_MOUSE_HAS_WHEEL: u32 = 0x00020000
+pub const INFO_FLAG_PASSWORD_IS_SC_PIN: u32 = 0x00040000
+pub const INFO_FLAG_NO_AUDIO_PLAYBACK: u32 = 0x00080000
+pub const INFO_FLAG_USING_SAVED_CREDS: u32 = 0x00100000
+pub const INFO_FLAG_AUDIO_CAPTURE: u32 = 0x00200000
+pub const INFO_FLAG_VIDEO_DISABLE: u32 = 0x00400000
+pub const INFO_FLAG_HIDEF_RAIL_SUPPORTED: u32 = 0x02000000
+
+// Client Info compression type constants (MS-RDPBCGR 2.2.1.11.1.1).
+pub const COMPRESSION_TYPE_MASK: u32 = 0x00001E00
+pub const COMPRESSION_TYPE_8K: u32 = 0x0
+pub const COMPRESSION_TYPE_64K: u32 = 0x1
+pub const COMPRESSION_TYPE_RDP6: u32 = 0x2
+pub const COMPRESSION_TYPE_RDP61: u32 = 0x3
+
+// Extended Info performance flags (`PERF_*`, MS-RDPBCGR 2.2.1.11.1.1.1).
+pub const PERF_DISABLE_WALLPAPER: u32 = 0x00000001
+pub const PERF_DISABLE_FULLWINDOWDRAG: u32 = 0x00000002
+pub const PERF_DISABLE_MENUANIMATIONS: u32 = 0x00000004
+pub const PERF_DISABLE_THEMING: u32 = 0x00000008
+pub const PERF_DISABLE_CURSOR_SHADOW: u32 = 0x00000020
+pub const PERF_DISABLE_CURSORSETTINGS: u32 = 0x00000040
+pub const PERF_ENABLE_FONT_SMOOTHING: u32 = 0x00000080
+pub const PERF_ENABLE_DESKTOP_COMPOSITION: u32 = 0x00000100
+
+/// Windows `SYSTEMTIME` structure (MS-RDPBCGR 2.2.1.11.1.1.1).
+@derive(Copy, Eq, Show)
+pub struct SystemTime {
+    pub year: u16 = 0
+    pub month: u16 = 0
+    pub day_of_week: u16 = 0
+    pub day: u16 = 0
+    pub hour: u16 = 0
+    pub minute: u16 = 0
+    pub second: u16 = 0
+    pub milliseconds: u16 = 0
+}
+
+pub fn SystemTime.serialize_into(t: SystemTime, mut out: std.bytes.Bytes) {
+    out.push_u16_le(t.year)
+    out.push_u16_le(t.month)
+    out.push_u16_le(t.day_of_week)
+    out.push_u16_le(t.day)
+    out.push_u16_le(t.hour)
+    out.push_u16_le(t.minute)
+    out.push_u16_le(t.second)
+    out.push_u16_le(t.milliseconds)
+}
+
+pub fn SystemTime.serialize(t: SystemTime) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    t.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Client time zone information (`TS_TIME_ZONE_INFORMATION`, 172 bytes).
+@derive(Eq, Show)
+pub struct TimeZoneInformation {
+    pub bias: u32 = 0
+    pub standard_name: [u8; 64] = [0; 64]
+    pub standard_date: SystemTime = SystemTime {}
+    pub standard_bias: u32 = 0
+    pub daylight_name: [u8; 64] = [0; 64]
+    pub daylight_date: SystemTime = SystemTime {}
+    pub daylight_bias: u32 = 0
+}
+
+pub fn TimeZoneInformation.serialize_into(tz: TimeZoneInformation, mut out: std.bytes.Bytes) {
+    out.push_u32_le(tz.bias)
+    out.push_bytes(tz.standard_name)
+    tz.standard_date.serialize_into(mut out)
+    out.push_u32_le(tz.standard_bias)
+    out.push_bytes(tz.daylight_name)
+    tz.daylight_date.serialize_into(mut out)
+    out.push_u32_le(tz.daylight_bias)
+}
+
+pub fn TimeZoneInformation.serialize(tz: TimeZoneInformation) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(172)
+    tz.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Address family values in `TS_EXTENDED_INFO_PACKET`.
+@derive(Copy, Eq, Show)
+pub enum AddressFamily {
+    /// `AF_INET` (`0x0002`).
+    Inet
+    /// `AF_INET6` (`0x0017`).
+    Inet6
+    /// Unknown address family code.
+    Unknown(u16)
+}
+
+pub fn AddressFamily.to_u16(f: AddressFamily) -> u16 {
+    match f {
+        .Inet => 0x0002,
+        .Inet6 => 0x0017,
+        .Unknown(v) => v,
+    }
+}
+
+pub fn AddressFamily.from_u16(v: u16) -> AddressFamily {
+    match v {
+        0x0002 => .Inet,
+        0x0017 => .Inet6,
+        _ => .Unknown(v),
+    }
+}
+
+/// Extended client info packet (`TS_EXTENDED_INFO_PACKET`, MS-RDPBCGR 2.2.1.11.1.1.1).
+@derive(Copy, Eq, Show)
+pub struct ExtraInfo {
+    pub performance_flags: u32 = 0
+}
+
+pub fn ExtraInfo.serialize_into(p: ExtraInfo, mut out: std.bytes.Bytes) {
+    out.push_u16_le(AddressFamily.to_u16(.Inet)) // ClientAddressFamily = AF_INET
+    out.push_u16_le(2)                           // cbClientAddress
+    out.push_u16_le(0)                           // ClientAddress (UTF-16LE null)
+    out.push_u16_le(2)                           // cbClientDir
+    out.push_u16_le(0)                           // ClientDir (UTF-16LE null)
+    for _ in 0..172 {
+        out.push_byte(0)                         // ClientTimeZone
+    }
+    out.push_u32_le(0)                           // ClientSessionId
+    out.push_u32_le(p.performance_flags)
+}
+
+pub fn ExtraInfo.serialize(p: ExtraInfo) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(190)
+    p.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes an info string as null-terminated UTF-16LE, returning `(bytes, byte_len_without_nul)`.
+/// Matches Go's `encodeInfoString`: trims ASCII spaces only when `trim` is true (preserving
+/// password spaces) and caps the non-null payload to `0xFFFE` bytes without splitting surrogates.
+priv fn encode_info_string(s: str, trim: bool) -> (Vec<u8>, u16) {
+    if s.len() == 0 {
+        let empty: Vec<u8> = [0x00, 0x00]
+        return (empty, 0)
+    }
+    let start: u64 = 0
+    let end: u64 = s.len()
+    if trim {
+        while start < end && s.byte(start) == ' ' {
+            start += 1
+        }
+        while end > start && s.byte(end - 1) == ' ' {
+            end -= 1
+        }
+    }
+    if start == end {
+        let empty: Vec<u8> = [0x00, 0x00]
+        return (empty, 0)
+    }
+    let trimmed: view str = s[start..end]
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() * 2 + 2)
+    wire.encode_utf16_le_into(trimmed, mut out)
+    let cb = out.len()
+    if cb > 0xFFFE {
+        cb = 0xFFFE
+        let hi_check = std.bytes.load_u16_le(out.view_of(), cb - 2)
+        if hi_check >= 0xD800 && hi_check <= 0xDBFF {
+            cb -= 2
+        }
+        out.truncate(cb)
+    }
+    out.push_u16_le(0)
+    (std.bytes.Bytes.into_vec(move out), cb.to_u16())
+}
+
+/// Client info packet body (`TS_INFO_PACKET`, MS-RDPBCGR 2.2.1.11.1.1).
+@derive(Eq, Show)
+pub struct InfoPacket {
+    pub code_page: u32 = 0
+    pub flags: u32 = 0
+    pub domain: str = ""
+    pub username: str = ""
+    pub password: str = ""
+    pub alternate_shell: str = ""
+    pub working_dir: str = ""
+    pub extra_info: ExtraInfo = ExtraInfo {}
+}
+
+pub fn InfoPacket.serialize(p: InfoPacket) -> Vec<u8> {
+    let (domain, cb_domain) = encode_info_string(p.domain, true)
+    let (username, cb_user) = encode_info_string(p.username, true)
+    let (password, cb_pass) = encode_info_string(p.password, false)
+    let (alt_shell, cb_shell) = encode_info_string(p.alternate_shell, true)
+    let (work_dir, cb_work) = encode_info_string(p.working_dir, true)
+
+    let cap = 18 + domain.len() + username.len() + password.len() + alt_shell.len() + work_dir.len() + 190
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_u32_le(p.code_page)
+    out.push_u32_le(p.flags)
+    out.push_u16_le(cb_domain)
+    out.push_u16_le(cb_user)
+    out.push_u16_le(cb_pass)
+    out.push_u16_le(cb_shell)
+    out.push_u16_le(cb_work)
+    out.push_bytes(domain)
+    out.push_bytes(username)
+    out.push_bytes(password)
+    out.push_bytes(alt_shell)
+    out.push_bytes(work_dir)
+    p.extra_info.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Client Info PDU wrapping `InfoPacket` (MS-RDPBCGR 2.2.1.11.1).
+@derive(Eq, Show)
+pub struct ClientInfoPDU {
+    pub info_packet: InfoPacket
+}
+
+/// Creates a `ClientInfoPDU` with standard default flags (`INFO_AUTOLOGON`, `INFO_UNICODE`, etc.).
+pub fn ClientInfoPDU.new(domain: str, username: str, password: str) -> ClientInfoPDU {
+    let flags = INFO_FLAG_MOUSE
+        | INFO_FLAG_UNICODE
+        | INFO_FLAG_DISABLE_CTRL_ALT_DEL
+        | INFO_FLAG_ENABLE_WINDOWS_KEY
+        | INFO_FLAG_LOGON_ERRORS
+        | INFO_FLAG_MAXIMIZE_SHELL
+        | INFO_FLAG_MOUSE_HAS_WHEEL
+        | INFO_FLAG_AUTOLOGON
+    ClientInfoPDU {
+        info_packet: InfoPacket {
+            code_page: 0x0409,
+            flags,
+            domain: domain.clone(),
+            username: username.clone(),
+            password: password.clone(),
+            alternate_shell: "",
+            working_dir: "",
+            extra_info: ExtraInfo { performance_flags: 0 },
+        },
+    }
+}
+
+/// Serializes the `ClientInfoPDU`, always prepending the `SEC_INFO_PKT` basic security header
+/// for XRDP/FreeRDP compatibility.
+pub fn ClientInfoPDU.serialize(pdu: ClientInfoPDU, _use_enhanced_security: bool) -> Vec<u8> {
+    let info_data = pdu.info_packet.serialize()
+    wire.wrap_security_flag(SEC_INFO_PKT, info_data)
+}

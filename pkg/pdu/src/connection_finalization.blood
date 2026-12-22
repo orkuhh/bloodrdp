@@ -1,0 +1,173 @@
+namespace pdu
+
+/// Default MCS channel ID for the server (IO Channel).
+pub const SERVER_CHANNEL_ID: u16 = 1002
+
+/// Synchronization message type (MS-RDPBCGR 2.2.1.14).
+@derive(Copy, Eq, Show)
+pub enum MessageType {
+    Sync
+    Unknown(u16)
+}
+
+pub fn MessageType.to_u16(t: MessageType) -> u16 {
+    match t {
+        .Sync => 1,
+        .Unknown(v) => v,
+    }
+}
+
+pub fn MessageType.from_u16(v: u16) -> MessageType {
+    match v {
+        1 => .Sync,
+        _ => .Unknown(v),
+    }
+}
+
+/// `TS_SYNCHRONIZE_PDU` (MS-RDPBCGR 2.2.1.14).
+@derive(Copy, Eq, Show)
+pub struct SynchronizePDUData {
+    pub message_type: MessageType = .Sync
+    pub target_user: u16 = SERVER_CHANNEL_ID
+}
+
+pub fn SynchronizePDUData.serialize_into(p: SynchronizePDUData, mut out: std.bytes.Bytes) {
+    out.push_u16_le(p.message_type.to_u16())
+    out.push_u16_le(p.target_user)
+}
+
+pub fn SynchronizePDUData.serialize(p: SynchronizePDUData) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    p.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn SynchronizePDUData.deserialize(data: [u8]) -> (SynchronizePDUData, u64) fails { Error } {
+    check_remaining(data, 0, 4, "SynchronizePDUData")?
+    let p = SynchronizePDUData {
+        message_type: MessageType.from_u16(std.bytes.load_u16_le(data, 0)),
+        target_user: std.bytes.load_u16_le(data, 2),
+    }
+    (p, 4)
+}
+
+/// Builds a Client Synchronize `DataPDU` (MS-RDPBCGR 2.2.1.14).
+pub fn new_synchronize_pdu(share_id: u32, user_id: u16) -> DataPDU {
+    DataPDU {
+        share_data_header: ShareDataHeader.new(share_id, user_id, .Data, .Synchronize),
+        payload: .Some(.Synchronize(SynchronizePDUData {})),
+    }
+}
+
+/// Action field in a Control PDU (MS-RDPBCGR 2.2.1.15).
+@derive(Copy, Eq, Show)
+pub enum ControlAction {
+    RequestControl
+    GrantedControl
+    Detach
+    Cooperate
+    Unknown(u16)
+}
+
+pub fn ControlAction.to_u16(a: ControlAction) -> u16 {
+    match a {
+        .RequestControl => 0x0001,
+        .GrantedControl => 0x0002,
+        .Detach => 0x0003,
+        .Cooperate => 0x0004,
+        .Unknown(v) => v,
+    }
+}
+
+pub fn ControlAction.from_u16(v: u16) -> ControlAction {
+    match v {
+        0x0001 => .RequestControl,
+        0x0002 => .GrantedControl,
+        0x0003 => .Detach,
+        0x0004 => .Cooperate,
+        _ => .Unknown(v),
+    }
+}
+
+/// `TS_CONTROL_PDU` (MS-RDPBCGR 2.2.1.15).
+@derive(Copy, Eq, Show)
+pub struct ControlPDUData {
+    pub action: ControlAction = .Cooperate
+    pub grant_id: u16 = 0
+    pub control_id: u32 = 0
+}
+
+pub fn ControlPDUData.serialize_into(p: ControlPDUData, mut out: std.bytes.Bytes) {
+    out.push_u16_le(p.action.to_u16())
+    out.push_u16_le(p.grant_id)
+    out.push_u32_le(p.control_id)
+}
+
+pub fn ControlPDUData.serialize(p: ControlPDUData) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    p.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn ControlPDUData.deserialize(data: [u8]) -> (ControlPDUData, u64) fails { Error } {
+    check_remaining(data, 0, 8, "ControlPDUData")?
+    let p = ControlPDUData {
+        action: ControlAction.from_u16(std.bytes.load_u16_le(data, 0)),
+        grant_id: std.bytes.load_u16_le(data, 2),
+        control_id: std.bytes.load_u32_le(data, 4),
+    }
+    (p, 8)
+}
+
+/// Builds a Client Control `DataPDU` (MS-RDPBCGR 2.2.1.15).
+pub fn new_control_pdu(share_id: u32, user_id: u16, action: ControlAction) -> DataPDU {
+    DataPDU {
+        share_data_header: ShareDataHeader.new(share_id, user_id, .Data, .Control),
+        payload: .Some(.Control(ControlPDUData { action, grant_id: 0, control_id: 0 })),
+    }
+}
+
+/// `TS_FONT_LIST_PDU` (MS-RDPBCGR 2.2.1.18).
+@derive(Copy, Eq, Show)
+pub struct FontListPDUData {}
+
+pub fn FontListPDUData.serialize_into(_p: FontListPDUData, mut out: std.bytes.Bytes) {
+    out.push_u16_le(0x0000) // numberFonts
+    out.push_u16_le(0x0000) // totalNumFonts
+    out.push_u16_le(0x0003) // listFlags = FONTLIST_FIRST | FONTLIST_LAST
+    out.push_u16_le(0x0032) // entrySize
+}
+
+pub fn FontListPDUData.serialize(p: FontListPDUData) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    p.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a Client Font List `DataPDU` (MS-RDPBCGR 2.2.1.18).
+pub fn new_font_list_pdu(share_id: u32, user_id: u16) -> DataPDU {
+    DataPDU {
+        share_data_header: ShareDataHeader.new(share_id, user_id, .Data, .FontList),
+        payload: .Some(.FontList(FontListPDUData {})),
+    }
+}
+
+/// `TS_FONT_MAP_PDU` (MS-RDPBCGR 2.2.1.22).
+@derive(Copy, Eq, Show)
+pub struct FontMapPDUData {
+    pub number_entries: u16 = 0
+    pub total_num_entries: u16 = 0
+    pub map_flags: u16 = 0
+    pub entry_size: u16 = 0
+}
+
+pub fn FontMapPDUData.deserialize(data: [u8]) -> (FontMapPDUData, u64) fails { Error } {
+    check_remaining(data, 0, 8, "FontMapPDUData")?
+    let p = FontMapPDUData {
+        number_entries: std.bytes.load_u16_le(data, 0),
+        total_num_entries: std.bytes.load_u16_le(data, 2),
+        map_flags: std.bytes.load_u16_le(data, 4),
+        entry_size: std.bytes.load_u16_le(data, 6),
+    }
+    (p, 8)
+}

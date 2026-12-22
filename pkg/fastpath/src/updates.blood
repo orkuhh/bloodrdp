@@ -1,0 +1,490 @@
+namespace fastpath
+
+/// Fast-Path update code (MS-RDPBCGR 2.2.9.1.2.1).
+@derive(Copy, Eq, Show)
+pub enum UpdateCode {
+    Orders
+    Bitmap
+    Palette
+    Synchronize
+    SurfaceCommands
+    PtrNull
+    PtrDefault
+    PtrPosition
+    PtrColor
+    PtrCached
+    PtrNew
+    PtrLarge
+    Unknown(u8)
+}
+
+pub fn UpdateCode.to_u8(c: UpdateCode) -> u8 {
+    match c {
+        .Orders => 0x0,
+        .Bitmap => 0x1,
+        .Palette => 0x2,
+        .Synchronize => 0x3,
+        .SurfaceCommands => 0x4,
+        .PtrNull => 0x5,
+        .PtrDefault => 0x6,
+        .PtrPosition => 0x8,
+        .PtrColor => 0x9,
+        .PtrCached => 0xA,
+        .PtrNew => 0xB,
+        .PtrLarge => 0xC,
+        .Unknown(v) => v,
+    }
+}
+
+pub fn UpdateCode.from_u8(v: u8) -> UpdateCode {
+    match v {
+        0x0 => .Orders,
+        0x1 => .Bitmap,
+        0x2 => .Palette,
+        0x3 => .Synchronize,
+        0x4 => .SurfaceCommands,
+        0x5 => .PtrNull,
+        0x6 => .PtrDefault,
+        0x8 => .PtrPosition,
+        0x9 => .PtrColor,
+        0xA => .PtrCached,
+        0xB => .PtrNew,
+        0xC => .PtrLarge,
+        _ => .Unknown(v),
+    }
+}
+
+// Fast-Path update fragmentation values (MS-RDPBCGR 2.2.9.1.2.1).
+pub const FRAGMENT_SINGLE: u8 = 0x0
+pub const FRAGMENT_LAST: u8 = 0x1
+pub const FRAGMENT_FIRST: u8 = 0x2
+pub const FRAGMENT_NEXT: u8 = 0x3
+
+/// `FASTPATH_OUTPUT_COMPRESSION_USED` (MS-RDPBCGR 2.2.9.1.2.1).
+pub const COMPRESSION_USED: u8 = 0x2
+
+// Bitmap data flags (MS-RDPBCGR 2.2.9.1.1.3.1.2.2).
+pub const BITMAP_FLAG_COMPRESSED: u16 = 0x0001
+pub const BITMAP_FLAG_NO_COMPRESSION_HDR: u16 = 0x0400
+
+pub const UPDATE_TYPE_BITMAP: u16 = 0x0001
+pub const UPDATE_TYPE_PALETTE: u16 = 0x0000
+
+/// Decoded header fields of a `TS_FP_UPDATE` structure.
+@derive(Copy, Eq, Show)
+pub struct UpdateHeader {
+    pub code: UpdateCode = .Orders
+    pub fragmentation: u8 = 0
+    pub compression: u8 = 0
+    pub compression_flags: u8 = 0
+}
+
+priv fn slice_to_vec(src: [u8], start: u64, end: u64) -> Vec<u8> {
+    let len = end - start
+    let out = std.bytes.Bytes.with_capacity(len)
+    if len > 0 {
+        out.push_bytes(src[start..end])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Zero-copy `TS_FP_UPDATE` framing: returns `(header, payload_start, payload_end, next_off)`.
+pub fn next_update_range(stream: [u8]) -> (UpdateHeader, u64, u64, u64) fails { Error } {
+    if stream.len() < 3 {
+        fail Error.Malformed { msg: "fastpath: update too short: ${stream.len()} bytes" }
+    }
+    let b = stream[0]
+    let code = UpdateCode.from_u8(b & 0x0F)
+    let fragmentation = (b >> 4) & 0x03
+    let compression = (b >> 6) & 0x03
+    let compression_flags: u8 = 0
+    let off: u64 = 1
+    if (compression & COMPRESSION_USED) != 0 {
+        if stream.len() < 4 {
+            fail Error.Malformed { msg: "fastpath: compressed update too short: ${stream.len()} bytes" }
+        }
+        compression_flags = stream[1]
+        off = 2
+    }
+    let size = std.bytes.load_u16_le(stream, off).to_u64()
+    off += 2
+    let rem = stream.len() - off
+    if size > rem {
+        fail Error.Malformed {
+            msg: "fastpath: update size $size exceeds remaining $rem bytes",
+        }
+    }
+    let hdr = UpdateHeader { code, fragmentation, compression, compression_flags }
+    (hdr, off, off + size, off + size)
+}
+
+/// Zero-copy span descriptor for a `TS_BITMAP_DATA` rectangle inside a payload slice.
+@derive(Copy, Eq, Show)
+pub struct BitmapRectSpan {
+    pub dest_left: u16 = 0
+    pub dest_top: u16 = 0
+    pub dest_right: u16 = 0
+    pub dest_bottom: u16 = 0
+    pub width: u16 = 0
+    pub height: u16 = 0
+    pub bits_per_pixel: u16 = 0
+    pub flags: u16 = 0
+    pub data_start: u64 = 0
+    pub data_end: u64 = 0
+}
+
+/// Owned `TS_BITMAP_DATA` rectangle (MS-RDPBCGR 2.2.9.1.1.3.1.2.2).
+@derive(Eq, Show)
+pub struct BitmapRect {
+    pub dest_left: u16 = 0
+    pub dest_top: u16 = 0
+    pub dest_right: u16 = 0
+    pub dest_bottom: u16 = 0
+    pub width: u16 = 0
+    pub height: u16 = 0
+    pub bits_per_pixel: u16 = 0
+    pub flags: u16 = 0
+    pub data: Vec<u8> = []
+}
+
+/// Parsed bitmap update payload (`TS_UPDATE_BITMAP_DATA`).
+@derive(Eq, Show)
+pub struct BitmapUpdateData {
+    pub rects: Vec<BitmapRect> = []
+}
+
+/// Zero-copy parser for `TS_UPDATE_BITMAP_DATA` returning byte ranges into `payload`.
+pub fn parse_bitmap_update_spans(payload: [u8]) -> Vec<BitmapRectSpan> fails { Error } {
+    if payload.len() < 4 {
+        fail Error.Malformed { msg: "fastpath: bitmap update too short: ${payload.len()} bytes" }
+    }
+    let update_type = std.bytes.load_u16_le(payload, 0)
+    if update_type != UPDATE_TYPE_BITMAP {
+        fail Error.Malformed { msg: "fastpath: unexpected bitmap updateType $update_type" }
+    }
+    let count = std.bytes.load_u16_le(payload, 2).to_u64()
+    let off: u64 = 4
+    if count > (payload.len() - off) / 18 {
+        fail Error.Malformed {
+            msg: "fastpath: bitmap rectangle count $count exceeds ${payload.len() - off} bytes",
+        }
+    }
+    let spans: Vec<BitmapRectSpan> = Vec.with_capacity(count)
+    for i in 0..count {
+        if payload.len() - off < 18 {
+            fail Error.Malformed { msg: "fastpath: bitmap rectangle $i header truncated" }
+        }
+        let bmp_len = std.bytes.load_u16_le(payload, off + 16).to_u64()
+        let data_start = off + 18
+        let rem = payload.len() - data_start
+        if bmp_len > rem {
+            fail Error.Malformed {
+                msg: "fastpath: bitmap rectangle $i data length $bmp_len exceeds remaining $rem bytes",
+            }
+        }
+        let data_end = data_start + bmp_len
+        spans.push(BitmapRectSpan {
+            dest_left: std.bytes.load_u16_le(payload, off),
+            dest_top: std.bytes.load_u16_le(payload, off + 2),
+            dest_right: std.bytes.load_u16_le(payload, off + 4),
+            dest_bottom: std.bytes.load_u16_le(payload, off + 6),
+            width: std.bytes.load_u16_le(payload, off + 8),
+            height: std.bytes.load_u16_le(payload, off + 10),
+            bits_per_pixel: std.bytes.load_u16_le(payload, off + 12),
+            flags: std.bytes.load_u16_le(payload, off + 14),
+            data_start,
+            data_end,
+        })
+        off = data_end
+    }
+    spans
+}
+
+/// Parses a `TS_UPDATE_BITMAP_DATA` payload into owned `BitmapRect` entries.
+pub fn parse_bitmap_update(payload: [u8]) -> Vec<BitmapRect> fails { Error } {
+    let spans = parse_bitmap_update_spans(payload)?
+    let rects: Vec<BitmapRect> = Vec.with_capacity(spans.len())
+    for s in spans {
+        rects.push(BitmapRect {
+            dest_left: s.dest_left,
+            dest_top: s.dest_top,
+            dest_right: s.dest_right,
+            dest_bottom: s.dest_bottom,
+            width: s.width,
+            height: s.height,
+            bits_per_pixel: s.bits_per_pixel,
+            flags: s.flags,
+            data: slice_to_vec(payload, s.data_start, s.data_end),
+        })
+    }
+    rects
+}
+
+/// Single RGB entry in `TS_UPDATE_PALETTE_DATA`.
+@derive(Copy, Eq, Show)
+pub struct PaletteEntry {
+    pub red: u8 = 0
+    pub green: u8 = 0
+    pub blue: u8 = 0
+}
+
+/// Parsed palette update payload (`TS_UPDATE_PALETTE_DATA`, MS-RDPBCGR 2.2.9.1.1.3.1.1.2).
+@derive(Eq, Show)
+pub struct PaletteUpdateData {
+    pub entries: Vec<PaletteEntry> = []
+}
+
+/// Parses a `TS_UPDATE_PALETTE_DATA` payload.
+pub fn parse_palette_update(payload: [u8]) -> PaletteUpdateData fails { Error } {
+    if payload.len() < 8 {
+        fail Error.Malformed { msg: "fastpath: palette update too short: ${payload.len()} bytes" }
+    }
+    let update_type = std.bytes.load_u16_le(payload, 0)
+    if update_type != UPDATE_TYPE_PALETTE {
+        fail Error.Malformed { msg: "fastpath: unexpected palette updateType $update_type" }
+    }
+    let num_colors = std.bytes.load_u32_le(payload, 4).to_u64()
+    let rem = payload.len() - 8
+    if num_colors > rem / 3 {
+        fail Error.Malformed {
+            msg: "fastpath: palette color count $num_colors exceeds $rem bytes",
+        }
+    }
+    let entries: Vec<PaletteEntry> = Vec.with_capacity(num_colors)
+    let off: u64 = 8
+    for _ in 0..num_colors {
+        entries.push(PaletteEntry {
+            red: payload[off],
+            green: payload[off + 1],
+            blue: payload[off + 2],
+        })
+        off += 3
+    }
+    PaletteUpdateData { entries }
+}
+
+/// `TS_POINTERPOSATTRIBUTE` (MS-RDPBCGR 2.2.9.1.2.1.6).
+@derive(Copy, Eq, Show)
+pub struct PointerPosition {
+    pub x: u16 = 0
+    pub y: u16 = 0
+}
+
+/// Parses a Fast-Path pointer position update payload.
+pub fn parse_pointer_position(payload: [u8]) -> PointerPosition fails { Error } {
+    if payload.len() < 4 {
+        fail Error.Malformed { msg: "fastpath: pointer position too short: ${payload.len()} bytes" }
+    }
+    PointerPosition {
+        x: std.bytes.load_u16_le(payload, 0),
+        y: std.bytes.load_u16_le(payload, 2),
+    }
+}
+
+/// Zero-copy span descriptor for `TS_COLORPOINTERATTRIBUTE`.
+@derive(Copy, Eq, Show)
+pub struct ColorPointerSpan {
+    pub cache_index: u16 = 0
+    pub hot_spot_x: u16 = 0
+    pub hot_spot_y: u16 = 0
+    pub width: u16 = 0
+    pub height: u16 = 0
+    pub xor_start: u64 = 0
+    pub xor_end: u64 = 0
+    pub and_start: u64 = 0
+    pub and_end: u64 = 0
+}
+
+/// Owned `TS_COLORPOINTERATTRIBUTE` (MS-RDPBCGR 2.2.9.1.2.1.7 / 2.2.9.1.1.4.4).
+@derive(Eq, Show)
+pub struct ColorPointer {
+    pub cache_index: u16 = 0
+    pub hot_spot_x: u16 = 0
+    pub hot_spot_y: u16 = 0
+    pub width: u16 = 0
+    pub height: u16 = 0
+    pub xor_mask: Vec<u8> = []
+    pub and_mask: Vec<u8> = []
+}
+
+/// Zero-copy parser for `TS_COLORPOINTERATTRIBUTE`.
+pub fn parse_pointer_color_span(payload: [u8]) -> ColorPointerSpan fails { Error } {
+    if payload.len() < 14 {
+        fail Error.Malformed { msg: "fastpath: color pointer too short: ${payload.len()} bytes" }
+    }
+    let len_and = std.bytes.load_u16_le(payload, 10).to_u64()
+    let len_xor = std.bytes.load_u16_le(payload, 12).to_u64()
+    let rem = payload.len() - 14
+    if len_xor > rem || len_and > rem - len_xor {
+        fail Error.Malformed {
+            msg: "fastpath: color pointer masks ($len_xor+$len_and) exceed $rem bytes",
+        }
+    }
+    let xor_end = 14 + len_xor
+    ColorPointerSpan {
+        cache_index: std.bytes.load_u16_le(payload, 0),
+        hot_spot_x: std.bytes.load_u16_le(payload, 2),
+        hot_spot_y: std.bytes.load_u16_le(payload, 4),
+        width: std.bytes.load_u16_le(payload, 6),
+        height: std.bytes.load_u16_le(payload, 8),
+        xor_start: 14,
+        xor_end,
+        and_start: xor_end,
+        and_end: xor_end + len_and,
+    }
+}
+
+/// Parses a `TS_COLORPOINTERATTRIBUTE` payload into owned masks.
+pub fn parse_pointer_color(payload: [u8]) -> ColorPointer fails { Error } {
+    let s = parse_pointer_color_span(payload)?
+    ColorPointer {
+        cache_index: s.cache_index,
+        hot_spot_x: s.hot_spot_x,
+        hot_spot_y: s.hot_spot_y,
+        width: s.width,
+        height: s.height,
+        xor_mask: slice_to_vec(payload, s.xor_start, s.xor_end),
+        and_mask: slice_to_vec(payload, s.and_start, s.and_end),
+    }
+}
+
+/// `TS_POINTERATTRIBUTE` (MS-RDPBCGR 2.2.9.1.2.1.8 / 2.2.9.1.1.4.5).
+@derive(Eq, Show)
+pub struct NewPointer {
+    pub xor_bpp: u16 = 0
+    pub color: ColorPointer = ColorPointer {}
+}
+
+/// Parses a `TS_POINTERATTRIBUTE` payload.
+pub fn parse_pointer_new(payload: [u8]) -> NewPointer fails { Error } {
+    if payload.len() < 16 {
+        fail Error.Malformed { msg: "fastpath: new pointer too short: ${payload.len()} bytes" }
+    }
+    let color = parse_pointer_color(payload[2..])?
+    NewPointer {
+        xor_bpp: std.bytes.load_u16_le(payload, 0),
+        color,
+    }
+}
+
+/// Zero-copy span descriptor for `TS_FP_LARGEPOINTERATTRIBUTE`.
+@derive(Copy, Eq, Show)
+pub struct LargePointerSpan {
+    pub xor_bpp: u16 = 0
+    pub cache_index: u16 = 0
+    pub hot_spot_x: u16 = 0
+    pub hot_spot_y: u16 = 0
+    pub width: u16 = 0
+    pub height: u16 = 0
+    pub xor_start: u64 = 0
+    pub xor_end: u64 = 0
+    pub and_start: u64 = 0
+    pub and_end: u64 = 0
+}
+
+/// Owned `TS_FP_LARGEPOINTERATTRIBUTE` (MS-RDPBCGR 2.2.9.1.2.1.10).
+@derive(Eq, Show)
+pub struct LargePointer {
+    pub xor_bpp: u16 = 0
+    pub cache_index: u16 = 0
+    pub hot_spot_x: u16 = 0
+    pub hot_spot_y: u16 = 0
+    pub width: u16 = 0
+    pub height: u16 = 0
+    pub xor_mask: Vec<u8> = []
+    pub and_mask: Vec<u8> = []
+}
+
+/// Zero-copy parser for `TS_FP_LARGEPOINTERATTRIBUTE` with overflow-safe bounds checks.
+pub fn parse_pointer_large_span(payload: [u8]) -> LargePointerSpan fails { Error } {
+    if payload.len() < 20 {
+        fail Error.Malformed { msg: "fastpath: large pointer too short: ${payload.len()} bytes" }
+    }
+    let len_and = std.bytes.load_u32_le(payload, 12).to_u64()
+    let len_xor = std.bytes.load_u32_le(payload, 16).to_u64()
+    let rem = payload.len() - 20
+    if len_xor > rem || len_and > rem - len_xor {
+        fail Error.Malformed {
+            msg: "fastpath: large pointer masks ($len_xor+$len_and) exceed $rem bytes",
+        }
+    }
+    let xor_end = 20 + len_xor
+    LargePointerSpan {
+        xor_bpp: std.bytes.load_u16_le(payload, 0),
+        cache_index: std.bytes.load_u16_le(payload, 2),
+        hot_spot_x: std.bytes.load_u16_le(payload, 4),
+        hot_spot_y: std.bytes.load_u16_le(payload, 6),
+        width: std.bytes.load_u16_le(payload, 8),
+        height: std.bytes.load_u16_le(payload, 10),
+        xor_start: 20,
+        xor_end,
+        and_start: xor_end,
+        and_end: xor_end + len_and,
+    }
+}
+
+/// Parses a `TS_FP_LARGEPOINTERATTRIBUTE` payload into owned masks.
+pub fn parse_pointer_large(payload: [u8]) -> LargePointer fails { Error } {
+    let s = parse_pointer_large_span(payload)?
+    LargePointer {
+        xor_bpp: s.xor_bpp,
+        cache_index: s.cache_index,
+        hot_spot_x: s.hot_spot_x,
+        hot_spot_y: s.hot_spot_y,
+        width: s.width,
+        height: s.height,
+        xor_mask: slice_to_vec(payload, s.xor_start, s.xor_end),
+        and_mask: slice_to_vec(payload, s.and_start, s.and_end),
+    }
+}
+
+/// Parses a `TS_FP_CACHEDPOINTERATTRIBUTE` payload (MS-RDPBCGR 2.2.9.1.2.1.9).
+pub fn parse_pointer_cached(payload: [u8]) -> u16 fails { Error } {
+    if payload.len() < 2 {
+        fail Error.Malformed { msg: "fastpath: cached pointer too short: ${payload.len()} bytes" }
+    }
+    std.bytes.load_u16_le(payload, 0)
+}
+
+/// Typed representation of a decoded `TS_FP_UPDATE` record.
+@derive(Eq, Show)
+pub enum ParsedUpdate {
+    Bitmap(BitmapUpdateData)
+    Palette(PaletteUpdateData)
+    Synchronize
+    PointerPosition(PointerPosition)
+    PointerSystem { is_default: bool }
+    PointerColor(ColorPointer)
+    PointerNew(NewPointer)
+    PointerCached(u16)
+    PointerLarge(LargePointer)
+    SurfaceCommands(Vec<u8>)
+    Raw { header: UpdateHeader, data: Vec<u8> }
+}
+
+/// Parses all consecutive `TS_FP_UPDATE` records in `stream`.
+pub fn parse_updates(stream: [u8]) -> Vec<ParsedUpdate> fails { Error } {
+    let updates: Vec<ParsedUpdate> = []
+    let off: u64 = 0
+    while off < stream.len() {
+        let (hdr, p_start, p_end, next_off) = next_update_range(stream[off..])?
+        let payload = stream[(off + p_start)..(off + p_end)]
+        let item = match hdr.code {
+            .Bitmap => ParsedUpdate.Bitmap(BitmapUpdateData { rects: parse_bitmap_update(payload)? }),
+            .Palette => ParsedUpdate.Palette(parse_palette_update(payload)?),
+            .Synchronize => ParsedUpdate.Synchronize,
+            .PtrNull => ParsedUpdate.PointerSystem { is_default: false },
+            .PtrDefault => ParsedUpdate.PointerSystem { is_default: true },
+            .PtrPosition => ParsedUpdate.PointerPosition(parse_pointer_position(payload)?),
+            .PtrColor => ParsedUpdate.PointerColor(parse_pointer_color(payload)?),
+            .PtrNew => ParsedUpdate.PointerNew(parse_pointer_new(payload)?),
+            .PtrCached => ParsedUpdate.PointerCached(parse_pointer_cached(payload)?),
+            .PtrLarge => ParsedUpdate.PointerLarge(parse_pointer_large(payload)?),
+            .SurfaceCommands => ParsedUpdate.SurfaceCommands(slice_to_vec(payload, 0, payload.len())),
+            _ => ParsedUpdate.Raw { header: hdr, data: slice_to_vec(payload, 0, payload.len()) },
+        }
+        updates.push(item)
+        off += next_off
+    }
+    updates
+}

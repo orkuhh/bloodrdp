@@ -1,0 +1,585 @@
+namespace codec
+
+priv fn ctest_rng(mut s: u64) -> u64 {
+    let x = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    s = x
+    x
+}
+
+priv fn ctest_rng_n(mut s: u64, bound: u64) -> u64 {
+    (ctest_rng(mut s) >> 32) % bound
+}
+
+test "codec error, dimension validation, and security header wrappers" {
+    // Dimension validation
+    assert validate_dimensions(1, 1)? == 4
+    assert validate_dimensions(1920, 1080)? == 1920 * 1080 * 4
+    assert (try validate_dimensions(0, 10)).is_err()
+    assert (try validate_dimensions(10, 0)).is_err()
+    assert (try validate_dimensions(8193, 1)).is_err()
+    assert (try validate_dimensions(1, 8193)).is_err()
+    assert (try validate_dimensions(8192, 8192)).is_ok()
+
+    // Destination validation (including overflow-safe stride)
+    assert validate_dst(16, 8, 2, 2)? == 16
+    assert (try validate_dst(15, 8, 2, 2)).is_err()
+    assert (try validate_dst(100, 4, 2, 2)).is_err()
+    assert (try validate_dst(100, std.u64.MAX, 2, 2)).is_err()
+
+    // UTF-16LE encoding wrapper
+    let u = encode_utf16_le("Hi")
+    assert u.view_of().eq([0x48u8, 0x00, 0x69, 0x00])
+
+    // Security header wrap / unwrap
+    let wrapped = wrap_security_flag(0x1234, [0xAAu8, 0xBB])
+    assert wrapped.view_of().eq([0x34u8, 0x12, 0x00, 0x00, 0xAA, 0xBB])
+    let (flag, consumed) = unwrap_security_flag(wrapped.view_of())?
+    assert flag == 0x1234 && consumed == 4
+    assert (try unwrap_security_flag([0x01u8, 0x02, 0x03])).is_err()
+}
+
+test "RGB565 exhaustive all 65536 values and tail lengths 0..=35" {
+    let count: u64 = 65536
+    let src = std.Vec.zeroed_u8(count * 2)
+    let want = std.Vec.zeroed_u8(count * 4)
+    for pel in 0..count {
+        src[pel * 2] = pel.to_u8()
+        src[pel * 2 + 1] = (pel >> 8).to_u8()
+        let r5 = (pel & 0xF800) >> 11
+        let g6 = (pel & 0x07E0) >> 5
+        let b5 = pel & 0x001F
+        want[pel * 4] = ((r5 << 3) | (r5 >> 2)).to_u8()
+        want[pel * 4 + 1] = ((g6 << 2) | (g6 >> 4)).to_u8()
+        want[pel * 4 + 2] = ((b5 << 3) | (b5 >> 2)).to_u8()
+        want[pel * 4 + 3] = 255
+    }
+    let got = std.Vec.zeroed_u8(count * 4)
+    rgb565_to_rgba(src.view_of(), mut got.slice_mut(0, count * 4))
+    assert got.view_of().eq(want.view_of())
+
+    for n in 0u64..=35 {
+        let off = n * 17
+        let g = std.Vec.zeroed_u8(n * 4)
+        rgb565_to_rgba(src.view_of()[off * 2..(off + n) * 2], mut g.slice_mut(0, n * 4))
+        assert g.view_of().eq(want.view_of()[off * 4..(off + n) * 4])
+    }
+}
+
+test "RGB555 exhaustive all 65536 values (ignoring bit 15) and tail lengths 0..=35" {
+    let count: u64 = 65536
+    let src = std.Vec.zeroed_u8(count * 2)
+    let want = std.Vec.zeroed_u8(count * 4)
+    for pel in 0..count {
+        src[pel * 2] = pel.to_u8()
+        src[pel * 2 + 1] = (pel >> 8).to_u8()
+        let r5 = (pel & 0x7C00) >> 10
+        let g5 = (pel & 0x03E0) >> 5
+        let b5 = pel & 0x001F
+        want[pel * 4] = ((r5 << 3) | (r5 >> 2)).to_u8()
+        want[pel * 4 + 1] = ((g5 << 3) | (g5 >> 2)).to_u8()
+        want[pel * 4 + 2] = ((b5 << 3) | (b5 >> 2)).to_u8()
+        want[pel * 4 + 3] = 255
+    }
+    let got = std.Vec.zeroed_u8(count * 4)
+    rgb555_to_rgba(src.view_of(), mut got.slice_mut(0, count * 4))
+    assert got.view_of().eq(want.view_of())
+
+    for n in 0u64..=35 {
+        let off = 32750 + n * 7
+        let g = std.Vec.zeroed_u8(n * 4)
+        rgb555_to_rgba(src.view_of()[off * 2..(off + n) * 2], mut g.slice_mut(0, n * 4))
+        assert g.view_of().eq(want.view_of()[off * 4..(off + n) * 4])
+    }
+}
+
+test "BGR24, BGRA32, and Palette8 exact lengths 0..=65 and set_rgb" {
+    let seed: u64 = 99
+    let pal = Palette.default_system()
+    // Verify Windows system palette spots
+    assert pal.entries[0] == 0xFF000000
+    assert pal.entries[1] == 0xFF000080
+    assert pal.entries[9] == 0xFFF0CAA6
+    assert pal.entries[10] == 0xFF000000
+    assert pal.entries[225] == 0xFFFFFFFF
+    assert pal.entries[226] == 0xFF080808
+    assert pal.entries[245] == 0xFFE6E6E6
+    assert pal.entries[246] == 0xFFF0FBFF
+    assert pal.entries[255] == 0xFFFFFFFF
+
+    for n in 0u64..=65 {
+        let src24 = std.Vec.zeroed_u8(n * 3)
+        for i in 0..src24.len() { src24[i] = (ctest_rng(mut seed) >> 32).to_u8() }
+        let got24 = std.Vec.zeroed_u8(n * 4)
+        let want24 = std.Vec.zeroed_u8(n * 4)
+        for i in 0..n {
+            want24[i * 4] = src24[i * 3 + 2]
+            want24[i * 4 + 1] = src24[i * 3 + 1]
+            want24[i * 4 + 2] = src24[i * 3]
+            want24[i * 4 + 3] = 255
+        }
+        bgr24_to_rgba(src24.view_of(), mut got24.slice_mut(0, n * 4))
+        assert got24.view_of().eq(want24.view_of())
+
+        let src32 = std.Vec.zeroed_u8(n * 4)
+        for i in 0..src32.len() { src32[i] = (ctest_rng(mut seed) >> 32).to_u8() }
+        let got32 = std.Vec.zeroed_u8(n * 4)
+        let want32 = std.Vec.zeroed_u8(n * 4)
+        for i in 0..n {
+            want32[i * 4] = src32[i * 4 + 2]
+            want32[i * 4 + 1] = src32[i * 4 + 1]
+            want32[i * 4 + 2] = src32[i * 4]
+            want32[i * 4 + 3] = 255
+        }
+        bgra32_to_rgba(src32.view_of(), mut got32.slice_mut(0, n * 4))
+        assert got32.view_of().eq(want32.view_of())
+
+        let src8 = std.Vec.zeroed_u8(n)
+        for i in 0..n { src8[i] = (ctest_rng(mut seed) >> 32).to_u8() }
+        let got8 = std.Vec.zeroed_u8(n * 4)
+        let want8 = std.Vec.zeroed_u8(n * 4)
+        for i in 0..n {
+            let e = pal.entries[src8[i].to_u64()]
+            write_u32_le_slice(mut want8.slice_mut(0, n * 4), i * 4, e)
+        }
+        pal.to_rgba(src8.view_of(), mut got8.slice_mut(0, n * 4))
+        assert got8.view_of().eq(want8.view_of())
+    }
+
+    // set_rgb updates leading colors and clamps count at 256
+    pal.set_rgb([10u8, 20, 30, 40, 50], 2)
+    assert pal.entries[0] == (10u32 | (20u32 << 8) | (30u32 << 16) | 0xFF000000)
+    assert pal.entries[1] == 0xFF000080 // incomplete second triple untouched
+    let big = std.Vec.zeroed_u8(300 * 3)
+    for i in 0..300u64 { big[i * 3] = (i & 0xFF).to_u8() }
+    pal.set_rgb(big.view_of(), 300)
+    assert (pal.entries[255] & 0xFF) == 255
+}
+
+test "Into APIs preserve custom stride padding bytes" {
+    let w: u64 = 37
+    let h: u64 = 19
+    let dst_stride: u64 = w * 4 + 20
+    let seed: u64 = 123
+
+    let src_rgba = std.Vec.zeroed_u8(w * h * 4)
+    for i in 0..src_rgba.len() { src_rgba[i] = (ctest_rng(mut seed) >> 32).to_u8() }
+    let planar_stream = std.Vec.zeroed_u8(1 + w * h * 3)
+    planar_stream[0] = PLANAR_FLAG_NO_ALPHA
+    let off: u64 = 1
+    for c in 0..3 {
+        for i in 0..(w * h) {
+            planar_stream[off] = src_rgba[i * 4 + c]
+            off += 1
+        }
+    }
+    let want_planar = decode_planar(planar_stream.view_of(), w, h)?
+    let dst = std.Vec.zeroed_u8(h * dst_stride)
+    for i in 0..dst.len() { dst[i] = 0xA5 }
+    decode_planar_into(mut dst.slice_mut(0, h * dst_stride), dst_stride, planar_stream.view_of(), w, h, false)?
+    for y in 0..h {
+        let r_off = y * dst_stride
+        assert dst.view_of()[r_off..r_off + w * 4].eq(want_planar.view_of()[y * w * 4..(y + 1) * w * 4])
+        for x in (w * 4)..dst_stride {
+            assert dst[r_off + x] == 0xA5
+        }
+    }
+
+    let raw24 = std.Vec.zeroed_u8(w * h * 3)
+    for i in 0..raw24.len() { raw24[i] = (ctest_rng(mut seed) >> 32).to_u8() }
+    let pal = Palette.default_system()
+    let want_bmp_opt = process_bitmap(raw24.view_of(), w, h, 24, .Raw, pal)
+    let .Some(want_bmp) = want_bmp_opt else {
+        assert false
+        return
+    }
+    let dst2 = std.Vec.zeroed_u8(h * dst_stride)
+    for i in 0..dst2.len() { dst2[i] = 0xA5 }
+    let scratch = BitmapScratch.new()
+    assert process_bitmap_into(mut dst2.slice_mut(0, h * dst_stride), dst_stride, raw24.view_of(), w, h, 24, .Raw, pal, mut scratch)
+    for y in 0..h {
+        let r_off = y * dst_stride
+        assert dst2.view_of()[r_off..r_off + w * 4].eq(want_bmp.view_of()[y * w * 4..(y + 1) * w * 4])
+        for x in (w * 4)..dst_stride {
+            assert dst2[r_off + x] == 0xA5
+        }
+    }
+}
+
+test "SIMD kernels match scalar references across edge lengths and extremes" {
+    let seed: u64 = 2026
+    let widths: [u64; 13] = [0, 1, 3, 7, 15, 16, 17, 31, 32, 33, 64, 65, 1920]
+    let extremes: [u8; 6] = [0, 1, 127, 128, 254, 255]
+
+    for w in widths {
+        let n16 = w >> 4
+        let n8 = w >> 3
+        let n4 = w >> 2
+        let cw = (w + 1) >> 1
+        let y0 = std.Vec.zeroed_u8(w)
+        let y1 = std.Vec.zeroed_u8(w)
+        let co420 = std.Vec.zeroed_u8(cw)
+        let cg420 = std.Vec.zeroed_u8(cw)
+        let co444 = std.Vec.zeroed_u8(w)
+        let cg444 = std.Vec.zeroed_u8(w)
+        let rv = std.Vec.zeroed_u8(w)
+        let gv = std.Vec.zeroed_u8(w)
+        let bv = std.Vec.zeroed_u8(w)
+        for i in 0..w {
+            let pick = ctest_rng_n(mut seed, 12)
+            let val: u8 = if pick < 6 { extremes[pick] } else { (ctest_rng(mut seed) >> 32).to_u8() }
+            y0[i] = val
+            y1[i] = (ctest_rng(mut seed) >> 32).to_u8()
+            co444[i] = if pick < 6 { extremes[(pick + 2) % 6] } else { (ctest_rng(mut seed) >> 32).to_u8() }
+            cg444[i] = if pick < 6 { extremes[(pick + 4) % 6] } else { (ctest_rng(mut seed) >> 32).to_u8() }
+            rv[i] = val
+            gv[i] = (ctest_rng(mut seed) >> 32).to_u8()
+            bv[i] = (ctest_rng(mut seed) >> 32).to_u8()
+        }
+        for i in 0..cw {
+            let pick = ctest_rng_n(mut seed, 12)
+            co420[i] = if pick < 6 { extremes[pick] } else { (ctest_rng(mut seed) >> 32).to_u8() }
+            cg420[i] = if pick < 6 { extremes[(pick + 3) % 6] } else { (ctest_rng(mut seed) >> 32).to_u8() }
+        }
+
+        // Kernel 4: planar_rgb_row_opaque
+        let gr = std.Vec.zeroed_u8(w * 4)
+        let wr = std.Vec.zeroed_u8(w * 4)
+        planar_rgb_row_opaque_simd(rv.view_of(), gv.view_of(), bv.view_of(), mut gr.slice_mut(0, w * 4), n16)
+        planar_rgb_row_opaque_scalar(rv.view_of(), gv.view_of(), bv.view_of(), mut wr.slice_mut(0, w * 4), n16)
+        assert gr.view_of().eq(wr.view_of())
+
+        // Kernel 5: bgra32_to_rgba
+        let s32 = std.Vec.zeroed_u8(w * 4)
+        for i in 0..s32.len() { s32[i] = (ctest_rng(mut seed) >> 32).to_u8() }
+        let g32 = std.Vec.zeroed_u8(w * 4)
+        let w32 = std.Vec.zeroed_u8(w * 4)
+        bgra32_to_rgba_simd(s32.view_of(), mut g32.slice_mut(0, w * 4), n8)
+        bgra32_to_rgba_scalar(s32.view_of(), mut w32.slice_mut(0, w * 4), n8)
+        assert g32.view_of().eq(w32.view_of())
+
+        // Kernel 6: bgr24_to_rgba (both exact len and +4 overhang)
+        let s24 = std.Vec.zeroed_u8(w * 3)
+        for i in 0..s24.len() { s24[i] = (ctest_rng(mut seed) >> 32).to_u8() }
+        let g24 = std.Vec.zeroed_u8(w * 4)
+        let w24 = std.Vec.zeroed_u8(w * 4)
+        bgr24_to_rgba_simd(s24.view_of(), mut g24.slice_mut(0, w * 4), n4)
+        bgr24_to_rgba_scalar(s24.view_of(), mut w24.slice_mut(0, w * 4), n4)
+        assert g24.view_of().eq(w24.view_of())
+
+        // Kernel 7 & 8: rgb565 & rgb555
+        let s16 = std.Vec.zeroed_u8(w * 2)
+        for i in 0..s16.len() { s16[i] = (ctest_rng(mut seed) >> 32).to_u8() }
+        let g565 = std.Vec.zeroed_u8(w * 4)
+        let w565 = std.Vec.zeroed_u8(w * 4)
+        rgb565_to_rgba_simd(s16.view_of(), mut g565.slice_mut(0, w * 4), n16)
+        rgb565_to_rgba_scalar(s16.view_of(), mut w565.slice_mut(0, w * 4), n16)
+        assert g565.view_of().eq(w565.view_of())
+
+        let g555 = std.Vec.zeroed_u8(w * 4)
+        let w555 = std.Vec.zeroed_u8(w * 4)
+        rgb555_to_rgba_simd(s16.view_of(), mut g555.slice_mut(0, w * 4), n16)
+        rgb555_to_rgba_scalar(s16.view_of(), mut w555.slice_mut(0, w * 4), n16)
+        assert g555.view_of().eq(w555.view_of())
+
+        // Kernels 1, 2, 3: YCoCg across all shifts 0..=6 and swap_rb
+        if w <= 65 || w == 1920 {
+            for shift in 0u64..=6 {
+                let shift8 = 8 + shift
+                for swap_rb in [false, true] {
+                    let g0 = std.Vec.zeroed_u8(w * 4)
+                    let w0 = std.Vec.zeroed_u8(w * 4)
+                    y_co_cg_420_row_opaque_simd(y0.view_of(), co420.view_of(), cg420.view_of(), mut g0.slice_mut(0, w * 4), n16, shift8, swap_rb)
+                    y_co_cg_420_row_opaque_scalar(y0.view_of(), co420.view_of(), cg420.view_of(), mut w0.slice_mut(0, w * 4), n16, shift8, swap_rb)
+                    assert g0.view_of().eq(w0.view_of())
+
+                    let g2a = std.Vec.zeroed_u8(w * 4)
+                    let g2b = std.Vec.zeroed_u8(w * 4)
+                    let w2a = std.Vec.zeroed_u8(w * 4)
+                    let w2b = std.Vec.zeroed_u8(w * 4)
+                    y_co_cg_420_row2_opaque_simd(y0.view_of(), y1.view_of(), co420.view_of(), cg420.view_of(), mut g2a.slice_mut(0, w * 4), mut g2b.slice_mut(0, w * 4), n16, shift8, swap_rb)
+                    y_co_cg_420_row2_opaque_scalar(y0.view_of(), y1.view_of(), co420.view_of(), cg420.view_of(), mut w2a.slice_mut(0, w * 4), mut w2b.slice_mut(0, w * 4), n16, shift8, swap_rb)
+                    assert g2a.view_of().eq(w2a.view_of())
+                    assert g2b.view_of().eq(w2b.view_of())
+
+                    let g444 = std.Vec.zeroed_u8(w * 4)
+                    let w444 = std.Vec.zeroed_u8(w * 4)
+                    y_co_cg_444_row_opaque_simd(y0.view_of(), co444.view_of(), cg444.view_of(), mut g444.slice_mut(0, w * 4), n16, shift8, swap_rb)
+                    y_co_cg_444_row_opaque_scalar(y0.view_of(), co444.view_of(), cg444.view_of(), mut w444.slice_mut(0, w * 4), n16, shift8, swap_rb)
+                    assert g444.view_of().eq(w444.view_of())
+                }
+            }
+        }
+    }
+
+    // Kernel 9: planar_decode_delta_rows_simd vs scalar
+    let pwidths: [u64; 17] = [1, 2, 7, 15, 16, 17, 31, 32, 47, 48, 63, 64, 65, 80, 127, 128, 193]
+    for pw in pwidths {
+        let ph = 1 + ctest_rng_n(mut seed, 8)
+        let plane = std.Vec.zeroed_u8(pw * ph)
+        for y in 0..ph {
+            for x in 0..pw {
+                if y > 0 && ctest_rng_n(mut seed, 3) != 0 {
+                    let prev = plane[(y - 1) * pw + x]
+                    let step = ctest_rng_n(mut seed, 3).to_u8()
+                    plane[y * pw + x] = prev.wrapping_add(step).wrapping_sub(1)
+                } else {
+                    plane[y * pw + x] = (ctest_rng(mut seed) >> 32).to_u8()
+                }
+            }
+        }
+        let rle = planar_rle_encode_test(plane.view_of(), pw, ph)
+        let got_p = std.Vec.zeroed_u8(pw * ph)
+        let n_got = planar_decode_plane_rle(rle.view_of(), mut got_p.slice_mut(0, pw * ph), pw, ph)?
+        assert n_got == rle.len()
+        assert got_p.view_of().eq(plane.view_of())
+
+        if ph > 1 {
+            // Skip row 0 directly to compare delta kernel SIMD vs scalar
+            let r0 = std.Vec.zeroed_u8(pw)
+            let pos0 = planar_decode_plane_rle(rle.view_of(), mut r0.slice_mut(0, pw), pw, 1)?
+            let ds = std.Vec.zeroed_u8(pw * ph)
+            let dr = std.Vec.zeroed_u8(pw * ph)
+            for x in 0..pw {
+                ds[x] = plane[x]
+                dr[x] = plane[x]
+            }
+            let ns = planar_decode_delta_rows_simd(rle.view_of()[pos0..], mut ds.slice_mut(0, pw * ph), pw, ph - 1)
+            let nr = planar_decode_delta_rows_scalar(rle.view_of()[pos0..], mut dr.slice_mut(0, pw * ph), pw, ph - 1)
+            assert ns == nr && ns >= 0
+            assert ds.view_of().eq(dr.view_of())
+            if rle.len() > pos0 + 1 {
+                let trunc = rle.view_of()[pos0..rle.len() - 1]
+                assert planar_decode_delta_rows_simd(trunc, mut ds.slice_mut(0, pw * ph), pw, ph - 1) == -1
+                assert planar_decode_delta_rows_scalar(trunc, mut dr.slice_mut(0, pw * ph), pw, ph - 1) == -1
+            }
+        }
+    }
+
+    // Zero count guards never mutate dst
+    let sentinel: [u8; 64] = [0xCC; 64]
+    let dst_s = std.Vec.zeroed_u8(64)
+    for i in 0..64 { dst_s[i] = 0xCC }
+    let zbuf: [u8; 64] = [0; 64]
+    let z_out = std.Vec.zeroed_u8(64)
+    y_co_cg_420_row_opaque_simd(zbuf, zbuf, zbuf, mut dst_s.slice_mut(0, 64), 0, 8, false)
+    y_co_cg_420_row2_opaque_simd(zbuf, zbuf, zbuf, zbuf, mut dst_s.slice_mut(0, 64), mut z_out.slice_mut(0, 64), 0, 8, false)
+    y_co_cg_444_row_opaque_simd(zbuf, zbuf, zbuf, mut dst_s.slice_mut(0, 64), 0, 8, false)
+    planar_rgb_row_opaque_simd(zbuf, zbuf, zbuf, mut dst_s.slice_mut(0, 64), 0)
+    bgra32_to_rgba_simd(zbuf, mut dst_s.slice_mut(0, 64), 0)
+    bgr24_to_rgba_simd(zbuf, mut dst_s.slice_mut(0, 64), 0)
+    rgb565_to_rgba_simd(zbuf, mut dst_s.slice_mut(0, 64), 0)
+    rgb555_to_rgba_simd(zbuf, mut dst_s.slice_mut(0, 64), 0)
+    assert dst_s.view_of().eq(sentinel)
+    assert planar_decode_delta_rows_simd([], mut dst_s.slice_mut(0, 64), 0, 1) == 0
+    assert planar_decode_delta_rows_simd([], mut dst_s.slice_mut(0, 64), 16, 0) == 0
+}
+
+test "wave1 regression checks for flip_vertical, extract_run_length, unaligned RLE, and NSCodec overflow" {
+    let orig: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let buf = std.Vec.zeroed_u8(8)
+    for i in 0..8 { buf[i] = orig[i] }
+    flip_vertical(mut buf.slice_mut(0, 8), 0, 2, 4)
+    flip_vertical(mut buf.slice_mut(0, 8), 2, 0, 4)
+    flip_vertical(mut buf.slice_mut(0, 8), 2, 2, 0)
+    flip_vertical(mut buf.slice_mut(0, 8), std.u64.MAX, 2, 4)
+    flip_vertical(mut buf.slice_mut(0, 8), 2, 2, std.u64.MAX)
+    flip_vertical(mut buf.slice_mut(0, 8), 3, 2, 2)
+    assert buf.view_of().eq(orig)
+
+    // Valid flip_vertical 2x2 RGBA
+    flip_vertical(mut buf.slice_mut(0, 8), 1, 2, 4)
+    assert buf.view_of().eq([5u8, 6, 7, 8, 1, 2, 3, 4])
+
+    // Negative idx extract_run_length
+    let rsrc: [u8; 3] = [0x21, 0x05, 0x06]
+    assert extract_run_length(REGULAR_BG_RUN, rsrc, -1) == (0x21 + 32, 1)
+    assert extract_run_length(REGULAR_BG_RUN, rsrc, -2) == (32, 0)
+    assert extract_run_length(REGULAR_BG_RUN, rsrc, -10) == (32, -8)
+    assert extract_run_length(REGULAR_FG_BG_IMAGE, rsrc, -1) == (0x21 + 1, 1)
+    assert extract_run_length(REGULAR_FG_BG_IMAGE, rsrc, -2) == (1, 0)
+    assert extract_run_length(REGULAR_FG_BG_IMAGE, rsrc, -10) == (1, -8)
+    assert extract_run_length(LITE_SET_FG_FG_RUN, rsrc, -1) == (0x21 + 16, 1)
+    assert extract_run_length(LITE_SET_FG_FG_RUN, rsrc, -2) == (16, 0)
+    assert extract_run_length(LITE_SET_FG_FG_RUN, rsrc, -10) == (16, -8)
+    assert extract_run_length(LITE_SET_FG_FG_BG_IMAGE, rsrc, -1) == (0x21 + 1, 1)
+    assert extract_run_length(LITE_SET_FG_FG_BG_IMAGE, rsrc, -2) == (1, 0)
+    assert extract_run_length(LITE_SET_FG_FG_BG_IMAGE, rsrc, -10) == (1, -8)
+    assert extract_run_length(MEGA_MEGA_BG_RUN, rsrc, -1) == (0x0521, 2)
+    assert extract_run_length(MEGA_MEGA_BG_RUN, rsrc, -2) == (0x2100, 1)
+    assert extract_run_length(MEGA_MEGA_BG_RUN, rsrc, -10) == (0, -7)
+    assert extract_run_length(SPECIAL_FG_BG1, rsrc, -1) == (0, 0)
+    assert extract_run_length(SPECIAL_FG_BG1, rsrc, -2) == (0, -1)
+    assert extract_run_length(SPECIAL_FG_BG1, rsrc, -10) == (0, -9)
+
+    // Unaligned RLE destinations
+    let fgbg: [u8; 5] = [0x44, 0xFF, 0xAA, 0x55, 0x0F]
+    let u5 = std.Vec.zeroed_u8(5)
+    let u5b = std.Vec.zeroed_u8(5)
+    let u6 = std.Vec.zeroed_u8(6)
+    assert decompress_rle16(fgbg, mut u5.slice_mut(0, 5), 4)
+    assert decompress_rle24(fgbg, mut u5b.slice_mut(0, 5), 6)
+    assert decompress_rle32(fgbg, mut u6.slice_mut(0, 6), 8)
+
+    // NSCodec 0xFFFFFFFF plane byte count rejected
+    let bad_hdr: [u8; 20] = [
+        0xFF, 0xFF, 0xFF, 0xFF,
+        1, 0, 0, 0,
+        1, 0, 0, 0,
+        0, 0, 0, 0,
+        1, 0, 0, 0,
+    ]
+    let u4 = std.Vec.zeroed_u8(4)
+    assert (try decode_nscodec_into(mut u4.slice_mut(0, 4), 4, bad_hdr, 1, 1, false)).is_err()
+}
+
+test "prop bugs regression: NSCodec subsampled random sizes and truncated codec fuzzing" {
+    let seed: u64 = 0xBE71606
+    for _ in 0..100 {
+        let w = 2 * (1 + ctest_rng_n(mut seed, 8))
+        let h = 2 * (1 + ctest_rng_n(mut seed, 8))
+        let rw = round_up_to_multiple(w, 8)
+        let y_len = rw * h
+        let c_len = (rw / 2) * (round_up_to_multiple(h, 2) / 2)
+        let y_p = std.Vec.zeroed_u8(y_len)
+        for i in 0..y_len { y_p[i] = (ctest_rng(mut seed) >> 32).to_u8() }
+        let co_p = std.Vec.zeroed_u8(c_len)
+        let cg_p = std.Vec.zeroed_u8(c_len)
+        let stream = make_nsc_stream(1, 1, y_p.view_of(), co_p.view_of(), cg_p.view_of(), [])
+        let rgba = decode_nscodec(stream.view_of(), w, h)?
+        assert rgba.len() == w * h * 4
+        assert rgba[0] == y_p[0]
+        assert rgba[((h - 1) * w) * 4] == y_p[(h - 1) * rw]
+        assert rgba[3] == 255
+    }
+
+    let d1 = std.Vec.zeroed_u8(64)
+    let d2 = std.Vec.zeroed_u8(128)
+    let d3 = std.Vec.zeroed_u8(192)
+    let d4 = std.Vec.zeroed_u8(256)
+    for _ in 0..250 {
+        let slen = ctest_rng_n(mut seed, 48)
+        let src = std.Vec.zeroed_u8(slen)
+        for i in 0..slen { src[i] = (ctest_rng(mut seed) >> 32).to_u8() }
+        let _ = decompress_rle8(src.view_of(), mut d1.slice_mut(0, 64), 16)
+        let _ = decompress_rle15(src.view_of(), mut d2.slice_mut(0, 128), 32)
+        let _ = decompress_rle16(src.view_of(), mut d2.slice_mut(0, 128), 32)
+        let _ = decompress_rle24(src.view_of(), mut d3.slice_mut(0, 192), 48)
+        let _ = decompress_rle32(src.view_of(), mut d4.slice_mut(0, 256), 64)
+        let _ = try decode_planar(src.view_of(), 8, 8)
+        let _ = try decode_nscodec(src.view_of(), 8, 8)
+    }
+}
+
+// --- Zero-allocation steady-state budget tests ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_pixel_conversions(
+    pal: Palette,
+    src8: [u8],
+    src16: [u8],
+    src24: [u8],
+    src32: [u8],
+    mut dst: [u8],
+) {
+    pal.to_rgba(src8, mut dst)
+    rgb555_to_rgba(src16, mut dst)
+    rgb565_to_rgba(src16, mut dst)
+    bgr24_to_rgba(src24, mut dst)
+    bgra32_to_rgba(src32, mut dst)
+    flip_vertical(mut dst, 16, 4, 4)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_rle_decode(
+    rle_src: [u8],
+    mut d1: [u8],
+    mut d2: [u8],
+    mut d3: [u8],
+    mut d4: [u8],
+) -> bool {
+    let ok1 = decompress_rle8(rle_src, mut d1, 16)
+    let ok15 = decompress_rle15(rle_src, mut d2, 32)
+    let ok16 = decompress_rle16(rle_src, mut d2, 32)
+    let ok24 = decompress_rle24(rle_src, mut d3, 48)
+    let ok32 = decompress_rle32(rle_src, mut d4, 64)
+    ok1 && ok15 && ok16 && ok24 && ok32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_planar_decode(
+    mut dst: [u8],
+    src: [u8],
+    w: u64,
+    h: u64,
+    mut scratch: PlanarScratch,
+) -> bool {
+    let res = try decode_planar_into_with_scratch(mut dst, w * 4, src, w, h, true, mut scratch)
+    res.is_ok()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_nscodec_decode(
+    mut dst: [u8],
+    src: [u8],
+    w: u64,
+    h: u64,
+    mut scratch: NSCodecScratch,
+) -> bool {
+    let res = try decode_nscodec_into_with_scratch(mut dst, w * 4, src, w, h, false, mut scratch)
+    res.is_ok()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_process_bitmap(
+    mut dst: [u8],
+    rle24_src: [u8],
+    planar_src: [u8],
+    w: u64,
+    h: u64,
+    pal: Palette,
+    mut scratch: BitmapScratch,
+) -> bool {
+    let a = process_bitmap_into(mut dst, w * 4, rle24_src, w, h, 24, .Rle, pal, mut scratch)
+    let b = process_bitmap_into(mut dst, w * 4, planar_src, w, h, 32, .CompressedNoHdr, pal, mut scratch)
+    a && b
+}
+
+test "steady-state pixel conversions, RLE, Planar, NSCodec, and process_bitmap allocate zero heap bytes" {
+    let w: u64 = 16
+    let h: u64 = 4
+    let n: u64 = w * h
+    let pal = Palette.default_system()
+    let s8 = std.Vec.zeroed_u8(n)
+    let s16 = std.Vec.zeroed_u8(n * 2)
+    let s24 = std.Vec.zeroed_u8(n * 3)
+    let s32 = std.Vec.zeroed_u8(n * 4)
+    let dst = std.Vec.zeroed_u8(n * 4)
+    zero_alloc_pixel_conversions(pal, s8.view_of(), s16.view_of(), s24.view_of(), s32.view_of(), mut dst.slice_mut(0, n * 4))
+
+    // Valid RLE stream filling 64 pixels (two 32-pixel color runs: wait, 64px color run is 0x00+32? 0x60, 32)
+    let rle_src: [u8; 6] = [0x61, 0x01, 0x02, 0x03, 0x04, 0x05]
+    let d1 = std.Vec.zeroed_u8(n)
+    let d2 = std.Vec.zeroed_u8(n * 2)
+    let d3 = std.Vec.zeroed_u8(n * 3)
+    let d4 = std.Vec.zeroed_u8(n * 4)
+    assert zero_alloc_rle_decode(rle_src, mut d1.slice_mut(0, n), mut d2.slice_mut(0, n * 2), mut d3.slice_mut(0, n * 3), mut d4.slice_mut(0, n * 4))
+
+    // Warm up planar scratch once, then assert zero alloc
+    let p_img = std.Vec.zeroed_u8(n * 4)
+    let p_stream = planar_encode_test(p_img.view_of(), w, h, PlanarTestOpts { rle: true, alpha: false, cs: true, cll: 1, pad: false })
+    let p_scratch = PlanarScratch.new()
+    decode_planar_into_with_scratch(mut dst.slice_mut(0, n * 4), w * 4, p_stream.view_of(), w, h, true, mut p_scratch)?
+    assert zero_alloc_planar_decode(mut dst.slice_mut(0, n * 4), p_stream.view_of(), w, h, mut p_scratch)
+
+    // Warm up NSCodec scratch once, then assert zero alloc
+    let n_stream = make_nsc_stream(1, 1, [5u8, 5, 0xFF, 60, 0, 0, 0, 5, 5, 5, 5], [1u8, 1, 10, 1, 1, 1, 1], [2u8, 2, 10, 2, 2, 2, 2], [])
+    let n_scratch = NSCodecScratch.new()
+    decode_nscodec_into_with_scratch(mut dst.slice_mut(0, n * 4), w * 4, n_stream.view_of(), w, h, false, mut n_scratch)?
+    assert zero_alloc_nscodec_decode(mut dst.slice_mut(0, n * 4), n_stream.view_of(), w, h, mut n_scratch)
+
+    // Warm up BitmapScratch once, then assert zero alloc for both RLE24 and Planar32
+    let b_scratch = BitmapScratch.new()
+    assert process_bitmap_into(mut dst.slice_mut(0, n * 4), w * 4, rle_src, w, h, 24, .Rle, pal, mut b_scratch)
+    assert process_bitmap_into(mut dst.slice_mut(0, n * 4), w * 4, p_stream.view_of(), w, h, 32, .CompressedNoHdr, pal, mut b_scratch)
+    assert zero_alloc_process_bitmap(mut dst.slice_mut(0, n * 4), rle_src, p_stream.view_of(), w, h, pal, mut b_scratch)
+}

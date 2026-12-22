@@ -1,0 +1,181 @@
+namespace auth
+
+// Official MS-NLMP 4.2.4 NTLMv2 worked example vectors.
+
+priv fn nlmp_server_challenge() -> [u8; 8] {
+    [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF]
+}
+
+priv fn nlmp_client_challenge() -> [u8; 8] {
+    [0xAA; 8]
+}
+
+priv fn nlmp_time() -> [u8; 8] {
+    [0; 8]
+}
+
+priv fn nlmp_random_key() -> [u8; 16] {
+    [0x55; 16]
+}
+
+priv fn nlmp_server_name() -> Vec<u8> {
+    // MsvAvNbDomainName "Domain", MsvAvNbComputerName "Server", MsvAvEOL.
+    let ti: [u8; 36] = [
+        0x02, 0x00, 0x0C, 0x00, 'D', 0, 'o', 0, 'm', 0, 'a', 0, 'i', 0, 'n', 0,
+        0x01, 0x00, 0x0C, 0x00, 'S', 0, 'e', 0, 'r', 0, 'v', 0, 'e', 0, 'r', 0,
+        0x00, 0x00, 0x00, 0x00,
+    ]
+    vec_from_slice(ti)
+}
+
+test "ms-nlmp 4.2.4 example responses and key exchange" {
+    let ctx = NtlmContext.new("Domain", "User", "Password")
+    let want_ntowf: [u8; 16] = [
+        0x0C, 0x86, 0x8A, 0x40, 0x3B, 0xFD, 0x7A, 0x93,
+        0xA3, 0x00, 0x1E, 0xF2, 0x2E, 0xF0, 0x2E, 0x3F,
+    ]
+    let got_ntowf = ntowfv2("Password", "User", "Domain")
+    assert std.bytes.eq(got_ntowf, want_ntowf)
+
+    let sc = nlmp_server_challenge()
+    let cc = nlmp_client_challenge()
+    let ts = nlmp_time()
+    let sn = nlmp_server_name()
+    let (nt, lm, session_base_key) = compute_response_v2(ctx, sc, cc, ts, sn)
+
+    let want_sbk: [u8; 16] = [
+        0x8D, 0xE4, 0x0C, 0xCA, 0xDB, 0xC1, 0x4A, 0x82,
+        0xF1, 0x5C, 0xB0, 0xAD, 0x0D, 0xE9, 0x5C, 0xA3,
+    ]
+    assert std.bytes.eq(session_base_key, want_sbk)
+
+    let want_lm = std.bytes.Bytes.with_capacity(24)
+    want_lm.push_bytes([
+        0x86, 0xC3, 0x50, 0x97, 0xAC, 0x9C, 0xEC, 0x10,
+        0x25, 0x54, 0x76, 0x4A, 0x57, 0xCC, 0xCC, 0x19,
+    ])
+    want_lm.push_bytes(cc)
+    assert std.bytes.eq(lm, want_lm)
+
+    let want_nt_proof: [u8; 16] = [
+        0x68, 0xCD, 0x0A, 0xB8, 0x51, 0xE5, 0x1C, 0x96,
+        0xAA, 0xBC, 0x92, 0x7B, 0xEB, 0xEF, 0x6A, 0x1C,
+    ]
+    assert std.bytes.eq(nt.view_of()[0..16], want_nt_proof)
+
+    // With KEY_EXCH, the random session key is encrypted with RC4 under SessionBaseKey.
+    let enc: [u8; 16] = [0; 16]
+    let rc = Rc4State.new(session_base_key)?
+    rc.xor_key_stream(nlmp_random_key(), mut enc)
+    let want_enc: [u8; 16] = [
+        0xC5, 0xDA, 0xD2, 0x54, 0x4F, 0xC9, 0x79, 0x90,
+        0x94, 0xCE, 0x1C, 0xE9, 0x0B, 0xC9, 0xD0, 0x3E,
+    ]
+    assert std.bytes.eq(enc, want_enc)
+
+    // Also verify end-to-end deterministic authenticate_message_with_key matches the same key exchange.
+    let challenge = std.bytes.Bytes.with_capacity(56 + sn.len())
+    challenge.push_bytes(NTLM_SIGNATURE)
+    challenge.push_u32_le(2)
+    challenge.push_u64_le(0)
+    challenge.push_u32_le(FLAG_NEGOTIATE_UNICODE | FLAG_NEGOTIATE_KEY_EXCH | FLAG_NEGOTIATE_EXTENDED_SESSION_SECURITY)
+    challenge.push_bytes(sc)
+    challenge.push_u64_le(0)
+    challenge.push_u16_le(sn.len().to_u16())
+    challenge.push_u16_le(sn.len().to_u16())
+    challenge.push_u32_le(56)
+    challenge.push_u64_le(0)
+    challenge.push_bytes(sn)
+
+    let _ = ctx.negotiate_message()
+    let (auth_msg, sec) = ctx.authenticate_message_with_key(challenge, cc, ts, nlmp_random_key())?
+    let key_len = read_u16_le(auth_msg, 52).to_u64()
+    let key_off = read_u32_le(auth_msg, 56).to_u64()
+    assert key_len == 16
+    assert std.bytes.eq(auth_msg.view_of()[key_off..key_off + key_len], want_enc)
+
+    let sealed = sec.gss_encrypt(wire.encode_utf16_le("Plaintext"))
+    let want_sig: [u8; 16] = [
+        0x01, 0x00, 0x00, 0x00, 0x7F, 0xB3, 0x8E, 0xC5,
+        0xC5, 0x5D, 0x49, 0x76, 0x00, 0x00, 0x00, 0x00,
+    ]
+    let want_data: [u8; 18] = [
+        0x54, 0xE5, 0x01, 0x65, 0xBF, 0x19, 0x36, 0xDC, 0x99,
+        0x60, 0x20, 0xC1, 0x81, 0x1B, 0x0F, 0x06, 0xFB, 0x5F,
+    ]
+    assert std.bytes.eq(sealed.view_of()[0..16], want_sig)
+    assert std.bytes.eq(sealed.view_of()[16..], want_data)
+    sec.wipe()
+    ctx.wipe()
+}
+
+test "ms-nlmp 4.2.4.4 example gss seal and key derivation" {
+    let rk = nlmp_random_key()
+    let sign_key = derive_key(rk, CLIENT_SIGN_KEY_MAGIC)
+    let seal_key = derive_key(rk, CLIENT_SEAL_KEY_MAGIC)
+    let server_seal_key = derive_key(rk, SERVER_SEAL_KEY_MAGIC)
+
+    let want_seal: [u8; 16] = [
+        0x59, 0xF6, 0x00, 0x97, 0x3C, 0xC4, 0x96, 0x0A,
+        0x25, 0x48, 0x0A, 0x7C, 0x19, 0x6E, 0x4C, 0x58,
+    ]
+    let want_sign: [u8; 16] = [
+        0x47, 0x88, 0xDC, 0x86, 0x1B, 0x47, 0x82, 0xF3,
+        0x5D, 0x43, 0xFD, 0x98, 0xFE, 0x1A, 0x2D, 0x39,
+    ]
+    let want_server_seal: [u8; 16] = [
+        0x93, 0x55, 0xF3, 0xA9, 0x57, 0xC1, 0x58, 0x3D,
+        0x25, 0xC4, 0xC2, 0xF1, 0x1E, 0x40, 0x39, 0x0E,
+    ]
+    assert std.bytes.eq(seal_key, want_seal)
+    assert std.bytes.eq(sign_key, want_sign)
+    assert std.bytes.eq(server_seal_key, want_server_seal)
+
+    let sec = NtlmSecurity.new(seal_key, seal_key, sign_key, sign_key)?
+    let out = sec.gss_encrypt(wire.encode_utf16_le("Plaintext"))
+    let want_sig: [u8; 16] = [
+        0x01, 0x00, 0x00, 0x00, 0x7F, 0xB3, 0x8E, 0xC5,
+        0xC5, 0x5D, 0x49, 0x76, 0x00, 0x00, 0x00, 0x00,
+    ]
+    let want_data: [u8; 18] = [
+        0x54, 0xE5, 0x01, 0x65, 0xBF, 0x19, 0x36, 0xDC, 0x99,
+        0x60, 0x20, 0xC1, 0x81, 0x1B, 0x0F, 0x06, 0xFB, 0x5F,
+    ]
+    assert std.bytes.eq(out.view_of()[0..16], want_sig)
+    assert std.bytes.eq(out.view_of()[16..], want_data)
+
+    let plain = sec.unseal(out)?
+    assert wire.decode_utf16_le(plain) == "Plaintext"
+    sec.wipe()
+}
+
+test "authenticate_message_with is deterministic" {
+    let sn = nlmp_server_name()
+    let challenge = std.bytes.Bytes.with_capacity(56 + sn.len())
+    challenge.push_bytes(NTLM_SIGNATURE)
+    challenge.push_u32_le(2)
+    challenge.push_u64_le(0)
+    challenge.push_u32_le(FLAG_NEGOTIATE_UNICODE | FLAG_NEGOTIATE_KEY_EXCH)
+    challenge.push_bytes(nlmp_server_challenge())
+    challenge.push_u64_le(0)
+    challenge.push_u16_le(sn.len().to_u16())
+    challenge.push_u16_le(sn.len().to_u16())
+    challenge.push_u32_le(56)
+    challenge.push_u64_le(0)
+    challenge.push_bytes(sn)
+
+    let c1 = NtlmContext.new("Domain", "User", "Password")
+    let c2 = NtlmContext.new("Domain", "User", "Password")
+    let _ = c1.negotiate_message()
+    let _ = c2.negotiate_message()
+    let (m1, s1) = c1.authenticate_message_with(challenge, nlmp_client_challenge(), nlmp_time())?
+    let (m2, s2) = c2.authenticate_message_with(challenge, nlmp_client_challenge(), nlmp_time())?
+    assert std.bytes.eq(m1, m2)
+    let t1 = s1.gss_encrypt(b"hello")
+    let t2 = s2.gss_encrypt(b"hello")
+    assert std.bytes.eq(t1, t2)
+    s1.wipe()
+    s2.wipe()
+    c1.wipe()
+    c2.wipe()
+}

@@ -1,0 +1,39 @@
+namespace encoding
+
+// ASN.1 class constants
+pub const CLASS_MASK: u8 = 0xC0
+pub const CLASS_UNIVERSAL: u8 = 0x00
+pub const CLASS_APPLICATION: u8 = 0x40
+pub const CLASS_CONTEXT_SPECIFIC: u8 = 0x80
+pub const CLASS_PRIVATE: u8 = 0xC0
+
+// ASN.1 primitive/constructed constants
+pub const PC_MASK: u8 = 0x20
+pub const PC_PRIMITIVE: u8 = 0x00
+pub const PC_CONSTRUCT: u8 = 0x20
+
+// ASN.1 tag constants
+pub const TAG_MASK: u8 = 0x1F
+pub const TAG_BOOLEAN: u8 = 0x01
+pub const TAG_INTEGER: u8 = 0x02
+pub const TAG_BIT_STRING: u8 = 0x03
+pub const TAG_OCTET_STRING: u8 = 0x04
+pub const TAG_OBJECT_IDENTIFIER: u8 = 0x06
+pub const TAG_ENUMERATED: u8 = 0x0A
+pub const TAG_SEQUENCE: u8 = 0x10
+pub const TAG_SEQUENCE_OF: u8 = 0x10
+
+/// Errors returned by ASN.1 DER/BER and PER encoders and decoders.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    UnexpectedEof
+    InvalidApplicationTag { got: u8 }
+    UnsupportedBerLength { size: u8 }
+    InvalidBerTag { expected: u8, got: u8 }
+    UnexpectedEnumeratedLength { length: u16 }
+    InvalidIntegerSize { size: u16 }
+    ExpectedInteger16 { size: u16 }
+    FragmentedPerLength
+    BadPerIntegerLength { size: u64 }
+    LengthOverflow { value: u64 }
+}

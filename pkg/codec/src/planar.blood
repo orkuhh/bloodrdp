@@ -1,0 +1,386 @@
+namespace codec
+
+// RDP 6.0 Planar Codec header masks ([MS-RDPEGDI] 2.2.2.5.1).
+pub const PLANAR_CLL_MASK: u8 = 0x07
+pub const PLANAR_FLAG_CS: u8 = 0x08
+pub const PLANAR_FLAG_RLE: u8 = 0x10
+pub const PLANAR_FLAG_NO_ALPHA: u8 = 0x20
+pub const PLANAR_RESERVED_MASK: u8 = 0xC0
+
+/// Reusable slab buffer for zero-allocation steady-state Planar decoding.
+pub struct PlanarScratch {
+    pub slab: Vec<u8>
+}
+
+/// Creates an empty `PlanarScratch`.
+pub fn PlanarScratch.new() -> PlanarScratch {
+    PlanarScratch { slab: [] }
+}
+
+/// Creates a `PlanarScratch` pre-sized for `cap` bytes.
+pub fn PlanarScratch.with_capacity(cap: u64) -> PlanarScratch {
+    PlanarScratch { slab: Vec.with_capacity(cap) }
+}
+
+/// Converts opaque Y, Co, Cg planes into RGBA32 inside `dst` with row stride `dst_stride`.
+/// Shared by `planar.blood` (`swap_rb = true`) and `nscodec.blood` (`swap_rb = false`).
+@overflow(wrap)
+priv fn ycocg_planes_to_rgba_opaque(
+    y_plane: [u8],
+    co_plane: [u8],
+    cg_plane: [u8],
+    y_stride: u64,
+    c_stride: u64,
+    width: u64,
+    height: u64,
+    mut dst: [u8],
+    dst_stride: u64,
+    shift: u8,
+    cs: bool,
+    v_flip: bool,
+    swap_rb: bool,
+) {
+    let n16 = width >> 4
+    let vec_end = n16 << 4
+    let shift8 = 8 + shift.to_u64()
+    if cs {
+        let cw = (width + 1) >> 1
+        let y: u64 = 0
+        while y + 1 < height {
+            let dst_y0 = if v_flip { height - 1 - y } else { y }
+            let dst_y1 = if v_flip { height - 2 - y } else { y + 1 }
+            let y0_off = y * y_stride
+            let y1_off = (y + 1) * y_stride
+            let c_off = (y >> 1) * c_stride
+            let y_row0 = y_plane[y0_off..y0_off + width]
+            let y_row1 = y_plane[y1_off..y1_off + width]
+            let co_row = co_plane[c_off..c_off + cw]
+            let cg_row = cg_plane[c_off..c_off + cw]
+            let out0_off = dst_y0 * dst_stride
+            let out1_off = dst_y1 * dst_stride
+            let x: u64 = 0
+            if n16 > 0 {
+                y_co_cg_420_row2_opaque_simd_at(y_row0, y_row1, co_row, cg_row, mut dst, out0_off, out1_off, n16, shift8, swap_rb)
+                x = vec_end
+            }
+            while x < width {
+                let cx = x >> 1
+                let cov = co_row[cx]
+                let cgv = cg_row[cx]
+                let p0 = ycocg_pixel_scalar(y_row0[x], cov, cgv, shift, swap_rb)
+                let p1 = ycocg_pixel_scalar(y_row1[x], cov, cgv, shift, swap_rb)
+                write_u32_le_slice(mut dst, out0_off + x * 4, p0)
+                write_u32_le_slice(mut dst, out1_off + x * 4, p1)
+                x += 1
+            }
+            y += 2
+        }
+        if y < height {
+            let dst_y = if v_flip { height - 1 - y } else { y }
+            let y_off = y * y_stride
+            let c_off = (y >> 1) * c_stride
+            let y_row = y_plane[y_off..y_off + width]
+            let co_row = co_plane[c_off..c_off + cw]
+            let cg_row = cg_plane[c_off..c_off + cw]
+            let out_off = dst_y * dst_stride
+            let x: u64 = 0
+            if n16 > 0 {
+                y_co_cg_420_row_opaque_simd(y_row, co_row, cg_row, mut dst[out_off..out_off + width * 4], n16, shift8, swap_rb)
+                x = vec_end
+            }
+            while x < width {
+                let cx = x >> 1
+                let px = ycocg_pixel_scalar(y_row[x], co_row[cx], cg_row[cx], shift, swap_rb)
+                write_u32_le_slice(mut dst, out_off + x * 4, px)
+                x += 1
+            }
+        }
+        return
+    }
+
+    for y in 0..height {
+        let dst_y = if v_flip { height - 1 - y } else { y }
+        let y_off = y * y_stride
+        let c_off = y * c_stride
+        let y_row = y_plane[y_off..y_off + width]
+        let co_row = co_plane[c_off..c_off + width]
+        let cg_row = cg_plane[c_off..c_off + width]
+        let out_off = dst_y * dst_stride
+        let x: u64 = 0
+        if n16 > 0 {
+            y_co_cg_444_row_opaque_simd(y_row, co_row, cg_row, mut dst[out_off..out_off + width * 4], n16, shift8, swap_rb)
+            x = vec_end
+        }
+        while x < width {
+            let px = ycocg_pixel_scalar(y_row[x], co_row[x], cg_row[x], shift, swap_rb)
+            write_u32_le_slice(mut dst, out_off + x * 4, px)
+            x += 1
+        }
+    }
+}
+
+/// Decodes one RDP 6.0 RLE plane of `w x h` bytes into `dst`, returning bytes consumed from `src`.
+priv fn planar_decode_plane_rle(src: [u8], mut dst: [u8], w: u64, h: u64) -> u64 fails { Error } {
+    if w == 0 || h == 0 { return 0 }
+    if h > std.u64.MAX / w || dst.len() < w * h {
+        fail .InvalidDestination { msg: "planar: plane buffer too small" }
+    }
+    let src_len = src.len()
+    let pos: u64 = 0
+
+    // Row 0: absolute values.
+    let pixel: u8 = 0
+    let x: u64 = 0
+    while x < w {
+        if pos >= src_len {
+            fail .TruncatedData { msg: "planar: truncated data" }
+        }
+        let ctrl = PLANAR_CTRL_LUT[src[pos].to_u64()]
+        pos += 1
+        let run = (ctrl & 0xFF).to_u64()
+        let raw = (ctrl >> 8).to_u64()
+        if raw > w - x || run > (w - x) - raw {
+            fail .TooManyPixels
+        }
+        if src_len - pos < raw {
+            fail .TruncatedData { msg: "planar: truncated data" }
+        }
+        if raw > 0 {
+            let _ = std.slice.copy_bytes(mut dst[x..x + raw], src[pos..pos + raw])
+            pixel = dst[x + raw - 1]
+            pos += raw
+            x += raw
+        }
+        if run > 0 {
+            let r_end = x + run
+            if run <= 8 {
+                while x < r_end {
+                    dst[x] = pixel
+                    x += 1
+                }
+            } else {
+                let v64 = pixel.to_u64().wrapping_mul(0x0101010101010101)
+                while x + 8 <= r_end {
+                    write_u64_le_slice(mut dst, x, v64)
+                    x += 8
+                }
+                while x < r_end {
+                    dst[x] = pixel
+                    x += 1
+                }
+            }
+        }
+    }
+
+    if h > 1 {
+        if pos >= src_len {
+            fail .TruncatedData { msg: "planar: truncated data" }
+        }
+        let n = planar_decode_delta_rows_simd(src[pos..], mut dst, w, h - 1)
+        if n >= 0 {
+            return pos + n.to_u64()
+        }
+        if n == -2 {
+            fail .TooManyPixels
+        }
+        fail .TruncatedData { msg: "planar: truncated data" }
+    }
+    pos
+}
+
+priv fn planar_render_planes(
+    has_alpha: bool,
+    p_a: [u8],
+    p0: [u8],
+    p1: [u8],
+    p2: [u8],
+    width: u64,
+    height: u64,
+    cw: u64,
+    cll: u8,
+    cs: bool,
+    mut dst: [u8],
+    dst_stride: u64,
+    v_flip: bool,
+) {
+    if cll == 0 {
+        let n16 = width >> 4
+        let vec_end = n16 << 4
+        for y in 0..height {
+            let dst_y = if v_flip { height - 1 - y } else { y }
+            let s_off = y * width
+            let r_row = p0[s_off..s_off + width]
+            let g_row = p1[s_off..s_off + width]
+            let b_row = p2[s_off..s_off + width]
+            let out_off = dst_y * dst_stride
+            if has_alpha {
+                let a_row = p_a[s_off..s_off + width]
+                for x in 0..width {
+                    let px = r_row[x].to_u32() |
+                        (g_row[x].to_u32() << 8) |
+                        (b_row[x].to_u32() << 16) |
+                        (a_row[x].to_u32() << 24)
+                    write_u32_le_slice(mut dst, out_off + x * 4, px)
+                }
+            } else {
+                let x: u64 = 0
+                if n16 > 0 {
+                    planar_rgb_row_opaque_simd(r_row, g_row, b_row, mut dst[out_off..out_off + width * 4], n16)
+                    x = vec_end
+                }
+                while x < width {
+                    let px = r_row[x].to_u32() |
+                        (g_row[x].to_u32() << 8) |
+                        (b_row[x].to_u32() << 16) |
+                        0xFF000000
+                    write_u32_le_slice(mut dst, out_off + x * 4, px)
+                    x += 1
+                }
+            }
+        }
+        return
+    }
+
+    let shift = cll - 1
+    if has_alpha {
+        for y in 0..height {
+            let dst_y = if v_flip { height - 1 - y } else { y }
+            let s_off = y * width
+            let y_row = p0[s_off..s_off + width]
+            let a_row = p_a[s_off..s_off + width]
+            let out_off = dst_y * dst_stride
+            if cs {
+                let c_off = (y >> 1) * cw
+                let co_row = p1[c_off..c_off + cw]
+                let cg_row = p2[c_off..c_off + cw]
+                for x in 0..width {
+                    let cx = x >> 1
+                    let rgb = ycocg_pixel_scalar(y_row[x], co_row[cx], cg_row[cx], shift, false) & 0x00FFFFFF
+                    write_u32_le_slice(mut dst, out_off + x * 4, rgb | (a_row[x].to_u32() << 24))
+                }
+            } else {
+                let co_row = p1[s_off..s_off + width]
+                let cg_row = p2[s_off..s_off + width]
+                for x in 0..width {
+                    let rgb = ycocg_pixel_scalar(y_row[x], co_row[x], cg_row[x], shift, false) & 0x00FFFFFF
+                    write_u32_le_slice(mut dst, out_off + x * 4, rgb | (a_row[x].to_u32() << 24))
+                }
+            }
+        }
+        return
+    }
+
+    // Opaque AYCoCg (NoAlpha): R and B are swapped vs NSCodec.
+    ycocg_planes_to_rgba_opaque(p0, p1, p2, width, cw, width, height, mut dst, dst_stride, shift, cs, v_flip, true)
+}
+
+/// Decodes an RDP 6.0 planar bitmap stream into `dst` (RGBA32, row stride `dst_stride`),
+/// writing bottom-to-top when `v_flip` is true, reusing `scratch` for RLE planes.
+pub fn decode_planar_into_with_scratch(
+    mut dst: [u8],
+    dst_stride: u64,
+    src: [u8],
+    width: u64,
+    height: u64,
+    v_flip: bool,
+    mut scratch: PlanarScratch,
+) fails { Error } {
+    let _rgba_len = validate_dst(dst.len(), dst_stride, width, height)?
+    if src.len() < 1 {
+        fail .TruncatedData { msg: "planar: empty stream" }
+    }
+    let hdr = src[0]
+    let cll = hdr & PLANAR_CLL_MASK
+    let cs = (hdr & PLANAR_FLAG_CS) != 0
+    let rle = (hdr & PLANAR_FLAG_RLE) != 0
+    let has_alpha = (hdr & PLANAR_FLAG_NO_ALPHA) == 0
+
+    if cs && cll == 0 {
+        fail .UnsupportedSubsampling
+    }
+
+    let cw = if cs { (width + 1) / 2 } else { width }
+    let ch = if cs { (height + 1) / 2 } else { height }
+    let luma_len = width * height
+    let chroma_len = cw * ch
+    let a_len = if has_alpha { luma_len } else { 0 }
+    let data = src[1..]
+
+    if rle {
+        let total = a_len + luma_len + chroma_len + chroma_len
+        if scratch.slab.len() < total {
+            std.Vec.resize_u8(mut scratch.slab, total, 0)
+        }
+        let pos: u64 = 0
+        if has_alpha {
+            let a_dst = scratch.slab.slice_mut(0, a_len)
+            let n = planar_decode_plane_rle(data[pos..], mut a_dst, width, height)?
+            pos += n
+        }
+        let p0_off = a_len
+        let p0_dst = scratch.slab.slice_mut(p0_off, p0_off + luma_len)
+        let n0 = planar_decode_plane_rle(data[pos..], mut p0_dst, width, height)?
+        pos += n0
+
+        let p1_off = p0_off + luma_len
+        let p1_dst = scratch.slab.slice_mut(p1_off, p1_off + chroma_len)
+        let n1 = planar_decode_plane_rle(data[pos..], mut p1_dst, cw, ch)?
+        pos += n1
+
+        let p2_off = p1_off + chroma_len
+        let p2_dst = scratch.slab.slice_mut(p2_off, p2_off + chroma_len)
+        let _n2 = planar_decode_plane_rle(data[pos..], mut p2_dst, cw, ch)?
+
+        let slab_v = scratch.slab.view_of()
+        let p_a = slab_v[0..a_len]
+        let p0 = slab_v[p0_off..p0_off + luma_len]
+        let p1 = slab_v[p1_off..p1_off + chroma_len]
+        let p2 = slab_v[p2_off..p2_off + chroma_len]
+        planar_render_planes(has_alpha, p_a, p0, p1, p2, width, height, cw, cll, cs, mut dst, dst_stride, v_flip)
+        return
+    }
+
+    let total = a_len + luma_len + chroma_len + chroma_len
+    if data.len() < total {
+        fail .TruncatedData { msg: "planar: truncated raw planes" }
+    }
+    let p0_off = a_len
+    let p1_off = p0_off + luma_len
+    let p2_off = p1_off + chroma_len
+    let p_a = data[0..a_len]
+    let p0 = data[p0_off..p0_off + luma_len]
+    let p1 = data[p1_off..p1_off + chroma_len]
+    let p2 = data[p2_off..p2_off + chroma_len]
+    planar_render_planes(has_alpha, p_a, p0, p1, p2, width, height, cw, cll, cs, mut dst, dst_stride, v_flip)
+}
+
+/// Decodes an RDP 6.0 planar bitmap stream into `dst` (RGBA32, row stride `dst_stride`).
+pub fn decode_planar_into(
+    mut dst: [u8],
+    dst_stride: u64,
+    src: [u8],
+    width: u64,
+    height: u64,
+    v_flip: bool,
+) fails { Error } {
+    let scratch = PlanarScratch.new()
+    decode_planar_into_with_scratch(mut dst, dst_stride, src, width, height, v_flip, mut scratch)?
+}
+
+/// Decodes an RDP 6.0 planar bitmap stream in stream order (top-down for EGFX).
+pub fn decode_planar(src: [u8], width: u64, height: u64) -> Vec<u8> fails { Error } {
+    let rgba_len = validate_dimensions(width, height)?
+    let out = std.Vec.zeroed_u8(rgba_len)
+    let dst_mut = out.slice_mut(0, rgba_len)
+    decode_planar_into(mut dst_mut, width * 4, src, width, height, false)?
+    out
+}
+
+/// Decodes a bottom-up RDP 6.0 planar bitmap update into top-down RGBA32, or `.None` on error.
+pub fn decompress_planar(src: [u8], width: u64, height: u64) -> Option<Vec<u8>> {
+    let rgba_len = (try validate_dimensions(width, height)).ok()?
+    let out = std.Vec.zeroed_u8(rgba_len)
+    let dst_mut = out.slice_mut(0, rgba_len)
+    let res = try decode_planar_into(mut dst_mut, width * 4, src, width, height, true)
+    if res.is_ok() { .Some(out) } else { .None }
+}

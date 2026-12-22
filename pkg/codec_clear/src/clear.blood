@@ -1,0 +1,1131 @@
+namespace codec_clear
+
+/// Sentinel constant indicating the codec_clear package is wired in the workspace.
+pub const READY: bool = true
+
+// Glyph flags (MS-RDPEGFX 2.2.4.1).
+pub const FLAG_GLYPH_INDEX: u8 = 0x01
+pub const FLAG_GLYPH_HIT: u8 = 0x02
+pub const FLAG_CACHE_RESET: u8 = 0x04
+
+// Cache sizes and protocol limits (MS-RDPEGFX 3.3.8.1).
+pub const GLYPH_CACHE_SIZE: u64 = 4000
+pub const MAX_GLYPH_INDEX: u64 = 3999
+pub const VBAR_STORAGE_SIZE: u64 = 32768
+pub const SHORT_VBAR_STORAGE_SIZE: u64 = 16384
+pub const MAX_VBAR_HEIGHT: u64 = 52
+pub const MAX_GLYPH_PIXELS: u64 = 1024 * 1024
+pub const MAX_RLEX_PALETTE: u64 = 127
+pub const SUBCODEC_HEADER_LEN: u64 = 13
+
+// Subcodec identifiers (MS-RDPEGFX 2.2.4.1.1.3.1).
+pub const SUBCODEC_RAW: u8 = 0
+pub const SUBCODEC_NSCODEC: u8 = 1
+pub const SUBCODEC_RLEX: u8 = 2
+
+priv const VBAR_SLOT_BYTES: u64 = MAX_VBAR_HEIGHT * 4
+priv const OPAQUE_BLACK: u32 = 0xFF000000
+priv const OPAQUE_ALPHA_MASK_32: u32 = 0xFF000000
+priv const OPAQUE_ALPHA_MASK_64: u64 = 0xFF000000FF000000
+
+/// Failure returned by ClearCodec decoding (MS-RDPEGFX 2.2.4.1).
+@derive(Eq, Show)
+pub enum Error {
+    Truncated { msg: str }
+    InvalidFlags { flags: u8 }
+    InvalidDimensions { width: u64, height: u64, msg: str }
+    InvalidStride { stride: u64, min_stride: u64, msg: str }
+    InvalidSubcodec { id: u8, msg: str }
+    InvalidGlyphIndex { index: u16, msg: str }
+    InvalidResidual { msg: str }
+    InvalidBand { msg: str }
+    SeqMismatch { got: u8, expected: u8 }
+    BufferTooSmall { got: u64, needed: u64 }
+    SubcodecFailed(codec.Error)
+}
+
+/// Cached RGBA bitmap for one ClearCodec glyph slot.
+priv struct GlyphEntry {
+    priv rgba: Vec<u8>
+    priv count: u64
+    priv cached: bool
+}
+
+/// Stateful ClearCodec decoder (MS-RDPEGFX 2.2.4.1) for one graphics channel.
+///
+/// Holds the expected sequence number, glyph cache (4000 slots), V-bar storage
+/// (32768 slots), short V-bar storage (16384 slots), and reusable NSCodec scratch
+/// storage. Caches are allocated lazily on first use and retained across `reset`
+/// calls so steady-state `decompress_into` performs zero heap allocations.
+pub struct Decoder {
+    priv seq_number: u8
+    priv has_seq: bool
+    priv glyph_cache: Vec<GlyphEntry>
+    priv vbar_rgba: Vec<u8>
+    priv vbar_count: Vec<u8>
+    priv vbar_size: Vec<u8>
+    priv vbar_cursor: u64
+    priv short_vbar_rgba: Vec<u8>
+    priv short_vbar_count: Vec<u8>
+    priv short_vbar_size: Vec<u8>
+    priv short_cursor: u64
+    priv nscodec_scratch: codec.NSCodecScratch
+}
+
+/// Creates a new ClearCodec `Decoder` with empty lazily-allocated caches.
+pub fn Decoder.new() -> Decoder {
+    Decoder {
+        seq_number: 0,
+        has_seq: false,
+        glyph_cache: [],
+        vbar_rgba: [],
+        vbar_count: [],
+        vbar_size: [],
+        vbar_cursor: 0,
+        short_vbar_rgba: [],
+        short_vbar_count: [],
+        short_vbar_size: [],
+        short_cursor: 0,
+        nscodec_scratch: codec.NSCodecScratch.new(),
+    }
+}
+
+/// Resets sequence tracking, glyph entries, and V-bar storages while retaining
+/// allocated cache buffers for zero-allocation reuse.
+pub fn Decoder.reset(mut d: Decoder) {
+    d.seq_number = 0
+    d.has_seq = false
+    d.vbar_cursor = 0
+    d.short_cursor = 0
+    for entry in mut d.glyph_cache {
+        entry.count = 0
+        entry.cached = false
+    }
+    if d.vbar_count.len() > 0 {
+        zero_bytes(mut d.vbar_count.slice_mut(0, d.vbar_count.len()))
+        zero_bytes(mut d.vbar_size.slice_mut(0, d.vbar_size.len()))
+    }
+    if d.short_vbar_count.len() > 0 {
+        zero_bytes(mut d.short_vbar_count.slice_mut(0, d.short_vbar_count.len()))
+        zero_bytes(mut d.short_vbar_size.slice_mut(0, d.short_vbar_size.len()))
+    }
+}
+
+priv fn ensure_glyphs(mut d: Decoder) {
+    if d.glyph_cache.len() == 0 {
+        d.glyph_cache = Vec.with_capacity(GLYPH_CACHE_SIZE)
+        for _ in 0..GLYPH_CACHE_SIZE {
+            d.glyph_cache.push(GlyphEntry { rgba: [], count: 0, cached: false })
+        }
+    }
+}
+
+priv fn ensure_vbars(mut d: Decoder) {
+    if d.vbar_count.len() == 0 {
+        d.vbar_rgba = std.Vec.zeroed_u8(VBAR_STORAGE_SIZE * VBAR_SLOT_BYTES)
+        d.vbar_count = std.Vec.zeroed_u8(VBAR_STORAGE_SIZE)
+        d.vbar_size = std.Vec.zeroed_u8(VBAR_STORAGE_SIZE)
+        d.short_vbar_rgba = std.Vec.zeroed_u8(SHORT_VBAR_STORAGE_SIZE * VBAR_SLOT_BYTES)
+        d.short_vbar_count = std.Vec.zeroed_u8(SHORT_VBAR_STORAGE_SIZE)
+        d.short_vbar_size = std.Vec.zeroed_u8(SHORT_VBAR_STORAGE_SIZE)
+    }
+}
+
+@overflow(wrap)
+priv fn zero_bytes(mut dst: [u8]) {
+    let n = dst.len()
+    let i: u64 = 0
+    if n >= 32 {
+        let z32 = std.simd.u8x32.splat(0)
+        while i + 32 <= n {
+            std.simd.u8x32.store(z32, mut dst, i)
+            i += 32
+        }
+    }
+    while i + 8 <= n {
+        write_u64_le_slice(mut dst, i, 0)
+        i += 8
+    }
+    while i < n {
+        dst[i] = 0
+        i += 1
+    }
+}
+
+@inline(always)
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn read_u16_le_slice(src: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_le(src, at)
+}
+
+@inline(always)
+priv fn read_u32_le_slice(src: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(src, at)
+}
+
+@inline(always)
+priv fn read_u64_le_slice(src: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(src, at)
+}
+
+@inline(always)
+priv fn write_u32_le_slice(mut dst: [u8], at: u64, v: u32) {
+    std.bytes.store_u32_le_slice(mut dst, at, v)
+}
+
+@inline(always)
+priv fn write_u64_le_slice(mut dst: [u8], at: u64, v: u64) {
+    std.bytes.store_u64_le_slice(mut dst, at, v)
+}
+
+@inline(always)
+priv fn pack_bgr_opaque(b: u8, g: u8, r: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16) | OPAQUE_ALPHA_MASK_32
+}
+
+priv fn bit_len_nonzero_min1(n: u64) -> u64 {
+    if n == 0 {
+        1
+    } else {
+        64 - n.leading_zeros()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fill_rgba32_slice(mut slice: [u8], px: u32) {
+    let byte_len = slice.len()
+    let at: u64 = 0
+    if byte_len >= 16 {
+        let v16 = std.simd.u32x4.splat(px)
+        while at + 64 <= byte_len {
+            v16.store(mut slice, at)
+            v16.store(mut slice, at + 16)
+            v16.store(mut slice, at + 32)
+            v16.store(mut slice, at + 48)
+            at += 64
+        }
+        while at + 16 <= byte_len {
+            v16.store(mut slice, at)
+            at += 16
+        }
+    }
+    let px64 = px.to_u64() | (px.to_u64() << 32)
+    while at + 8 <= byte_len {
+        std.bytes.store_u64_le_slice(mut slice, at, px64)
+        at += 8
+    }
+    if at < byte_len {
+        std.bytes.store_u32_le_slice(mut slice, at, px)
+    }
+}
+
+/// Fills `count` RGBA32 pixels starting at byte offset `off` with `px`.
+@inline
+priv fn fill_rgba32(mut dst: [u8], off: u64, count: u64, px: u32) {
+    if count == 0 {
+        return
+    }
+    if count == 1 {
+        std.bytes.store_u32_le_slice(mut dst, off, px)
+        return
+    }
+    fill_rgba32_slice(mut dst[off..off + count * 4], px)
+}
+
+@overflow(wrap)
+priv fn copy_row_force_opaque_inner(mut d_s: [u8], s_s: [u8], row_bytes: u64)
+    requires d_s.len() >= row_bytes && s_s.len() >= row_bytes
+{
+    let i: u64 = 0
+    if row_bytes >= 32 {
+        let alpha = std.simd.u32x8.splat(OPAQUE_ALPHA_MASK_32)
+        while i + 32 <= row_bytes {
+            let v = std.simd.u32x8.load(s_s, i)
+            std.simd.u32x8.store(v | alpha, mut d_s, i)
+            i += 32
+        }
+    }
+    while i + 8 <= row_bytes {
+        write_u64_le_slice(mut d_s, i, read_u64_le_slice(s_s, i) | OPAQUE_ALPHA_MASK_64)
+        i += 8
+    }
+    if i < row_bytes {
+        write_u32_le_slice(mut d_s, i, read_u32_le_slice(s_s, i) | OPAQUE_ALPHA_MASK_32)
+    }
+}
+
+priv fn copy_row_force_opaque(mut dst: [u8], src: [u8], row_bytes: u64) {
+    if dst.len() < row_bytes || src.len() < row_bytes {
+        return
+    }
+    copy_row_force_opaque_inner(mut dst[0..row_bytes], src[0..row_bytes], row_bytes)
+}
+
+/// Reads the remainder of a ClearCodec run length (MS-RDPEGFX 2.2.4.1.1.1.1):
+/// 0xFF escapes to u16 LE, and 0xFFFF escapes to u32 LE.
+priv fn read_run_length(src: [u8], mut pos: u64, first: u32) -> u64 fails { Error } {
+    if first < 0xFF {
+        return first.to_u64()
+    }
+    if src.len() - pos < 2 {
+        fail .Truncated { msg: "truncated 16-bit run length" }
+    }
+    let n16 = read_u16_le_slice(src, pos).to_u64()
+    pos += 2
+    if n16 < 0xFFFF {
+        return n16
+    }
+    if src.len() - pos < 4 {
+        fail .Truncated { msg: "truncated 32-bit run length" }
+    }
+    let n32 = read_u32_le_slice(src, pos).to_u64()
+    pos += 4
+    n32
+}
+
+priv fn vbar_set_count(mut vbar_rgba: [u8], mut vbar_count: [u8], mut vbar_size: [u8], idx: u64, n: u64) {
+    let prev = vbar_size[idx].to_u64()
+    if n > prev {
+        let base = idx * VBAR_SLOT_BYTES
+        for i in prev..n {
+            write_u32_le_slice(mut vbar_rgba, base + i * 4, OPAQUE_BLACK)
+        }
+        vbar_size[idx] = n.to_u8()
+    }
+    vbar_count[idx] = n.to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_vbar_row8(
+    mut row: [u8],
+    p0: u64,
+    p1: u64,
+    p2: u64,
+    p3: u64,
+    p4: u64,
+    p5: u64,
+    p6: u64,
+    p7: u64,
+)
+    requires row.len() >= 32
+{
+    write_u64_le_slice(mut row, 0, p0 | (p1 << 32))
+    write_u64_le_slice(mut row, 8, p2 | (p3 << 32))
+    write_u64_le_slice(mut row, 16, p4 | (p5 << 32))
+    write_u64_le_slice(mut row, 24, p6 | (p7 << 32))
+}
+
+@inline(always)
+priv fn flush_vbar_batch8_inner(
+    mut dst: [u8],
+    dst_stride: u64,
+    start_off: u64,
+    count: u64,
+    s0: [u8],
+    s1: [u8],
+    s2: [u8],
+    s3: [u8],
+    s4: [u8],
+    s5: [u8],
+    s6: [u8],
+    s7: [u8],
+)
+    requires s0.len() >= count * 4
+        && s1.len() >= count * 4
+        && s2.len() >= count * 4
+        && s3.len() >= count * 4
+        && s4.len() >= count * 4
+        && s5.len() >= count * 4
+        && s6.len() >= count * 4
+        && s7.len() >= count * 4
+        && count > 0
+        && start_off + (count - 1) * dst_stride + 32 <= dst.len()
+{
+    let row_off = start_off
+    for y in 0..count {
+        let yo = y * 4
+        let p0 = read_u32_le_slice(s0, yo).to_u64()
+        let p1 = read_u32_le_slice(s1, yo).to_u64()
+        let p2 = read_u32_le_slice(s2, yo).to_u64()
+        let p3 = read_u32_le_slice(s3, yo).to_u64()
+        let p4 = read_u32_le_slice(s4, yo).to_u64()
+        let p5 = read_u32_le_slice(s5, yo).to_u64()
+        let p6 = read_u32_le_slice(s6, yo).to_u64()
+        let p7 = read_u32_le_slice(s7, yo).to_u64()
+        store_vbar_row8(mut dst[row_off..row_off + 32], p0, p1, p2, p3, p4, p5, p6, p7)
+        row_off += dst_stride
+    }
+}
+
+priv fn flush_vbar_batch(
+    mut dst: [u8],
+    dst_stride: u64,
+    bx: u64,
+    y_start: u64,
+    count: u64,
+    vbar_rgba: [u8],
+    batch_base: [u64; 8],
+    nb: u64,
+) {
+    if nb == 0 || count == 0 {
+        return
+    }
+    let row_off = y_start * dst_stride + bx * 4
+    let col_bytes = count * 4
+    if nb == 8 {
+        if row_off + (count - 1) * dst_stride + 32 > dst.len() {
+            return
+        }
+        let s0 = vbar_rgba[batch_base[0]..batch_base[0] + col_bytes]
+        let s1 = vbar_rgba[batch_base[1]..batch_base[1] + col_bytes]
+        let s2 = vbar_rgba[batch_base[2]..batch_base[2] + col_bytes]
+        let s3 = vbar_rgba[batch_base[3]..batch_base[3] + col_bytes]
+        let s4 = vbar_rgba[batch_base[4]..batch_base[4] + col_bytes]
+        let s5 = vbar_rgba[batch_base[5]..batch_base[5] + col_bytes]
+        let s6 = vbar_rgba[batch_base[6]..batch_base[6] + col_bytes]
+        let s7 = vbar_rgba[batch_base[7]..batch_base[7] + col_bytes]
+        flush_vbar_batch8_inner(mut dst, dst_stride, row_off, count, s0, s1, s2, s3, s4, s5, s6, s7)
+        return
+    }
+    for y in 0..count {
+        let yo = y * 4
+        for k in 0..nb {
+            let px = read_u32_le_slice(vbar_rgba, batch_base[k] + yo)
+            write_u32_le_slice(mut dst, row_off + k * 4, px)
+        }
+        row_off += dst_stride
+    }
+}
+
+priv fn validate_clear_dst(dst_len: u64, dst_stride: u64, width: u64, height: u64) -> u64 fails { Error } {
+    let rgba_len = try {
+        wire.validate_framebuffer_dimensions(width, height)?
+    } catch {
+        wire.DimensionError { width: w, height: h, msg } => {
+            fail .InvalidDimensions { width: w, height: h, msg }
+        }
+    }
+    let row_bytes = width * 4
+    if dst_stride < row_bytes {
+        fail .InvalidStride {
+            stride: dst_stride,
+            min_stride: row_bytes,
+            msg: "destination stride $dst_stride smaller than row width $row_bytes",
+        }
+    }
+    if height > 1 && dst_stride > (std.u64.MAX - row_bytes) / (height - 1) {
+        fail .InvalidStride {
+            stride: dst_stride,
+            min_stride: row_bytes,
+            msg: "destination stride $dst_stride overflows for height $height",
+        }
+    }
+    let needed = (height - 1) * dst_stride + row_bytes
+    if dst_len < needed {
+        fail .BufferTooSmall { got: dst_len, needed }
+    }
+    rgba_len
+}
+
+priv fn decode_residual(
+    sub: [u8],
+    mut dst: [u8],
+    dst_stride: u64,
+    width: u64,
+    height: u64,
+) fails { Error } {
+    let pixel_count = width * height
+    let pixel_index: u64 = 0
+    let x: u64 = 0
+    let row_off: u64 = 0
+    let sp: u64 = 0
+    while sp < sub.len() {
+        if sub.len() - sp < 4 {
+            fail .Truncated { msg: "truncated residual run header" }
+        }
+        let b = sub[sp]
+        let g = sub[sp + 1]
+        let r = sub[sp + 2]
+        let first = sub[sp + 3].to_u32()
+        sp += 4
+        let run = read_run_length(sub, mut sp, first)?
+        if pixel_index >= pixel_count || run > pixel_count - pixel_index {
+            fail .InvalidResidual {
+                msg: "residual run of $run at pixel $pixel_index exceeds $pixel_count",
+            }
+        }
+        let px = pack_bgr_opaque(b, g, r)
+        let rem = run
+        while rem > 0 {
+            let k = min_u64(rem, width - x)
+            fill_rgba32(mut dst, row_off + x * 4, k, px)
+            rem -= k
+            x += k
+            if x == width {
+                x = 0
+                row_off += dst_stride
+            }
+        }
+        pixel_index += run
+    }
+    if pixel_index != pixel_count {
+        fail .InvalidResidual {
+            msg: "residual covers $pixel_index of $pixel_count pixels",
+        }
+    }
+}
+
+priv fn decode_bands(
+    mut d: Decoder,
+    sub: [u8],
+    mut dst: [u8],
+    dst_stride: u64,
+    width: u64,
+    height: u64,
+) fails { Error } {
+    ensure_vbars(mut d)
+    let sp: u64 = 0
+    while sp < sub.len() {
+        if sub.len() - sp < 11 {
+            fail .Truncated { msg: "truncated band header" }
+        }
+        let x_start = read_u16_le_slice(sub, sp).to_u64()
+        let x_end = read_u16_le_slice(sub, sp + 2).to_u64()
+        let y_start = read_u16_le_slice(sub, sp + 4).to_u64()
+        let y_end = read_u16_le_slice(sub, sp + 6).to_u64()
+        let bb = sub[sp + 8]
+        let bg = sub[sp + 9]
+        let br = sub[sp + 10]
+        sp += 11
+        let bg_px = pack_bgr_opaque(bb, bg, br)
+        if x_end < x_start {
+            fail .InvalidBand { msg: "band xEnd $x_end < xStart $x_start" }
+        }
+        if y_end < y_start {
+            fail .InvalidBand { msg: "band yEnd $y_end < yStart $y_start" }
+        }
+        let vbar_count = x_end - x_start + 1
+        let vbar_height = y_end - y_start + 1
+        if vbar_height > MAX_VBAR_HEIGHT {
+            fail .InvalidBand { msg: "V-bar height $vbar_height exceeds $MAX_VBAR_HEIGHT" }
+        }
+        let fast_bounds = vbar_count <= width &&
+            x_start <= width - vbar_count &&
+            y_start <= height &&
+            vbar_height <= height - y_start
+
+        let batch_base: [u64; 8] = [0; 8]
+        let nb: u64 = 0
+        let batch_x = x_start
+        let batch_has_hit = false
+
+        for i in 0..vbar_count {
+            if sub.len() - sp < 2 {
+                if nb > 0 {
+                    flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
+                }
+                fail .Truncated { msg: "truncated V-bar header" }
+            }
+            let header = read_u16_le_slice(sub, sp)
+            sp += 2
+
+            let entry_idx: u64 = 0
+            let short_idx: u64 = 0
+            let y_on: u64 = 0
+            let short_count: u64 = 0
+            let is_update = false
+
+            if (header & 0xC000) == 0x4000 {
+                // SHORT_VBAR_CACHE_HIT
+                short_idx = (header & 0x3FFF).to_u64()
+                if sub.len() - sp < 1 {
+                    if nb > 0 {
+                        flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
+                    }
+                    fail .Truncated { msg: "truncated short V-bar hit yOn" }
+                }
+                y_on = sub[sp].to_u64()
+                sp += 1
+                short_count = d.short_vbar_count[short_idx].to_u64()
+                is_update = true
+            } else if (header & 0xC000) == 0x0000 {
+                // SHORT_VBAR_CACHE_MISS
+                y_on = (header & 0xFF).to_u64()
+                let y_off = ((header >> 8) & 0x3F).to_u64()
+                if y_off < y_on {
+                    if nb > 0 {
+                        flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
+                    }
+                    fail .InvalidBand { msg: "short V-bar yOff $y_off < yOn $y_on" }
+                }
+                short_count = y_off - y_on
+                if short_count > MAX_VBAR_HEIGHT {
+                    if nb > 0 {
+                        flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
+                    }
+                    fail .InvalidBand { msg: "short V-bar count $short_count exceeds $MAX_VBAR_HEIGHT" }
+                }
+                let need_bytes = short_count * 3
+                if sub.len() - sp < need_bytes {
+                    if nb > 0 {
+                        flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
+                    }
+                    fail .Truncated { msg: "truncated short V-bar pixels" }
+                }
+                short_idx = d.short_cursor & (SHORT_VBAR_STORAGE_SIZE - 1)
+                let short_base = short_idx * VBAR_SLOT_BYTES
+                let s_dst = d.short_vbar_rgba.slice_mut(short_base, short_base + VBAR_SLOT_BYTES)
+                let y: u64 = 0
+                while y + 3 < short_count {
+                    let o = sp + y * 3
+                    let doff = y * 4
+                    write_u32_le_slice(mut s_dst, doff, pack_bgr_opaque(sub[o], sub[o + 1], sub[o + 2]))
+                    write_u32_le_slice(mut s_dst, doff + 4, pack_bgr_opaque(sub[o + 3], sub[o + 4], sub[o + 5]))
+                    write_u32_le_slice(mut s_dst, doff + 8, pack_bgr_opaque(sub[o + 6], sub[o + 7], sub[o + 8]))
+                    write_u32_le_slice(mut s_dst, doff + 12, pack_bgr_opaque(sub[o + 9], sub[o + 10], sub[o + 11]))
+                    y += 4
+                }
+                while y < short_count {
+                    let o = sp + y * 3
+                    write_u32_le_slice(mut s_dst, y * 4, pack_bgr_opaque(sub[o], sub[o + 1], sub[o + 2]))
+                    y += 1
+                }
+                d.short_vbar_count[short_idx] = short_count.to_u8()
+                if short_count.to_u8() > d.short_vbar_size[short_idx] {
+                    d.short_vbar_size[short_idx] = short_count.to_u8()
+                }
+                sp += need_bytes
+                d.short_cursor = (d.short_cursor + 1) & (SHORT_VBAR_STORAGE_SIZE - 1)
+                is_update = true
+            } else if (header & 0x8000) == 0x8000 {
+                // VBAR_CACHE_HIT
+                entry_idx = (header & 0x7FFF).to_u64()
+                if d.vbar_size[entry_idx] == 0 {
+                    vbar_set_count(
+                        mut d.vbar_rgba.slice_mut(0, d.vbar_rgba.len()),
+                        mut d.vbar_count.slice_mut(0, d.vbar_count.len()),
+                        mut d.vbar_size.slice_mut(0, d.vbar_size.len()),
+                        entry_idx,
+                        vbar_height,
+                    )
+                }
+            } else {
+                if nb > 0 {
+                    flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
+                }
+                fail .InvalidBand { msg: "invalid V-bar header $header" }
+            }
+
+            if is_update {
+                // Only flush if a buffered VBAR_CACHE_HIT could alias d.vbar_cursor;
+                // consecutive update entries occupy distinct ring slots (8 << 32768).
+                if nb > 0 && batch_has_hit {
+                    flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
+                    nb = 0
+                    batch_has_hit = false
+                }
+                let copy_count: u64 = if y_on < vbar_height {
+                    min_u64(short_count, vbar_height - y_on)
+                } else {
+                    0
+                }
+                if copy_count > d.short_vbar_count[short_idx].to_u64() {
+                    if nb > 0 {
+                        flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
+                    }
+                    fail .InvalidBand { msg: "short V-bar shorter than requested copy count" }
+                }
+                entry_idx = d.vbar_cursor
+                let entry_base = entry_idx * VBAR_SLOT_BYTES
+                let top_n = min_u64(y_on, vbar_height)
+                let short_base = short_idx * VBAR_SLOT_BYTES
+                let er = d.vbar_rgba.slice_mut(entry_base, entry_base + VBAR_SLOT_BYTES)
+                if top_n > 0 {
+                    fill_rgba32(mut er, 0, top_n, bg_px)
+                }
+                if copy_count > 0 {
+                    let s_view = d.short_vbar_rgba.view_of()
+                    let _ = std.slice.copy_bytes(
+                        mut er[top_n * 4..(top_n + copy_count) * 4],
+                        s_view[short_base..short_base + copy_count * 4],
+                    )
+                }
+                let tail_start = top_n + copy_count
+                if tail_start < vbar_height {
+                    fill_rgba32(mut er, tail_start * 4, vbar_height - tail_start, bg_px)
+                }
+                d.vbar_count[entry_idx] = vbar_height.to_u8()
+                if vbar_height.to_u8() > d.vbar_size[entry_idx] {
+                    d.vbar_size[entry_idx] = vbar_height.to_u8()
+                }
+                d.vbar_cursor = (d.vbar_cursor + 1) & (VBAR_STORAGE_SIZE - 1)
+            }
+
+            if d.vbar_count[entry_idx].to_u64() != vbar_height {
+                if nb > 0 {
+                    flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
+                    nb = 0
+                    batch_has_hit = false
+                }
+                vbar_set_count(
+                    mut d.vbar_rgba.slice_mut(0, d.vbar_rgba.len()),
+                    mut d.vbar_count.slice_mut(0, d.vbar_count.len()),
+                    mut d.vbar_size.slice_mut(0, d.vbar_size.len()),
+                    entry_idx,
+                    vbar_height,
+                )
+            }
+
+            let entry_base = entry_idx * VBAR_SLOT_BYTES
+            if fast_bounds {
+                if nb == 0 {
+                    batch_x = x_start + i
+                }
+                batch_base[nb] = entry_base
+                if !is_update {
+                    batch_has_hit = true
+                }
+                nb += 1
+                if nb == 8 {
+                    flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, 8)
+                    nb = 0
+                    batch_has_hit = false
+                }
+                continue
+            }
+
+            // Bounds-checked path when the band approaches or exceeds surface edges.
+            if i < width {
+                let count = min_u64(d.vbar_count[entry_idx].to_u64(), height)
+                let x = x_start + i
+                if x >= width {
+                    fail .InvalidBand { msg: "V-bar column $x outside width $width" }
+                }
+                let v_view = d.vbar_rgba.view_of()
+                for y in 0..count {
+                    if y_start + y >= height {
+                        fail .InvalidBand { msg: "V-bar row ${y_start + y} outside height $height" }
+                    }
+                    let px = read_u32_le_slice(v_view, entry_base + y * 4)
+                    write_u32_le_slice(mut dst, (y_start + y) * dst_stride + x * 4, px)
+                }
+            }
+        }
+        if nb > 0 {
+            flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_rlex_suite_row(mut row: [u8], pal_s: [u32]) {
+    let n = pal_s.len()
+    for i in 0..n {
+        write_u32_le_slice(mut row, i * 4, pal_s[i])
+    }
+}
+
+priv fn decode_rlex(
+    payload: [u8],
+    x0: u64,
+    y0: u64,
+    w: u64,
+    h: u64,
+    mut dst: [u8],
+    dst_stride: u64,
+) fails { Error } {
+    if payload.len() < 1 {
+        fail .Truncated { msg: "empty RLEX payload" }
+    }
+    let palette_count = payload[0].to_u64()
+    if palette_count < 1 || palette_count > MAX_RLEX_PALETTE {
+        fail .InvalidSubcodec {
+            id: SUBCODEC_RLEX,
+            msg: "RLEX palette count $palette_count out of bounds (1..=$MAX_RLEX_PALETTE)",
+        }
+    }
+    let offset = 1 + palette_count * 3
+    if offset > payload.len() {
+        fail .Truncated { msg: "truncated RLEX palette" }
+    }
+    let palette: [u32; 128] = [0; 128]
+    for i in 0..palette_count {
+        let o = 1 + i * 3
+        palette[i] = pack_bgr_opaque(payload[o], payload[o + 1], payload[o + 2])
+    }
+
+    let pixel_count = w * h
+    let pixel_index: u64 = 0
+    let num_bits = bit_len_nonzero_min1(palette_count - 1)
+    let stop_mask = (1u64 << num_bits.to_u32()) - 1
+    let suite_mask = (1u64 << (8 - num_bits).to_u32()) - 1
+
+    let x: u64 = 0
+    let row_off = y0 * dst_stride + x0 * 4
+    let sp = offset
+
+    while sp < payload.len() {
+        if payload.len() - sp < 2 {
+            fail .Truncated { msg: "truncated RLEX segment header" }
+        }
+        let packed = payload[sp].to_u64()
+        let first = payload[sp + 1].to_u32()
+        sp += 2
+        let run = read_run_length(payload, mut sp, first)?
+
+        let suite_depth = (packed >> num_bits.to_u32()) & suite_mask
+        let stop_index = packed & stop_mask
+        let start_index = (stop_index + 256 - suite_depth) & 0xFF
+        if start_index >= palette_count {
+            fail .InvalidSubcodec {
+                id: SUBCODEC_RLEX,
+                msg: "RLEX start index $start_index >= $palette_count",
+            }
+        }
+        if stop_index >= palette_count {
+            fail .InvalidSubcodec {
+                id: SUBCODEC_RLEX,
+                msg: "RLEX stop index $stop_index >= $palette_count",
+            }
+        }
+        if run > pixel_count - pixel_index {
+            fail .InvalidSubcodec {
+                id: SUBCODEC_RLEX,
+                msg: "RLEX run of $run at pixel $pixel_index exceeds $pixel_count",
+            }
+        }
+
+        if run > 0 {
+            let px = palette[start_index]
+            if x + run <= w {
+                fill_rgba32(mut dst, row_off + x * 4, run, px)
+                x += run
+                if x == w {
+                    x = 0
+                    row_off += dst_stride
+                }
+            } else {
+                let rem = run
+                while rem > 0 {
+                    let k = min_u64(rem, w - x)
+                    fill_rgba32(mut dst, row_off + x * 4, k, px)
+                    rem -= k
+                    x += k
+                    if x == w {
+                        x = 0
+                        row_off += dst_stride
+                    }
+                }
+            }
+            pixel_index += run
+        }
+
+        let suite_len = suite_depth + 1
+        if suite_len > pixel_count - pixel_index {
+            fail .InvalidSubcodec {
+                id: SUBCODEC_RLEX,
+                msg: "RLEX suite of $suite_len at pixel $pixel_index exceeds $pixel_count",
+            }
+        }
+        if x + suite_len <= w {
+            let base = row_off + x * 4
+            write_rlex_suite_row(mut dst[base..base + suite_len * 4], palette[start_index..start_index + suite_len])
+            x += suite_len
+            if x == w {
+                x = 0
+                row_off += dst_stride
+            }
+        } else {
+            let pal_s = palette[start_index..start_index + suite_len]
+            for i in 0..suite_len {
+                write_u32_le_slice(mut dst, row_off + x * 4, pal_s[i])
+                x += 1
+                if x == w {
+                    x = 0
+                    row_off += dst_stride
+                }
+            }
+        }
+        pixel_index += suite_len
+    }
+
+    if pixel_index != pixel_count {
+        fail .InvalidSubcodec {
+            id: SUBCODEC_RLEX,
+            msg: "RLEX covers $pixel_index of $pixel_count pixels",
+        }
+    }
+}
+
+priv fn decode_subcodecs(
+    mut d: Decoder,
+    sub: [u8],
+    mut dst: [u8],
+    dst_stride: u64,
+    width: u64,
+    height: u64,
+) fails { Error } {
+    let sp: u64 = 0
+    while sp < sub.len() {
+        if sub.len() - sp < SUBCODEC_HEADER_LEN {
+            fail .Truncated { msg: "truncated subcodec rectangle header" }
+        }
+        let x_start = read_u16_le_slice(sub, sp).to_u64()
+        let y_start = read_u16_le_slice(sub, sp + 2).to_u64()
+        let rw = read_u16_le_slice(sub, sp + 4).to_u64()
+        let rh = read_u16_le_slice(sub, sp + 6).to_u64()
+        let data_len = read_u32_le_slice(sub, sp + 8).to_u64()
+        let id = sub[sp + 12]
+        sp += SUBCODEC_HEADER_LEN
+        if data_len > sub.len() - sp {
+            fail .Truncated { msg: "subcodec payload exceeds layer length" }
+        }
+        if x_start > width || y_start > height || rw > width - x_start || rh > height - y_start {
+            fail .InvalidSubcodec {
+                id,
+                msg: "subcodec rect $x_start,$y_start ${rw}x${rh} outside ${width}x${height}",
+            }
+        }
+        let payload = sub[sp..sp + data_len]
+        sp += data_len
+
+        if rw == 0 || rh == 0 {
+            if id == SUBCODEC_RAW {
+                if data_len != 0 {
+                    fail .InvalidSubcodec {
+                        id,
+                        msg: "uncompressed subcodec has $data_len bytes for ${rw}x${rh}",
+                    }
+                }
+            } else if id != SUBCODEC_NSCODEC && id != SUBCODEC_RLEX {
+                fail .InvalidSubcodec { id, msg: "unknown subcodec id $id" }
+            }
+            continue
+        }
+
+        let dst_off = y_start * dst_stride + x_start * 4
+        let dst_len = dst.len()
+        if dst_off > dst_len {
+            fail .InvalidSubcodec {
+                id,
+                msg: "subcodec destination offset $dst_off outside $dst_len",
+            }
+        }
+        if id == SUBCODEC_RAW {
+            let need = rw * rh * 3
+            if data_len != need {
+                fail .InvalidSubcodec {
+                    id,
+                    msg: "uncompressed subcodec has $data_len bytes, expected $need",
+                }
+            }
+            let src_stride = rw * 3
+            let dst_row_bytes = rw * 4
+            let row_dst = dst_off
+            for y in 0..rh {
+                codec.bgr24_to_rgba(
+                    payload[y * src_stride..(y + 1) * src_stride],
+                    mut dst[row_dst..row_dst + dst_row_bytes],
+                )
+                row_dst += dst_stride
+            }
+        } else if id == SUBCODEC_NSCODEC {
+            // Strictly confined to `payload` (`data_len` bytes), reusing scratch storage.
+            try {
+                codec.decode_nscodec_into_with_scratch(
+                    mut dst[dst_off..dst_len],
+                    dst_stride,
+                    payload,
+                    rw,
+                    rh,
+                    false,
+                    mut d.nscodec_scratch,
+                )?
+            } catch {
+                e => fail .SubcodecFailed(e)
+            }
+        } else if id == SUBCODEC_RLEX {
+            decode_rlex(payload, x_start, y_start, rw, rh, mut dst, dst_stride)?
+        } else {
+            fail .InvalidSubcodec { id, msg: "unknown subcodec id $id" }
+        }
+    }
+}
+
+/// Decodes one ClearCodec bitmap of `width`x`height` into RGBA32 destination `dst`
+/// with row stride `dst_stride` bytes.
+///
+/// Layers are composed in MS-RDPEGFX 2.2.4.1 order: glyph cache lookup, residual
+/// layer, bands layer, and subcodec layer (RAW, NSCodec, RLEX). Every pixel written
+/// is forced opaque (`A = 255`). Sequence tracking advances once the 2-byte header
+/// has been validated.
+pub fn Decoder.decompress_into(
+    mut d: Decoder,
+    mut dst: [u8],
+    dst_stride: u64,
+    src: [u8],
+    width: u64,
+    height: u64,
+) fails { Error } {
+    let _rgba_len = validate_clear_dst(dst.len(), dst_stride, width, height)?
+    if src.len() < 2 {
+        fail .Truncated { msg: "header shorter than 2 bytes" }
+    }
+    let glyph_flags = src[0]
+    let seq = src[1]
+    let pos: u64 = 2
+
+    if !d.has_seq {
+        d.seq_number = seq
+        d.has_seq = true
+    }
+    if seq != d.seq_number {
+        fail .SeqMismatch { got: seq, expected: d.seq_number }
+    }
+    d.seq_number = if seq == 255 { 0 } else { seq + 1 }
+
+    if (glyph_flags & FLAG_CACHE_RESET) != 0 {
+        d.vbar_cursor = 0
+        d.short_cursor = 0
+    }
+
+    if (glyph_flags & FLAG_GLYPH_HIT) != 0 && (glyph_flags & FLAG_GLYPH_INDEX) == 0 {
+        fail .InvalidFlags { flags: glyph_flags }
+    }
+
+    let row_bytes = width * 4
+    let store_glyph = false
+    let store_glyph_idx: u64 = 0
+
+    if (glyph_flags & FLAG_GLYPH_INDEX) != 0 {
+        let n = width * height
+        if n > MAX_GLYPH_PIXELS {
+            fail .InvalidDimensions {
+                width,
+                height,
+                msg: "glyph exceeds $MAX_GLYPH_PIXELS pixels",
+            }
+        }
+        if src.len() - pos < 2 {
+            fail .Truncated { msg: "truncated glyph index" }
+        }
+        let glyph_index = read_u16_le_slice(src, pos)
+        pos += 2
+        let g_idx = glyph_index.to_u64()
+        if g_idx > MAX_GLYPH_INDEX {
+            fail .InvalidGlyphIndex {
+                index: glyph_index,
+                msg: "glyph index $glyph_index exceeds $MAX_GLYPH_INDEX",
+            }
+        }
+        ensure_glyphs(mut d)
+        if (glyph_flags & FLAG_GLYPH_HIT) != 0 {
+            let entry_cached = d.glyph_cache[g_idx].cached
+            let entry_count = d.glyph_cache[g_idx].count
+            if !entry_cached {
+                fail .InvalidGlyphIndex {
+                    index: glyph_index,
+                    msg: "glyph $glyph_index not cached",
+                }
+            }
+            if n > entry_count {
+                fail .InvalidGlyphIndex {
+                    index: glyph_index,
+                    msg: "glyph $glyph_index holds $entry_count pixels, need $n",
+                }
+            }
+            let g_view = d.glyph_cache[g_idx].rgba.view_of()
+            if dst_stride == row_bytes {
+                let total = height * row_bytes
+                let _ = std.slice.copy_bytes(mut dst[0..total], g_view[0..total])
+            } else {
+                for y in 0..height {
+                    let s_off = y * row_bytes
+                    let d_off = y * dst_stride
+                    let _ = std.slice.copy_bytes(mut dst[d_off..d_off + row_bytes], g_view[s_off..s_off + row_bytes])
+                }
+            }
+        } else {
+            let cur_cap = d.glyph_cache[g_idx].rgba.len() / 4
+            if n > cur_cap {
+                std.Vec.resize_u8(mut d.glyph_cache[g_idx].rgba, n * 4, 0)
+                d.glyph_cache[g_idx].count = n
+            } else if n > d.glyph_cache[g_idx].count {
+                d.glyph_cache[g_idx].count = n
+            }
+            store_glyph = true
+            store_glyph_idx = g_idx
+        }
+    }
+
+    // Composition payload header: the three layer byte counts.
+    if src.len() - pos < 12 {
+        if (glyph_flags & (FLAG_GLYPH_HIT | FLAG_GLYPH_INDEX)) == (FLAG_GLYPH_HIT | FLAG_GLYPH_INDEX) {
+            return
+        }
+        fail .Truncated { msg: "missing composition payload header" }
+    }
+    let residual_len = read_u32_le_slice(src, pos).to_u64()
+    let bands_len = read_u32_le_slice(src, pos + 4).to_u64()
+    let subcodec_len = read_u32_le_slice(src, pos + 8).to_u64()
+    pos += 12
+
+    if residual_len > 0 {
+        if residual_len > src.len() - pos {
+            fail .Truncated { msg: "residual layer exceeds stream length" }
+        }
+        decode_residual(src[pos..pos + residual_len], mut dst, dst_stride, width, height)?
+        pos += residual_len
+    }
+    if bands_len > 0 {
+        if bands_len > src.len() - pos {
+            fail .Truncated { msg: "bands layer exceeds stream length" }
+        }
+        decode_bands(mut d, src[pos..pos + bands_len], mut dst, dst_stride, width, height)?
+        pos += bands_len
+    }
+    if subcodec_len > 0 {
+        if subcodec_len > src.len() - pos {
+            fail .Truncated { msg: "subcodec layer exceeds stream length" }
+        }
+        decode_subcodecs(mut d, src[pos..pos + subcodec_len], mut dst, dst_stride, width, height)?
+        pos += subcodec_len
+    }
+
+    if store_glyph {
+        let g_buf = d.glyph_cache[store_glyph_idx].rgba.slice_mut(0, height * row_bytes)
+        for y in 0..height {
+            let d_off = y * dst_stride
+            let g_off = y * row_bytes
+            copy_row_force_opaque(mut g_buf[g_off..g_off + row_bytes], dst[d_off..d_off + row_bytes], row_bytes)
+        }
+        d.glyph_cache[store_glyph_idx].cached = true
+    }
+}
+
+/// Decodes one ClearCodec bitmap into a freshly allocated packed RGBA32 buffer.
+pub fn Decoder.decompress(
+    mut d: Decoder,
+    src: [u8],
+    width: u64,
+    height: u64,
+) -> Vec<u8> fails { Error } {
+    let rgba_len = try {
+        wire.validate_framebuffer_dimensions(width, height)?
+    } catch {
+        wire.DimensionError { width: w, height: h, msg } => {
+            fail .InvalidDimensions { width: w, height: h, msg }
+        }
+    }
+    let out = std.Vec.zeroed_u8(rgba_len)
+    let dst = out.slice_mut(0, rgba_len)
+    d.decompress_into(mut dst, width * 4, src, width, height)?
+    out
+}

@@ -1,0 +1,512 @@
+namespace mppc
+
+// Compression flags (MS-RDPBCGR 2.2.9.1.2.1, compressionFlags).
+pub const PACKET_COMPR_TYPE_MASK: u8 = 0x0F
+pub const PACKET_COMPR_TYPE_8K: u8 = 0x00
+pub const PACKET_COMPR_TYPE_64K: u8 = 0x01
+pub const PACKET_COMPRESSED: u8 = 0x20
+pub const PACKET_AT_FRONT: u8 = 0x40
+pub const PACKET_FLUSHED: u8 = 0x80
+
+pub const HISTORY_8K: u64 = 8 * 1024
+pub const HISTORY_64K: u64 = 64 * 1024
+
+/// Failure returned when an MPPC packet cannot be decoded.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Corrupt
+    UnsupportedType
+}
+
+/// RDP 4.0 (8 KiB) and RDP 5.0 (64 KiB) MPPC bulk decompressor.
+/// Holds the sliding history buffer; not safe for concurrent use.
+pub struct Decompressor {
+    priv history: std.bytes.Bytes
+    priv pos: u64
+    priv big: bool
+}
+
+/// Creates a new MPPC decompressor with no allocated history until first use.
+pub fn Decompressor.new() -> Decompressor {
+    Decompressor {
+        history: std.bytes.Bytes.new(),
+        pos: 0,
+        big: false,
+    }
+}
+
+/// Returns the current write offset within the history ring buffer.
+pub fn Decompressor.pos(d: Decompressor) -> u64 {
+    d.pos
+}
+
+/// Returns whether the decompressor is configured for 64 KiB (RDP 5.0) history.
+pub fn Decompressor.is_64k(d: Decompressor) -> bool {
+    d.big
+}
+
+/// Clears the history buffer and resets the position to 0 without reallocating.
+pub fn Decompressor.reset(mut d: Decompressor) {
+    d.pos = 0
+    zero_bytes(mut d.history)
+}
+
+/// Ensures the history buffer is allocated for either 8 KiB (`big == false`) or 64 KiB (`big == true`).
+pub fn Decompressor.set_type(mut d: Decompressor, big: bool) {
+    let size = if big { HISTORY_64K } else { HISTORY_8K }
+    if d.history.len() != size || d.big != big {
+        d.history = std.bytes.Bytes.zeroed(size)
+        d.pos = 0
+        d.big = big
+    }
+}
+
+/// Decompresses an MPPC packet and appends the decoded bytes to `out`.
+/// Returns the number of bytes appended. Reusing `out` after `out.clear()` avoids
+/// steady-state heap allocations.
+pub fn Decompressor.decompress_into(
+    mut d: Decompressor,
+    data: [u8],
+    flags: u8,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { Error } {
+    if (flags & (PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_FLUSHED)) == 0 {
+        out.push_bytes(data)
+        return data.len()
+    }
+    let compr_type = flags & PACKET_COMPR_TYPE_MASK
+    if compr_type == PACKET_COMPR_TYPE_8K {
+        d.set_type(false)
+    } else if compr_type == PACKET_COMPR_TYPE_64K {
+        d.set_type(true)
+    } else {
+        if (flags & (PACKET_COMPRESSED | PACKET_FLUSHED)) == 0 {
+            out.push_bytes(data)
+            return data.len()
+        }
+        fail .UnsupportedType
+    }
+    if (flags & PACKET_AT_FRONT) != 0 {
+        d.pos = 0
+    }
+    if (flags & PACKET_FLUSHED) != 0 {
+        d.pos = 0
+        zero_bytes(mut d.history)
+    }
+    if (flags & PACKET_COMPRESSED) == 0 {
+        out.push_bytes(data)
+        return data.len()
+    }
+
+    let start = d.pos
+    let end = decode_compressed(mut d.history, start, d.big, data)?
+    d.pos = end
+    let n = end - start
+    if n > 0 {
+        out.push_bytes(d.history.view_range(start, end))
+    }
+    n
+}
+
+/// Decompresses an MPPC packet and returns the decoded bytes as a new `Vec<u8>`.
+pub fn Decompressor.decompress(
+    mut d: Decompressor,
+    data: [u8],
+    flags: u8,
+) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let _ = d.decompress_into(data, flags, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Zeroes all bytes of `b` in place without changing its length or capacity.
+priv fn zero_bytes(mut b: std.bytes.Bytes) {
+    let n = b.len()
+    if n == 0 {
+        return
+    }
+    let dst = b.slice_mut(0, n)
+    let i: u64 = 0
+    if n >= 32 {
+        let z32 = std.simd.u8x32.splat(0)
+        while i + 32 <= n {
+            std.simd.u8x32.store(z32, mut dst, i)
+            i += 32
+        }
+    }
+    while i + 8 <= n {
+        std.bytes.store_u64_le_slice(mut dst, i, 0)
+        i += 8
+    }
+    while i < n {
+        dst[i] = 0
+        i += 1
+    }
+}
+
+/// MSB-first bit reader backed by a 64-bit accumulator.
+@derive(Copy)
+priv struct BitReader {
+    priv pos: u64
+    priv buf: u64
+    priv nbits: u64
+    priv rem: u64
+}
+
+priv fn bit_reader_new(data_len: u64) -> BitReader {
+    BitReader {
+        pos: 0,
+        buf: 0,
+        nbits: 0,
+        rem: data_len * 8,
+    }
+}
+
+@inline(always)
+priv fn bit_reader_refill(mut r: BitReader, data: [u8]) {
+    let data_len = data.len()
+    if data_len >= 8 && r.pos <= data_len - 8 {
+        r.buf |= std.bytes.load_u64_be(data, r.pos) >> r.nbits
+        r.pos += (63 - r.nbits) >> 3
+        r.nbits |= 56
+        return
+    }
+    bit_reader_refill_tail(mut r, data)
+}
+
+@inline(never)
+priv fn bit_reader_refill_tail(mut r: BitReader, data: [u8]) {
+    let data_len = data.len()
+    while r.nbits <= 56 && r.pos < data_len {
+        r.buf |= data[r.pos].to_u64() << (56 - r.nbits)
+        r.pos += 1
+        r.nbits += 8
+    }
+}
+
+@inline
+priv fn bit_reader_read_fast(mut r: BitReader, n: u64) -> u32 {
+    let v = (r.buf >> (64 - n)).to_u32()
+    r.buf <<= n
+    r.nbits -= n
+    r.rem -= n
+    v
+}
+
+priv fn bit_reader_read_checked(mut r: BitReader, data: [u8], n: u64) -> u32 fails { Error } {
+    if n == 0 {
+        return 0
+    }
+    if n > r.rem {
+        fail .Corrupt
+    }
+    if r.nbits < n {
+        bit_reader_refill(mut r, data)
+    }
+    bit_reader_read_fast(mut r, n)
+}
+
+priv fn read_offset(mut r: BitReader, data: [u8], big: bool) -> u64 fails { Error } {
+    if r.nbits < 19 {
+        return read_offset_slow(mut r, data, big)?
+    }
+    if big {
+        let p = r.buf >> 59
+        if p == 0b11111 {
+            return (bit_reader_read_fast(mut r, 11) & 0x3F).to_u64()
+        }
+        if p == 0b11110 {
+            return (bit_reader_read_fast(mut r, 13) & 0xFF).to_u64() + 64
+        }
+        if (p >> 1) == 0b1110 {
+            return (bit_reader_read_fast(mut r, 15) & 0x7FF).to_u64() + 320
+        }
+        return (bit_reader_read_fast(mut r, 19) & 0xFFFF).to_u64() + 2368
+    }
+    let p = r.buf >> 60
+    if p == 0b1111 {
+        return (bit_reader_read_fast(mut r, 10) & 0x3F).to_u64()
+    }
+    if p == 0b1110 {
+        return (bit_reader_read_fast(mut r, 12) & 0xFF).to_u64() + 64
+    }
+    (bit_reader_read_fast(mut r, 16) & 0x1FFF).to_u64() + 320
+}
+
+@inline(never)
+priv fn read_offset_slow(mut r: BitReader, data: [u8], big: bool) -> u64 fails { Error } {
+    if r.rem < 3 {
+        fail .Corrupt
+    }
+    if r.nbits < 5 {
+        bit_reader_refill(mut r, data)
+    }
+    if big {
+        let p = r.buf >> 59
+        if p == 0b11111 {
+            return (bit_reader_read_checked(mut r, data, 11)? & 0x3F).to_u64()
+        }
+        if p == 0b11110 {
+            return (bit_reader_read_checked(mut r, data, 13)? & 0xFF).to_u64() + 64
+        }
+        if (p >> 1) == 0b1110 {
+            return (bit_reader_read_checked(mut r, data, 15)? & 0x7FF).to_u64() + 320
+        }
+        return (bit_reader_read_checked(mut r, data, 19)? & 0xFFFF).to_u64() + 2368
+    }
+    let p = r.buf >> 60
+    if p == 0b1111 {
+        return (bit_reader_read_checked(mut r, data, 10)? & 0x3F).to_u64()
+    }
+    if p == 0b1110 {
+        return (bit_reader_read_checked(mut r, data, 12)? & 0xFF).to_u64() + 64
+    }
+    (bit_reader_read_checked(mut r, data, 16)? & 0x1FFF).to_u64() + 320
+}
+
+priv fn read_match_length(mut r: BitReader, data: [u8], big: bool) -> u64 fails { Error } {
+    let max_ones: u64 = if big { 14 } else { 11 }
+    if r.nbits < max_ones + 1 {
+        bit_reader_refill(mut r, data)
+    }
+    let k = std.u64.leading_zeros(~r.buf)
+    if k > max_ones || k + 1 > r.rem {
+        fail .Corrupt
+    }
+    r.buf <<= k + 1
+    r.nbits -= k + 1
+    r.rem -= k + 1
+    if k == 0 {
+        return 3
+    }
+    if k + 1 > r.rem {
+        fail .Corrupt
+    }
+    if r.nbits < k + 1 {
+        bit_reader_refill(mut r, data)
+    }
+    let extra = bit_reader_read_fast(mut r, k + 1).to_u64()
+    (1u64 << (k + 1)) + extra
+}
+
+@inline(never)
+priv fn copy_match_slow(mut hist: [u8], h_len: u64, pos: u64, offset: u64, length: u64)
+    requires hist.len() >= h_len && pos <= h_len && length <= h_len - pos
+{
+    if offset <= pos {
+        let src = pos - offset
+        if offset == 1 {
+            let b = hist[src]
+            let i: u64 = 0
+            if length >= 32 {
+                let v32 = std.simd.u8x32.splat(b)
+                while i + 32 <= length {
+                    std.simd.u8x32.store(v32, mut hist, pos + i)
+                    i += 32
+                }
+            }
+            if i + 16 <= length {
+                std.simd.u8x16.store(std.simd.u8x16.splat(b), mut hist, pos + i)
+                i += 16
+            }
+            if i + 8 <= length {
+                let v64 = b.to_u64() * 0x0101010101010101u64
+                std.bytes.store_u64_le_slice(mut hist, pos + i, v64)
+                i += 8
+            }
+            while i < length {
+                hist[pos + i] = b
+                i += 1
+            }
+            return
+        }
+        if offset == 4 && length >= 16 {
+            let px = std.bytes.load_u32_le(hist, src)
+            let i: u64 = 0
+            if length >= 32 {
+                let v32 = std.simd.u32x8.splat(px)
+                while i + 32 <= length {
+                    std.simd.u32x8.store(v32, mut hist, pos + i)
+                    i += 32
+                }
+            }
+            if i + 16 <= length {
+                std.simd.u32x4.store(std.simd.u32x4.splat(px), mut hist, pos + i)
+                i += 16
+            }
+            while i + 4 <= length {
+                std.bytes.store_u32_le_slice(mut hist, pos + i, px)
+                i += 4
+            }
+            while i < length {
+                hist[pos + i] = hist[src + (i & 3)]
+                i += 1
+            }
+            return
+        }
+        if offset == 2 && length >= 16 {
+            let p16 = std.bytes.load_u16_le(hist, src).to_u32()
+            let px = p16 | (p16 << 16)
+            let i: u64 = 0
+            if length >= 32 {
+                let v32 = std.simd.u32x8.splat(px)
+                while i + 32 <= length {
+                    std.simd.u32x8.store(v32, mut hist, pos + i)
+                    i += 32
+                }
+            }
+            if i + 16 <= length {
+                std.simd.u32x4.store(std.simd.u32x4.splat(px), mut hist, pos + i)
+                i += 16
+            }
+            while i + 4 <= length {
+                std.bytes.store_u32_le_slice(mut hist, pos + i, px)
+                i += 4
+            }
+            while i < length {
+                hist[pos + i] = hist[src + (i & 1)]
+                i += 1
+            }
+            return
+        }
+        if offset >= 32 {
+            let i: u64 = 0
+            while i + 32 <= length {
+                let v = std.simd.u8x32.load(hist, src + i)
+                std.simd.u8x32.store(v, mut hist, pos + i)
+                i += 32
+            }
+            if i + 16 <= length {
+                let v = std.simd.u8x16.load(hist, src + i)
+                std.simd.u8x16.store(v, mut hist, pos + i)
+                i += 16
+            }
+            while i + 8 <= length {
+                std.bytes.store_u64_le_slice(mut hist, pos + i, std.bytes.load_u64_le(hist, src + i))
+                i += 8
+            }
+            while i < length {
+                hist[pos + i] = hist[src + i]
+                i += 1
+            }
+            return
+        }
+        if offset >= 16 {
+            let i: u64 = 0
+            while i + 16 <= length {
+                let v = std.simd.u8x16.load(hist, src + i)
+                std.simd.u8x16.store(v, mut hist, pos + i)
+                i += 16
+            }
+            while i + 8 <= length {
+                std.bytes.store_u64_le_slice(mut hist, pos + i, std.bytes.load_u64_le(hist, src + i))
+                i += 8
+            }
+            while i < length {
+                hist[pos + i] = hist[src + i]
+                i += 1
+            }
+            return
+        }
+        if offset >= 8 {
+            let i: u64 = 0
+            while i + 8 <= length {
+                std.bytes.store_u64_le_slice(mut hist, pos + i, std.bytes.load_u64_le(hist, src + i))
+                i += 8
+            }
+            while i < length {
+                hist[pos + i] = hist[src + i]
+                i += 1
+            }
+            return
+        }
+        // Short overlapping match (3, 5, 6, 7, or short 2/4): seed `offset` bytes, then double.
+        if length <= 16 {
+            for i in 0..length {
+                hist[pos + i] = hist[src + i]
+            }
+            return
+        }
+        for i in 0..offset {
+            hist[pos + i] = hist[src + i]
+        }
+        let copied = offset
+        while copied < length {
+            let rem = length - copied
+            let step = if copied < rem { copied } else { rem }
+            let i: u64 = 0
+            while i + 16 <= step {
+                std.simd.u8x16.store(std.simd.u8x16.load(hist, pos + i), mut hist, pos + copied + i)
+                i += 16
+            }
+            while i < step {
+                hist[pos + copied + i] = hist[pos + i]
+                i += 1
+            }
+            copied += step
+        }
+        return
+    }
+    // Wrapped match: source begins before index 0, so it wraps to the end of the ring buffer.
+    let mask = h_len - 1
+    let base = pos + h_len - (offset & mask)
+    for i in 0..length {
+        hist[pos + i] = hist[(base + i) & mask]
+    }
+}
+
+priv fn decode_compressed(
+    mut history: std.bytes.Bytes,
+    start: u64,
+    big: bool,
+    data: [u8],
+) -> u64 fails { Error } {
+    let h_len = history.len()
+    let pos = start
+    if pos > h_len {
+        fail .Corrupt
+    }
+    let hist = history.slice_mut(0, h_len)
+    let r = bit_reader_new(data.len())
+    bit_reader_refill(mut r, data)
+    while r.rem >= 8 {
+        if r.nbits < 32 {
+            bit_reader_refill(mut r, data)
+        }
+        if (r.buf >> 63) == 0 {
+            if pos >= h_len {
+                fail .Corrupt
+            }
+            hist[pos] = bit_reader_read_fast(mut r, 8).to_u8()
+            pos += 1
+            continue
+        }
+        if (r.buf >> 62) == 0b10 {
+            if r.rem < 9 {
+                fail .Corrupt
+            }
+            let lit = (bit_reader_read_fast(mut r, 9) & 0x7F).to_u8() | 0x80
+            if pos >= h_len {
+                fail .Corrupt
+            }
+            hist[pos] = lit
+            pos += 1
+            continue
+        }
+        let offset = read_offset(mut r, data, big)?
+        if offset == 0 {
+            fail .Corrupt
+        }
+        let length = read_match_length(mut r, data, big)?
+        if length > h_len - pos {
+            fail .Corrupt
+        }
+        if offset <= pos && offset >= 8 && length <= 8 && pos + 8 <= h_len {
+            std.bytes.store_u64_le_slice(mut hist, pos, std.bytes.load_u64_le(hist, pos - offset))
+        } else {
+            copy_match_slow(mut hist, h_len, pos, offset, length)
+        }
+        pos += length
+    }
+    pos
+}

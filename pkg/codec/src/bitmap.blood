@@ -1,0 +1,398 @@
+namespace codec
+
+/// 256-entry RGBA palette stored as packed little-endian `u32` (`R | G<<8 | B<<16 | A<<24`).
+/// Intentionally non-`Copy` because it exceeds 64 bytes (1024 bytes).
+pub struct Palette {
+    pub entries: [u32; 256]
+}
+
+priv const SYS_PAL_HEAD: [u32; 10] = [
+    0xFF000000, // 0: Black
+    0xFF000080, // 1: Dark Red
+    0xFF008000, // 2: Dark Green
+    0xFF008080, // 3: Dark Yellow
+    0xFF800000, // 4: Dark Blue
+    0xFF800080, // 5: Dark Magenta
+    0xFF808000, // 6: Dark Cyan
+    0xFFC0C0C0, // 7: Light Gray
+    0xFFC0DCC0, // 8: Money Green
+    0xFFF0CAA6, // 9: Sky Blue
+]
+
+priv const SYS_PAL_GRAY: [u8; 20] = [
+    0x08, 0x12, 0x1C, 0x26, 0x30, 0x3A, 0x44, 0x4E, 0x58, 0x62,
+    0x6C, 0x76, 0x80, 0x8A, 0x94, 0x9E, 0xA8, 0xB2, 0xBC, 0xE6,
+]
+
+priv const SYS_PAL_TAIL: [u32; 10] = [
+    0xFFF0FBFF, // 246: Cream (FF FB F0)
+    0xFFA4A0A0, // 247: Medium Gray (A0 A0 A4)
+    0xFF808080, // 248: Dark Gray
+    0xFF0000FF, // 249: Red
+    0xFF00FF00, // 250: Green
+    0xFF00FFFF, // 251: Yellow
+    0xFFFF0000, // 252: Blue
+    0xFFFF00FF, // 253: Magenta
+    0xFFFFFF00, // 254: Cyan
+    0xFFFFFFFF, // 255: White
+]
+
+/// Returns the default Windows 256-color system palette.
+pub fn Palette.default_system() -> Palette {
+    let entries: [u32; 256] = [0xFF000000; 256]
+    for i in 0..10 {
+        entries[i] = SYS_PAL_HEAD[i]
+    }
+    let idx: u64 = 10
+    for r in 0..6 {
+        let rv = (r * 0x33).to_u32()
+        for g in 0..6 {
+            let gv = (g * 0x33).to_u32()
+            for b in 0..6 {
+                let bv = (b * 0x33).to_u32()
+                entries[idx] = rv | (gv << 8) | (bv << 16) | 0xFF000000
+                idx += 1
+            }
+        }
+    }
+    for i in 0..20 {
+        let v = SYS_PAL_GRAY[i].to_u32()
+        entries[226 + i] = v | (v << 8) | (v << 16) | 0xFF000000
+    }
+    for i in 0..10 {
+        entries[246 + i] = SYS_PAL_TAIL[i]
+    }
+    Palette { entries }
+}
+
+/// Updates palette entries from packed 3-byte RGB triples (setting alpha to 255).
+pub fn Palette.set_rgb(mut p: Palette, data: [u8], num_colors: u64) {
+    let n = if num_colors > 256 { 256 } else { num_colors }
+    let i: u64 = 0
+    while i < n && i * 3 + 2 < data.len() {
+        let r = data[i * 3].to_u32()
+        let g = data[i * 3 + 1].to_u32()
+        let b = data[i * 3 + 2].to_u32()
+        p.entries[i] = r | (g << 8) | (b << 16) | 0xFF000000
+        i += 1
+    }
+}
+
+/// Converts 8-bit paletted indices in `src` to packed RGBA32 pixels in `dst`.
+pub fn Palette.to_rgba(p: Palette, src: [u8], mut dst: [u8]) {
+    let dst_pix = dst.len() / 4
+    let n = if src.len() < dst_pix { src.len() } else { dst_pix }
+    if n == 0 { return }
+    let i: u64 = 0
+    while i + 4 <= n {
+        let p0 = p.entries[src[i].to_u64()].to_u64()
+        let p1 = p.entries[src[i + 1].to_u64()].to_u64()
+        let p2 = p.entries[src[i + 2].to_u64()].to_u64()
+        let p3 = p.entries[src[i + 3].to_u64()].to_u64()
+        write_u64_le_slice(mut dst, i * 4, p0 | (p1 << 32))
+        write_u64_le_slice(mut dst, i * 4 + 8, p2 | (p3 << 32))
+        i += 4
+    }
+    while i < n {
+        write_u32_le_slice(mut dst, i * 4, p.entries[src[i].to_u64()])
+        i += 1
+    }
+}
+
+/// Flips bitmap rows vertically in-place with zero heap allocation.
+/// `bpp` is bytes per pixel (e.g., 1, 2, 3, 4). Invalid or overflowing dimensions are ignored.
+pub fn flip_vertical(mut data: [u8], width: u64, height: u64, bpp: u64) {
+    if width == 0 || height <= 1 || bpp == 0 { return }
+    if bpp > std.u64.MAX / width { return }
+    let row_delta = width * bpp
+    if row_delta == 0 || row_delta > data.len() / height { return }
+    let half = height / 2
+    for i in 0..half {
+        let top = i * row_delta
+        let bot = (height - 1 - i) * row_delta
+        let j: u64 = 0
+        while j + 8 <= row_delta {
+            let a = read_u64_le_slice(data, top + j)
+            let b = read_u64_le_slice(data, bot + j)
+            write_u64_le_slice(mut data, top + j, b)
+            write_u64_le_slice(mut data, bot + j, a)
+            j += 8
+        }
+        while j < row_delta {
+            let tmp = data[top + j]
+            data[top + j] = data[bot + j]
+            data[bot + j] = tmp
+            j += 1
+        }
+    }
+}
+
+/// Converts 15-bit RGB555 pixels to opaque 32-bit RGBA pixels.
+pub fn rgb555_to_rgba(src: [u8], mut dst: [u8]) {
+    let sp = src.len() / 2
+    let dp = dst.len() / 4
+    let n = if sp < dp { sp } else { dp }
+    if n == 0 { return }
+    let n16 = n >> 4
+    let i: u64 = 0
+    if n16 > 0 {
+        rgb555_to_rgba_simd(src, mut dst, n16)
+        i = n16 << 4
+    }
+    while i < n {
+        let pel = read_u16_le_slice(src, i * 2).to_u32()
+        let r = ((pel >> 7) & 0x0000F8) | ((pel >> 12) & 0x000007)
+        let g = ((pel << 6) & 0x00F800) | ((pel << 1) & 0x000700)
+        let b = ((pel << 19) & 0xF80000) | ((pel << 14) & 0x070000)
+        write_u32_le_slice(mut dst, i * 4, r | g | b | 0xFF000000)
+        i += 1
+    }
+}
+
+/// Converts 16-bit RGB565 pixels to opaque 32-bit RGBA pixels.
+pub fn rgb565_to_rgba(src: [u8], mut dst: [u8]) {
+    let sp = src.len() / 2
+    let dp = dst.len() / 4
+    let n = if sp < dp { sp } else { dp }
+    if n == 0 { return }
+    let n16 = n >> 4
+    let i: u64 = 0
+    if n16 > 0 {
+        rgb565_to_rgba_simd(src, mut dst, n16)
+        i = n16 << 4
+    }
+    while i < n {
+        let pel = read_u16_le_slice(src, i * 2).to_u32()
+        let r5 = (pel >> 11) & 0x1F
+        let g6 = (pel >> 5) & 0x3F
+        let b5 = pel & 0x1F
+        let r = (r5 << 3) | (r5 >> 2)
+        let g = (g6 << 2) | (g6 >> 4)
+        let b = (b5 << 3) | (b5 >> 2)
+        write_u32_le_slice(mut dst, i * 4, r | (g << 8) | (b << 16) | 0xFF000000)
+        i += 1
+    }
+}
+
+/// Converts 24-bit BGR pixels to opaque 32-bit RGBA pixels.
+pub fn bgr24_to_rgba(src: [u8], mut dst: [u8]) {
+    let sp = src.len() / 3
+    let dp = dst.len() / 4
+    let n = if sp < dp { sp } else { dp }
+    if n == 0 { return }
+    let i: u64 = 0
+    if n >= 6 {
+        let n4 = (n - 2) >> 2
+        bgr24_to_rgba_simd(src, mut dst, n4)
+        i = n4 << 2
+    }
+    while i < n {
+        let s = i * 3
+        let d = i * 4
+        let px = src[s + 2].to_u32() |
+            (src[s + 1].to_u32() << 8) |
+            (src[s].to_u32() << 16) |
+            0xFF000000
+        write_u32_le_slice(mut dst, d, px)
+        i += 1
+    }
+}
+
+/// Converts 32-bit BGRA pixels to opaque 32-bit RGBA pixels.
+pub fn bgra32_to_rgba(src: [u8], mut dst: [u8]) {
+    let sp = src.len() / 4
+    let dp = dst.len() / 4
+    let npix = if sp < dp { sp } else { dp }
+    if npix == 0 { return }
+    let n8 = npix >> 3
+    let i: u64 = 0
+    if n8 > 0 {
+        bgra32_to_rgba_simd(src, mut dst, n8)
+        i = n8 << 3
+    }
+    while i < npix {
+        let s = i * 4
+        let v = read_u32_le_slice(src, s)
+        let out_v = ((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF) | 0xFF000000
+        write_u32_le_slice(mut dst, s, out_v)
+        i += 1
+    }
+}
+
+/// Encoding mode for `process_bitmap` and `process_bitmap_into`.
+/// Replaces paired `(is_compressed, no_hdr)` booleans so redundant combinations are unrepresentable.
+@derive(Copy, Eq, Show)
+pub enum BitmapEncoding {
+    /// Uncompressed bottom-up pixels.
+    Raw
+    /// Interleaved RLE compression (with bitmap compression header).
+    Rle
+    /// Compressed without `BITMAP_COMPRESSION_HDR`; 32 bpp decodes as RDP6 Planar when header bits 7-6 are zero.
+    CompressedNoHdr
+}
+
+/// Reusable scratch buffers for zero-allocation steady-state bitmap decoding.
+pub struct BitmapScratch {
+    pub raw: Vec<u8>
+    pub planar: PlanarScratch
+}
+
+/// Creates an empty `BitmapScratch`.
+pub fn BitmapScratch.new() -> BitmapScratch {
+    BitmapScratch {
+        raw: [],
+        planar: PlanarScratch.new(),
+    }
+}
+
+/// Creates a `BitmapScratch` pre-sized for `raw_cap` bytes and `planar_cap` slab bytes.
+pub fn BitmapScratch.with_capacity(raw_cap: u64, planar_cap: u64) -> BitmapScratch {
+    BitmapScratch {
+        raw: Vec.with_capacity(raw_cap),
+        planar: PlanarScratch.with_capacity(planar_cap),
+    }
+}
+
+priv fn ensure_vec_len(mut v: Vec<u8>, need: u64) {
+    if v.len() < need {
+        std.Vec.resize_u8(mut v, need, 0)
+    }
+}
+
+priv fn zero_slice(mut buf: [u8], from: u64, to: u64) {
+    let i = from
+    while i + 8 <= to {
+        write_u64_le_slice(mut buf, i, 0)
+        i += 8
+    }
+    while i < to {
+        buf[i] = 0
+        i += 1
+    }
+}
+
+priv fn convert_rows_top_down(
+    raw: [u8],
+    raw_bpp: u64,
+    bpp: u64,
+    width: u64,
+    height: u64,
+    pal: Palette,
+    mut dst: [u8],
+    dst_stride: u64,
+) {
+    let src_stride = width * raw_bpp
+    let row_bytes = width * 4
+    for y in 0..height {
+        let s_off = y * src_stride
+        let d_off = (height - 1 - y) * dst_stride
+        let src_row = raw[s_off..s_off + src_stride]
+        if bpp == 8 {
+            pal.to_rgba(src_row, mut dst[d_off..d_off + row_bytes])
+        } else if bpp == 15 {
+            rgb555_to_rgba(src_row, mut dst[d_off..d_off + row_bytes])
+        } else if bpp == 16 {
+            rgb565_to_rgba(src_row, mut dst[d_off..d_off + row_bytes])
+        } else if raw_bpp == 4 {
+            bgra32_to_rgba(src_row, mut dst[d_off..d_off + row_bytes])
+        } else {
+            bgr24_to_rgba(src_row, mut dst[d_off..d_off + row_bytes])
+        }
+    }
+}
+
+/// Decompresses, flips vertically, and converts a bitmap update into `dst` (top-down RGBA32)
+/// using caller-provided `scratch` for zero-allocation steady-state decoding.
+pub fn process_bitmap_into(
+    mut dst: [u8],
+    dst_stride: u64,
+    src: [u8],
+    width: u64,
+    height: u64,
+    bpp: u64,
+    encoding: BitmapEncoding,
+    pal: Palette,
+    mut scratch: BitmapScratch,
+) -> bool {
+    let .Some(_) = (try validate_dst(dst.len(), dst_stride, width, height)).ok() else {
+        return false
+    }
+
+    let is_compressed = !(encoding is .Raw)
+    let no_hdr = encoding is .CompressedNoHdr
+
+    // 32-bit compressed with NO_BITMAP_COMPRESSION_HDR: RDP6 Planar when bits 7-6 are zero.
+    if is_compressed && bpp == 32 && no_hdr && src.len() > 0 {
+        if (src[0] & 0xC0) == 0 {
+            let res = try decode_planar_into_with_scratch(mut dst, dst_stride, src, width, height, true, mut scratch.planar)
+            return res.is_ok()
+        }
+    }
+
+    let raw_bpp: u64 = if bpp == 8 {
+        1
+    } else if bpp == 15 || bpp == 16 {
+        2
+    } else if bpp == 24 {
+        3
+    } else if bpp == 32 {
+        if is_compressed { 3 } else { 4 }
+    } else {
+        return false
+    }
+
+    let raw_size = width * height * raw_bpp
+    if is_compressed {
+        ensure_vec_len(mut scratch.raw, raw_size)
+        let raw_mut = scratch.raw.slice_mut(0, raw_size)
+        let white: u32 = if bpp == 8 {
+            0xFF
+        } else if bpp == 15 {
+            0x7FFF
+        } else if bpp == 16 {
+            0xFFFF
+        } else {
+            0xFFFFFF
+        }
+        let (written, ok) = rle_decode_to(src, mut raw_mut, width * raw_bpp, raw_bpp, white)
+        if !ok { return false }
+        if written < raw_size {
+            zero_slice(mut raw_mut, written, raw_size)
+        }
+        convert_rows_top_down(scratch.raw.view_of(), raw_bpp, bpp, width, height, pal, mut dst, dst_stride)
+        return true
+    }
+
+    if src.len() >= raw_size {
+        convert_rows_top_down(src, raw_bpp, bpp, width, height, pal, mut dst, dst_stride)
+        return true
+    }
+
+    ensure_vec_len(mut scratch.raw, raw_size)
+    let raw_mut = scratch.raw.slice_mut(0, raw_size)
+    for i in 0..src.len() {
+        raw_mut[i] = src[i]
+    }
+    zero_slice(mut raw_mut, src.len(), raw_size)
+    convert_rows_top_down(scratch.raw.view_of(), raw_bpp, bpp, width, height, pal, mut dst, dst_stride)
+    true
+}
+
+/// Convenience wrapper allocating the output RGBA32 buffer and scratch storage.
+pub fn process_bitmap(
+    src: [u8],
+    width: u64,
+    height: u64,
+    bpp: u64,
+    encoding: BitmapEncoding,
+    pal: Palette,
+) -> Option<Vec<u8>> {
+    let rgba_len = (try validate_dimensions(width, height)).ok()?
+    let rgba = std.Vec.zeroed_u8(rgba_len)
+    let scratch = BitmapScratch.new()
+    let dst_mut = rgba.slice_mut(0, rgba_len)
+    if !process_bitmap_into(mut dst_mut, width * 4, src, width, height, bpp, encoding, pal, mut scratch) {
+        return .None
+    }
+    .Some(rgba)
+}

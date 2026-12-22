@@ -1,0 +1,709 @@
+namespace codec_clear
+
+// FreeRDP test vectors from libfreerdp/codec/test/TestFreeRDPCodecClear.c (Apache-2.0),
+// originally from MS-RDPEGFX 4.1.1.1.
+
+// example1 is a glyph hit on glyph 0x0011, an 8x9 bitmap.
+priv const EXAMPLE1: [u8; 4] = [0x03, 0xC3, 0x11, 0x00]
+
+// example2 is a 78x17 bitmap with one RLEX subcodec rectangle.
+priv const EXAMPLE2: [u8; 144] = [
+    0x00, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x82, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x4E, 0x00, 0x11, 0x00, 0x75, 0x00, 0x00, 0x00, 0x02, 0x0E, 0xFF, 0xFF, 0xFF, 0x00,
+    0x00, 0x00, 0xDB, 0xFF, 0xFF, 0x00, 0x3A, 0x90, 0xFF, 0xB6, 0x66, 0x66, 0xB6, 0xFF, 0xB6, 0x66,
+    0x00, 0x90, 0xDB, 0xFF, 0x00, 0x00, 0x3A, 0xDB, 0x90, 0x3A, 0x3A, 0x90, 0xDB, 0x66, 0x00, 0x00,
+    0xFF, 0xFF, 0xB6, 0x64, 0x64, 0x64, 0x11, 0x04, 0x11, 0x4C, 0x11, 0x4C, 0x11, 0x4C, 0x11, 0x4C,
+    0x11, 0x4C, 0x00, 0x47, 0x13, 0x00, 0x01, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x47, 0x16, 0x00,
+    0x11, 0x02, 0x00, 0x47, 0x29, 0x00, 0x11, 0x01, 0x00, 0x49, 0x0A, 0x00, 0x01, 0x00, 0x04, 0x00,
+    0x01, 0x00, 0x00, 0x4A, 0x0A, 0x00, 0x09, 0x00, 0x01, 0x00, 0x00, 0x47, 0x05, 0x00, 0x01, 0x01,
+    0x1C, 0x00, 0x01, 0x00, 0x11, 0x4C, 0x11, 0x4C, 0x11, 0x4C, 0x00, 0x47, 0x0D, 0x4D, 0x00, 0x4D,
+]
+
+// example3 is a 64x24 bitmap with a residual layer and a bands layer.
+priv const EXAMPLE3: [u8; 167] = [
+    0x00, 0xDF, 0x0E, 0x00, 0x00, 0x00, 0x8B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFE, 0xFE,
+    0xFE, 0xFF, 0x80, 0x05, 0xFF, 0xFF, 0xFF, 0x40, 0xFE, 0xFE, 0xFE, 0x40, 0x00, 0x00, 0x3F, 0x00,
+    0x03, 0x00, 0x0B, 0x00, 0xFE, 0xFE, 0xFE, 0xC5, 0xD0, 0xC6, 0xD0, 0xC7, 0xD0, 0x68, 0xD4, 0x69,
+    0xD4, 0x6A, 0xD4, 0x6B, 0xD4, 0x6C, 0xD4, 0x6D, 0xD4, 0x1A, 0xD4, 0x1A, 0xD4, 0xA6, 0xD0, 0x6E,
+    0xD4, 0x6F, 0xD4, 0x70, 0xD4, 0x71, 0xD4, 0x72, 0xD4, 0x73, 0xD4, 0x74, 0xD4, 0x21, 0xD4, 0x22,
+    0xD4, 0x23, 0xD4, 0x24, 0xD4, 0x25, 0xD4, 0xD9, 0xD0, 0xDA, 0xD0, 0xDB, 0xD0, 0xC5, 0xD0, 0xC5,
+    0xD0, 0xDC, 0xD0, 0xC2, 0xD0, 0x21, 0xD4, 0x22, 0xD4, 0x23, 0xD4, 0x24, 0xD4, 0x25, 0xD4, 0xC9,
+    0xD0, 0xCA, 0xD0, 0x5A, 0xD4, 0x2B, 0xD1, 0x28, 0xD1, 0x2C, 0xD1, 0x75, 0xD4, 0x27, 0xD4, 0x28,
+    0xD4, 0x29, 0xD4, 0x2A, 0xD4, 0x1A, 0xD4, 0x1A, 0xD4, 0x1A, 0xD4, 0xB7, 0xD0, 0xB8, 0xD0, 0xB9,
+    0xD0, 0xBA, 0xD0, 0xBB, 0xD0, 0xBC, 0xD0, 0xBD, 0xD0, 0xBE, 0xD0, 0xBF, 0xD0, 0xC0, 0xD0, 0xC1,
+    0xD0, 0xC2, 0xD0, 0xC3, 0xD0, 0xC4, 0xD0,
+]
+
+// example4 is a 7x15 bitmap with a glyph index and a bands layer.
+priv const EXAMPLE4: [u8; 86] = [
+    0x01, 0x0B, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xB6, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xB6, 0x66, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xB6, 0x66, 0xDB, 0x90, 0x3A, 0xFF, 0xFF,
+    0xB6, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x46, 0x91, 0x47, 0x91, 0x48, 0x91,
+    0x49, 0x91, 0x4A, 0x91, 0x1B, 0x91,
+]
+
+@derive(Copy)
+priv struct TestRng {
+    priv state: u64
+}
+
+@overflow(wrap)
+priv fn rng_next(mut r: TestRng) -> u64 {
+    r.state = r.state * 6364136223846793005u64 + 1442695040888963407u64
+    r.state
+}
+
+priv fn rng_n(mut r: TestRng, bound: u64) -> u64 {
+    (rng_next(mut r) >> 32) % bound
+}
+
+priv fn make_image(w: u64, h: u64, fill: u8) -> Vec<u8> {
+    let n = w * h * 4
+    let out = std.Vec.zeroed_u8(n)
+    if fill != 0 {
+        for i in 0..n {
+            out[i] = fill
+        }
+    }
+    out
+}
+
+priv fn pixel_eq(img: [u8], stride: u64, x: u64, y: u64, r: u8, g: u8, b: u8, a: u8) -> bool {
+    let o = y * stride + x * 4
+    img[o] == r && img[o + 1] == g && img[o + 2] == b && img[o + 3] == a
+}
+
+priv fn make_composition(flags: u8, seq: u8, residual: [u8], bands: [u8], subcodec: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(14 + residual.len() + bands.len() + subcodec.len())
+    out.push_byte(flags)
+    out.push_byte(seq)
+    out.push_u32_le(residual.len().to_u32())
+    out.push_u32_le(bands.len().to_u32())
+    out.push_u32_le(subcodec.len().to_u32())
+    out.push_bytes(residual)
+    out.push_bytes(bands)
+    out.push_bytes(subcodec)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_subcodec_rect(x: u16, y: u16, w: u16, h: u16, id: u8, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(13 + data.len())
+    out.push_u16_le(x)
+    out.push_u16_le(y)
+    out.push_u16_le(w)
+    out.push_u16_le(h)
+    out.push_u32_le(data.len().to_u32())
+    out.push_byte(id)
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn with_trailing_nul(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len() + 1)
+    out.push_bytes(src)
+    out.push_byte(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn check_vector_both(src: [u8], w: u64, h: u64) fails { Error } {
+    let d1 = Decoder.new()
+    let img1 = make_image(w, h, 0)
+    d1.decompress_into(mut img1.slice_mut(0, img1.len()), w * 4, src, w, h)?
+
+    let nul = with_trailing_nul(src)
+    let d2 = Decoder.new()
+    let img2 = make_image(w, h, 0)
+    d2.decompress_into(mut img2.slice_mut(0, img2.len()), w * 4, nul, w, h)?
+}
+
+test "FreeRDP example2, example3, example4 decode with and without trailing NUL" {
+    check_vector_both(EXAMPLE2, 78, 17)?
+    check_vector_both(EXAMPLE3, 64, 24)?
+    check_vector_both(EXAMPLE4, 7, 15)?
+    assert true
+}
+
+test "example1 glyph hit, replay, and empty cache rejection" {
+    let w: u64 = 8
+    let h: u64 = 9
+    let d = Decoder.new()
+    let fill = std.bytes.Bytes.with_capacity(20)
+    fill.push_byte(FLAG_GLYPH_INDEX)
+    fill.push_byte(0xC2)
+    fill.push_u16_le(0x0011)
+    fill.push_u32_le(4)
+    fill.push_u32_le(0)
+    fill.push_u32_le(0)
+    fill.push_bytes([0x10u8, 0x20, 0x30, (w * h).to_u8()])
+    let fill_img = make_image(w, h, 0)
+    d.decompress_into(mut fill_img.slice_mut(0, fill_img.len()), w * 4, fill, w, h)?
+
+    // Decode without and with trailing NUL byte.
+    let img1 = d.decompress(EXAMPLE1, w, h)?
+    for y in 0..h {
+        for x in 0..w {
+            assert pixel_eq(img1.view_of(), w * 4, x, y, 0x30, 0x20, 0x10, 0xFF)
+        }
+    }
+    d.seq_number = 0xC3
+    let ex1_nul = with_trailing_nul(EXAMPLE1)
+    let img2 = d.decompress(ex1_nul, w, h)?
+    for y in 0..h {
+        for x in 0..w {
+            assert pixel_eq(img2.view_of(), w * 4, x, y, 0x30, 0x20, 0x10, 0xFF)
+        }
+    }
+
+    // Empty cache hit fails with InvalidGlyphIndex.
+    let fresh = Decoder.new()
+    let res = try fresh.decompress(EXAMPLE1, w, h)
+    assert res is .Err(.InvalidGlyphIndex { index: 0x0011, .. })
+
+    // Invalid flags (HIT without INDEX) fails with InvalidFlags.
+    fresh.reset()
+    let bad_flags: [u8; 2] = [FLAG_GLYPH_HIT, 0]
+    assert (try fresh.decompress(bad_flags, w, h)) is .Err(.InvalidFlags { flags: 0x02 })
+
+    // Glyph index > MAX_GLYPH_INDEX (3999) fails with InvalidGlyphIndex.
+    let bad_idx: [u8; 4] = [FLAG_GLYPH_INDEX, 0, 0xA0, 0x0F]
+    fresh.reset()
+    assert (try fresh.decompress(bad_idx, 1, 1)) is .Err(.InvalidGlyphIndex { index: 4000, .. })
+
+    // Reset clears cached glyphs and sequence state.
+    d.reset()
+    assert (try d.decompress(EXAMPLE1, w, h)) is .Err(.InvalidGlyphIndex { index: 0x0011, .. })
+}
+
+test "example4 first column matches short V-bar BGR triples" {
+    let w: u64 = 7
+    let h: u64 = 15
+    let d = Decoder.new()
+    let img = d.decompress(EXAMPLE4, w, h)?
+    for y in 0..h {
+        let o = 29 + y * 3
+        assert pixel_eq(img.view_of(), w * 4, 0, y, EXAMPLE4[o + 2], EXAMPLE4[o + 1], EXAMPLE4[o], 0xFF)
+    }
+}
+
+test "example3 residual pixels outside band rows match expected colors" {
+    let w: u64 = 64
+    let h: u64 = 24
+    let d = Decoder.new()
+    let img = d.decompress(EXAMPLE3, w, h)?
+    assert pixel_eq(img.view_of(), w * 4, 5, 23, 0xFE, 0xFE, 0xFE, 0xFF)
+    assert pixel_eq(img.view_of(), w * 4, 5, 22, 0xFF, 0xFF, 0xFF, 0xFF)
+}
+
+test "sequence number validation and 255-to-0 wraparound" {
+    let d = Decoder.new()
+    let img = make_image(78, 17, 0)
+    d.decompress_into(mut img.slice_mut(0, img.len()), 78 * 4, EXAMPLE2, 78, 17)?
+    let repeat_res = try d.decompress_into(mut img.slice_mut(0, img.len()), 78 * 4, EXAMPLE2, 78, 17)
+    assert repeat_res is .Err(.SeqMismatch { got: 0x0D, expected: 0x0E })
+
+    let d2 = Decoder.new()
+    let p255 = make_composition(0, 255, [0u8, 0, 0, 1], [], [])
+    let p5 = make_composition(0, 5, [0u8, 0, 0, 1], [], [])
+    let p0 = make_composition(0, 0, [0u8, 0, 0, 1], [], [])
+    let p1 = make_composition(0, 1, [0u8, 0, 0, 1], [], [])
+    let dst = make_image(1, 1, 0)
+    d2.decompress_into(mut dst.slice_mut(0, 4), 4, p255, 1, 1)?
+    assert (try d2.decompress_into(mut dst.slice_mut(0, 4), 4, p5, 1, 1)) is .Err(.SeqMismatch { got: 5, expected: 0 })
+    d2.decompress_into(mut dst.slice_mut(0, 4), 4, p0, 1, 1)?
+    d2.decompress_into(mut dst.slice_mut(0, 4), 4, p1, 1, 1)?
+}
+
+test "subcodec empty rects, unknown ids, and wrapped NSCodec errors" {
+    let w: u64 = 2
+    let h: u64 = 2
+    let d = Decoder.new()
+
+    let ok_cases_raw = make_composition(0, 0, [], [], make_subcodec_rect(2, 2, 0, 0, SUBCODEC_RAW, []))
+    let _ = d.decompress(ok_cases_raw, w, h)?
+
+    let ok_cases_nsc = make_composition(0, 0, [], [], make_subcodec_rect(2, 2, 0, 0, SUBCODEC_NSCODEC, []))
+    d.reset()
+    let _ = d.decompress(ok_cases_nsc, w, h)?
+
+    let ok_cases_rlex = make_composition(0, 0, [], [], make_subcodec_rect(2, 2, 0, 0, SUBCODEC_RLEX, []))
+    d.reset()
+    let _ = d.decompress(ok_cases_rlex, w, h)?
+
+    let bad_empty_raw = make_composition(0, 0, [], [], make_subcodec_rect(0, 0, 0, 0, SUBCODEC_RAW, [1u8, 2, 3]))
+    d.reset()
+    assert (try d.decompress(bad_empty_raw, w, h)) is .Err(.InvalidSubcodec { id: 0, .. })
+
+    let bad_empty_id = make_composition(0, 0, [], [], make_subcodec_rect(0, 0, 0, 0, 99, []))
+    d.reset()
+    assert (try d.decompress(bad_empty_id, w, h)) is .Err(.InvalidSubcodec { id: 99, .. })
+
+    let bad_outside = make_composition(0, 0, [], [], make_subcodec_rect(3, 0, 0, 0, SUBCODEC_RAW, []))
+    d.reset()
+    assert (try d.decompress(bad_outside, w, h)) is .Err(.InvalidSubcodec { id: 0, .. })
+
+    let bad_ns = make_composition(0, 0, [], [], make_subcodec_rect(0, 0, 2, 2, SUBCODEC_NSCODEC, [1u8, 2, 3]))
+    d.reset()
+    assert (try d.decompress(bad_ns, w, h)) is .Err(.SubcodecFailed(_))
+}
+
+test "layer confinement prevents over-reading into adjacent layers" {
+    let w: u64 = 2
+    let h: u64 = 1
+    let d = Decoder.new()
+
+    // Residual declares 4 bytes with runLength escape 0xFF; band bytes MUST NOT be read.
+    let res: [u8; 4] = [0, 0, 0, 0xFF]
+    let band: [u8; 11] = [0; 11]
+    assert (try d.decompress(make_composition(0, 0, res, band, []), w, h)) is .Err(.Truncated { .. })
+
+    // Bands declares 11 bytes (header only); subcodec bytes MUST NOT be read.
+    let sub = make_subcodec_rect(0, 0, 1, 1, SUBCODEC_RAW, [1u8, 2, 3])
+    d.reset()
+    assert (try d.decompress(make_composition(0, 0, [], band, sub), w, h)) is .Err(.Truncated { .. })
+
+    // Subcodecs declares only header length (13) while trailing payload lies outside byteCount.
+    let pkt = std.bytes.Bytes.with_capacity(30)
+    pkt.push_byte(0)
+    pkt.push_byte(0)
+    pkt.push_u32_le(0)
+    pkt.push_u32_le(0)
+    pkt.push_u32_le(SUBCODEC_HEADER_LEN.to_u32())
+    pkt.push_u16_le(0)
+    pkt.push_u16_le(0)
+    pkt.push_u16_le(1)
+    pkt.push_u16_le(1)
+    pkt.push_u32_le(3)
+    pkt.push_byte(SUBCODEC_RAW)
+    pkt.push_bytes([1u8, 2, 3])
+    d.reset()
+    assert (try d.decompress(pkt, w, h)) is .Err(.Truncated { .. })
+}
+
+test "uncompressed subcodec composes only inside its rectangle" {
+    let w: u64 = 4
+    let h: u64 = 4
+    let raw: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    let src = make_composition(0, 0, [], [], make_subcodec_rect(1, 1, 2, 2, SUBCODEC_RAW, raw))
+    let img = make_image(w, h, 0xAA)
+    let d = Decoder.new()
+    d.decompress_into(mut img.slice_mut(0, img.len()), w * 4, src, w, h)?
+    for y in 0..h {
+        for x in 0..w {
+            if x >= 1 && x <= 2 && y >= 1 && y <= 2 {
+                let o = ((y - 1) * 2 + (x - 1)) * 3
+                assert pixel_eq(img.view_of(), w * 4, x, y, raw[o + 2], raw[o + 1], raw[o], 0xFF)
+            } else {
+                assert pixel_eq(img.view_of(), w * 4, x, y, 0xAA, 0xAA, 0xAA, 0xAA)
+            }
+        }
+    }
+}
+
+test "RLEX subcodec decodes runs and suites" {
+    let w: u64 = 4
+    let h: u64 = 1
+    let data: [u8; 9] = [2, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x03, 2]
+    let src = make_composition(0, 0, [], [], make_subcodec_rect(0, 0, 4, 1, SUBCODEC_RLEX, data))
+    let d = Decoder.new()
+    let img = d.decompress(src, w, h)?
+    assert pixel_eq(img.view_of(), w * 4, 0, 0, 3, 2, 1, 0xFF)
+    assert pixel_eq(img.view_of(), w * 4, 1, 0, 3, 2, 1, 0xFF)
+    assert pixel_eq(img.view_of(), w * 4, 2, 0, 3, 2, 1, 0xFF)
+    assert pixel_eq(img.view_of(), w * 4, 3, 0, 6, 5, 4, 0xFF)
+}
+
+test "NSCodec subcodec decodes into destination rectangle and obeys dataLen confinement" {
+    let w: u64 = 2
+    let h: u64 = 2
+    let ns = std.bytes.Bytes.with_capacity(32)
+    ns.push_u32_le(4)
+    ns.push_u32_le(4)
+    ns.push_u32_le(4)
+    ns.push_u32_le(0)
+    ns.push_bytes([1u8, 0, 0, 0])
+    ns.push_bytes([10u8, 20, 30, 40])
+    ns.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 0])
+    let src = make_composition(0, 0, [], [], make_subcodec_rect(0, 0, 2, 2, SUBCODEC_NSCODEC, ns))
+    let d = Decoder.new()
+    let img = d.decompress(src, w, h)?
+    assert pixel_eq(img.view_of(), w * 4, 0, 0, 10, 10, 10, 0xFF)
+    assert pixel_eq(img.view_of(), w * 4, 1, 0, 20, 20, 20, 0xFF)
+    assert pixel_eq(img.view_of(), w * 4, 0, 1, 30, 30, 30, 0xFF)
+    assert pixel_eq(img.view_of(), w * 4, 1, 1, 40, 40, 40, 0xFF)
+
+    // Strict subcodec dataLen confinement: NSCodec declares 20 bytes (header only,
+    // plane data sits in a second adjacent subcodec) and must NOT over-read.
+    let sc1 = std.bytes.Bytes.with_capacity(64)
+    sc1.push_u16_le(0)
+    sc1.push_u16_le(0)
+    sc1.push_u16_le(2)
+    sc1.push_u16_le(2)
+    sc1.push_u32_le(20)
+    sc1.push_byte(SUBCODEC_NSCODEC)
+    sc1.push_bytes(ns.view_of()[0..20])
+    // Adjacent second subcodec bytes (poison):
+    sc1.push_bytes([10u8, 20, 30, 40, 0, 0, 0, 0, 0, 0, 0, 0])
+    let confined = make_composition(0, 0, [], [], sc1)
+    d.reset()
+    assert (try d.decompress(confined, w, h)) is .Err(.SubcodecFailed(_))
+}
+
+priv fn make_band(vbars: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(11 + vbars.len())
+    out.push_bytes([0u8, 0, 1, 0, 0, 0, 2, 0])
+    out.push_bytes([0x11u8, 0x22, 0x33])
+    out.push_bytes(vbars)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "bands, V-bar hits, short V-bar cache hits, and cache reset" {
+    let w: u64 = 2
+    let h: u64 = 3
+    let d = Decoder.new()
+    let img = make_image(w, h, 0)
+
+    let first = make_composition(0, 0, [], make_band([0x01u8, 0x02, 0x77, 0x88, 0x99, 0x00, 0x80]), [])
+    d.decompress_into(mut img.slice_mut(0, img.len()), w * 4, first, w, h)?
+    for x in 0..w {
+        assert pixel_eq(img.view_of(), w * 4, x, 0, 0x33, 0x22, 0x11, 0xFF)
+        assert pixel_eq(img.view_of(), w * 4, x, 1, 0x99, 0x88, 0x77, 0xFF)
+        assert pixel_eq(img.view_of(), w * 4, x, 2, 0x33, 0x22, 0x11, 0xFF)
+    }
+
+    let second = make_composition(0, 1, [], make_band([0x00u8, 0x40, 0x00, 0x00, 0x40, 0x00]), [])
+    img = make_image(w, h, 0)
+    d.decompress_into(mut img.slice_mut(0, img.len()), w * 4, second, w, h)?
+    for x in 0..w {
+        assert pixel_eq(img.view_of(), w * 4, x, 0, 0x99, 0x88, 0x77, 0xFF)
+        assert pixel_eq(img.view_of(), w * 4, x, 1, 0x33, 0x22, 0x11, 0xFF)
+        assert pixel_eq(img.view_of(), w * 4, x, 2, 0x33, 0x22, 0x11, 0xFF)
+    }
+    assert d.vbar_cursor == 3 && d.short_cursor == 1
+
+    let third = make_composition(FLAG_CACHE_RESET, 2, [], make_band([0x00u8, 0x80, 0x00, 0x80]), [])
+    d.decompress_into(mut img.slice_mut(0, img.len()), w * 4, third, w, h)?
+    assert d.vbar_cursor == 0 && d.short_cursor == 0
+}
+
+test "V-bar hit height mismatch flushes pending batch before cursor wrap overwrite" {
+    let w: u64 = 3
+    let h: u64 = 3
+    let d = Decoder.new()
+    let img = make_image(w, h, 0)
+
+    let seed_band: [u8; 19] = [
+        0, 0, 0, 0, 0, 0, 1, 0,
+        0x00, 0x00, 0x00,
+        0x00, 0x02,
+        0x11, 0x22, 0x33,
+        0x44, 0x55, 0x66,
+    ]
+    d.decompress_into(mut img.slice_mut(0, img.len()), w * 4, make_composition(0, 0, [], seed_band, []), w, h)?
+
+    // Position cursor so col 0 writes slot 32767 and wraps onto slot 0.
+    d.vbar_cursor = VBAR_STORAGE_SIZE - 1
+    let band: [u8; 23] = [
+        0, 0, 2, 0, 0, 0, 2, 0,
+        0xAA, 0xBB, 0xCC,
+        0x00, 0x01, 0x01, 0x02, 0x03,
+        0x00, 0x80,
+        0x00, 0x01, 0xD1, 0xD2, 0xD3,
+    ]
+    img = make_image(w, h, 0)
+    d.decompress_into(mut img.slice_mut(0, img.len()), w * 4, make_composition(0, 1, [], band, []), w, h)?
+
+    assert pixel_eq(img.view_of(), w * 4, 0, 0, 0x03, 0x02, 0x01, 0xFF)
+    assert pixel_eq(img.view_of(), w * 4, 0, 1, 0xCC, 0xBB, 0xAA, 0xFF)
+    assert pixel_eq(img.view_of(), w * 4, 0, 2, 0xCC, 0xBB, 0xAA, 0xFF)
+
+    assert pixel_eq(img.view_of(), w * 4, 1, 0, 0x33, 0x22, 0x11, 0xFF)
+    assert pixel_eq(img.view_of(), w * 4, 1, 1, 0x66, 0x55, 0x44, 0xFF)
+    assert pixel_eq(img.view_of(), w * 4, 1, 2, 0x00, 0x00, 0x00, 0xFF)
+
+    assert pixel_eq(img.view_of(), w * 4, 2, 0, 0xD3, 0xD2, 0xD1, 0xFF)
+    assert pixel_eq(img.view_of(), w * 4, 2, 1, 0xCC, 0xBB, 0xAA, 0xFF)
+    assert pixel_eq(img.view_of(), w * 4, 2, 2, 0xCC, 0xBB, 0xAA, 0xFF)
+}
+
+test "short V-bar ring cursor wraps cleanly at 16384" {
+    let w: u64 = 2
+    let h: u64 = 2
+    let d = Decoder.new()
+    let img = make_image(w, h, 0)
+
+    // Warm caches and position short cursor at last slot.
+    let warmup = make_composition(0, 0, [], [0u8, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0x01, 1, 2, 3], [])
+    d.decompress_into(mut img.slice_mut(0, img.len()), w * 4, warmup, w, h)?
+    d.short_cursor = SHORT_VBAR_STORAGE_SIZE - 1
+
+    // Col 0 writes slot 16383 and wraps cursor to 0; col 1 writes slot 0.
+    let band: [u8; 21] = [
+        0, 0, 1, 0, 0, 0, 1, 0,
+        0x10, 0x20, 0x30,
+        0x00, 0x01, 0xA1, 0xA2, 0xA3,
+        0x00, 0x01, 0xB1, 0xB2, 0xB3,
+    ]
+    d.decompress_into(mut img.slice_mut(0, img.len()), w * 4, make_composition(0, 1, [], band, []), w, h)?
+    assert d.short_cursor == 1
+    assert pixel_eq(img.view_of(), w * 4, 0, 0, 0xA3, 0xA2, 0xA1, 0xFF)
+    assert pixel_eq(img.view_of(), w * 4, 1, 0, 0xB3, 0xB2, 0xB1, 0xFF)
+
+    // Short V-bar hit on slot 0 reads col 1's pixel.
+    let hit_band: [u8; 14] = [0, 0, 0, 0, 0, 0, 1, 0, 0x00, 0x00, 0x00, 0x00, 0x40, 0x01]
+    d.decompress_into(mut img.slice_mut(0, img.len()), w * 4, make_composition(0, 2, [], hit_band, []), w, h)?
+    assert pixel_eq(img.view_of(), w * 4, 0, 0, 0x00, 0x00, 0x00, 0xFF)
+    assert pixel_eq(img.view_of(), w * 4, 0, 1, 0xB3, 0xB2, 0xB1, 0xFF)
+}
+
+test "bad dimensions, strides, and destination buffer sizes rejected" {
+    let d = Decoder.new()
+    let buf0 = make_image(0, 0, 0)
+    let buf_ok = make_image(78, 17, 0)
+    let buf_short = make_image(78, 17, 0)
+
+    assert (try d.decompress_into(mut buf0.slice_mut(0, 0), 0, EXAMPLE2, 0, 17)) is .Err(.InvalidDimensions { .. })
+    assert (try d.decompress_into(mut buf0.slice_mut(0, 0), 312, EXAMPLE2, 78, 0)) is .Err(.InvalidDimensions { .. })
+    assert (try d.decompress_into(mut buf_ok.slice_mut(0, buf_ok.len()), 311, EXAMPLE2, 78, 17)) is .Err(.InvalidStride { .. })
+    assert (try d.decompress_into(mut buf_short.slice_mut(0, buf_short.len() - 1), 312, EXAMPLE2, 78, 17)) is .Err(.BufferTooSmall { .. })
+    assert (try d.decompress_into(mut buf_ok.slice_mut(0, buf_ok.len()), 0x40000, EXAMPLE2, 0x10000, 1)) is .Err(.InvalidDimensions { .. })
+    assert (try d.decompress_into(mut buf_ok.slice_mut(0, buf_ok.len()), 8193 * 4, EXAMPLE2, 8193, 1)) is .Err(.InvalidDimensions { .. })
+    assert (try d.decompress_into(mut buf_ok.slice_mut(0, buf_ok.len()), std.u64.MAX, EXAMPLE2, 2, 2)) is .Err(.InvalidStride { .. })
+}
+
+priv fn log2_floor_test(n: u64) -> u64 {
+    if n <= 1 {
+        0
+    } else {
+        63 - n.leading_zeros()
+    }
+}
+
+test "invariant INV-CODEC-3: exhaustive RLEX index pairs and dataLen confinement" {
+    let d = Decoder.new()
+    let dst = make_image(1, 1, 0)
+    let pkt = std.Vec.zeroed_u8(2 + 12 + 13 + 1 + 127 * 3 + 2)
+    for palette_count in 1..=127u64 {
+        let num_bits = log2_floor_test(palette_count - 1) + 1
+        assert num_bits >= 1 && num_bits <= 7
+        let stop_mask = (1u64 << num_bits.to_u32()) - 1
+        let suite_mask = (1u64 << (8 - num_bits).to_u32()) - 1
+        for packed in 0..256u64 {
+            let suite_depth = (packed >> num_bits.to_u32()) & suite_mask
+            let stop_index = packed & stop_mask
+            let start_index = (stop_index + 256 - suite_depth) & 0xFF
+            if start_index < palette_count && stop_index < palette_count {
+                assert start_index + suite_depth == stop_index
+            }
+            if palette_count == 127 || ((packed & 3) == 0 && palette_count <= 8) {
+                d.seq_number = 0
+                d.has_seq = true
+                let dl = 1 + palette_count * 3 + 2
+                let sub_len = 13 + dl
+                let total_len = 14 + sub_len
+                let p = pkt.slice_mut(0, total_len)
+                zero_bytes(mut p)
+                p[10] = sub_len.to_u8()
+                p[11] = (sub_len >> 8).to_u8()
+                p[18] = 1
+                p[20] = 1
+                p[22] = dl.to_u8()
+                p[23] = (dl >> 8).to_u8()
+                p[26] = SUBCODEC_RLEX
+                p[27] = palette_count.to_u8()
+                let seg_off = 28 + palette_count * 3
+                p[seg_off] = packed.to_u8()
+                p[seg_off + 1] = 0
+                let _ = try d.decompress_into(mut dst.slice_mut(0, 4), 4, p, 1, 1)
+            }
+        }
+    }
+
+    // RLEX subcodec declares dataLen = 1 (paletteCount = 4) with poison bytes past dataLen.
+    let confined: [u8; 34] = [
+        0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        20, 0, 0, 0,
+        0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, SUBCODEC_RLEX,
+        4,
+        1, 2, 3, 4, 5, 6,
+    ]
+    d.reset()
+    assert (try d.decompress_into(mut dst.slice_mut(0, 4), 4, confined, 1, 1)) is .Err(.Truncated { .. })
+}
+
+priv fn check_prefixes(src: [u8], w: u64, h: u64) {
+    let d = Decoder.new()
+    let dst = make_image(w, h, 0)
+    for n in 0..=src.len() {
+        d.reset()
+        let _ = try d.decompress_into(mut dst.slice_mut(0, dst.len()), w * 4, src[0..n], w, h)
+    }
+}
+
+priv fn check_corrupted_vector(mut rng: TestRng, mut shared: Decoder, base: [u8], w: u64, h: u64) {
+    let fresh = Decoder.new()
+    let max_buf = 80 * 60 * 4 + 60 * 4
+    let dst = std.Vec.zeroed_u8(max_buf)
+    let work = std.Vec.zeroed_u8(base.len())
+
+    for _ in 0..400 {
+        let copy_mut = work.slice_mut(0, base.len())
+        let _ = std.slice.copy_bytes(mut copy_mut, base)
+        let edits = 1 + rng_n(mut rng, 8)
+        for _ in 0..edits {
+            let idx = rng_n(mut rng, base.len())
+            copy_mut[idx] = rng_next(mut rng).to_u8()
+        }
+        let cut = if rng_n(mut rng, 4) == 0 {
+            rng_n(mut rng, base.len() + 1)
+        } else {
+            base.len()
+        }
+        let tw = w
+        let th = h
+        if rng_n(mut rng, 4) == 0 {
+            tw = 1 + rng_n(mut rng, 80)
+            th = 1 + rng_n(mut rng, 60)
+        }
+        let stride = tw * 4 + rng_n(mut rng, 2) * 4
+        let need = (th - 1) * stride + tw * 4
+        if rng_n(mut rng, 2) == 0 {
+            shared.seq_number = 0
+            shared.has_seq = true
+            let _ = try shared.decompress_into(mut dst.slice_mut(0, need), stride, work.view_of()[0..cut], tw, th)
+        } else {
+            fresh.reset()
+            let _ = try fresh.decompress_into(mut dst.slice_mut(0, need), stride, work.view_of()[0..cut], tw, th)
+        }
+    }
+}
+
+test "truncated prefixes and mutated vectors never trap" {
+    check_prefixes(EXAMPLE1, 8, 9)
+    check_prefixes(EXAMPLE2, 78, 17)
+    check_prefixes(EXAMPLE3, 64, 24)
+    check_prefixes(EXAMPLE4, 7, 15)
+
+    let rng = TestRng { state: 0x0123456789ABCDEF }
+    let shared = Decoder.new()
+    check_corrupted_vector(mut rng, mut shared, EXAMPLE1, 8, 9)
+    check_corrupted_vector(mut rng, mut shared, EXAMPLE2, 78, 17)
+    check_corrupted_vector(mut rng, mut shared, EXAMPLE3, 64, 24)
+    check_corrupted_vector(mut rng, mut shared, EXAMPLE4, 7, 15)
+
+    let dst = std.Vec.zeroed_u8(64 * 64 * 4 + 64 * 4)
+    let noise = std.Vec.zeroed_u8(200)
+    for _ in 0..400 {
+        let len = rng_n(mut rng, 200)
+        let n_mut = noise.slice_mut(0, len)
+        for i in 0..len {
+            n_mut[i] = rng_next(mut rng).to_u8()
+        }
+        if len > 1 {
+            n_mut[1] = 0
+        }
+        let tw = 1 + rng_n(mut rng, 64)
+        let th = 1 + rng_n(mut rng, 64)
+        let stride = tw * 4 + rng_n(mut rng, 2) * 4
+        let need = (th - 1) * stride + tw * 4
+        shared.seq_number = 0
+        shared.has_seq = true
+        let _ = try shared.decompress_into(mut dst.slice_mut(0, need), stride, noise.view_of()[0..len], tw, th)
+    }
+    assert true
+}
+
+test "property: arbitrary ClearCodec bytes and dimensions never trap" {
+    let d = Decoder.new()
+    let dst = std.Vec.zeroed_u8(64 * 64 * 4)
+    verify.property(verify.TrialOptions { seed: 42, trials: 120, name: "clear_untrusted_no_trap" }) { mut t =>
+        let raw = t.bytes(96)
+        let w = t.uint_span(1, 64)
+        let h = t.uint_span(1, 64)
+        d.reset()
+        let need = w * h * 4
+        let r = try d.decompress_into(mut dst.slice_mut(0, need), w * 4, raw, w, h)
+        r.is_ok() || r.is_err()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_steady_state(
+    mut d: Decoder,
+    mut dst: [u8],
+    stride: u64,
+    glyph_hit_pkt: [u8],
+    composite_pkt: [u8],
+    nscodec_pkt: [u8],
+    w: u64,
+    h: u64,
+) fails { Error } {
+    // 1. Glyph hit
+    d.seq_number = 10
+    d.has_seq = true
+    d.decompress_into(mut dst, stride, glyph_hit_pkt, w, h)?
+    // 2. Residual + bands (short V-bar miss + V-bar hit) + RAW subcodec
+    d.seq_number = 11
+    d.decompress_into(mut dst, stride, composite_pkt, w, h)?
+    // 3. NSCodec subcodec using pre-warmed scratch
+    d.seq_number = 12
+    d.decompress_into(mut dst, stride, nscodec_pkt, w, h)?
+}
+
+test "steady-state decompress_into performs zero heap allocations" {
+    let w: u64 = 4
+    let h: u64 = 4
+    let stride = w * 4
+    let dst = make_image(w, h, 0)
+    let d = Decoder.new()
+
+    // Seed glyph slot 5.
+    let seed_glyph = std.bytes.Bytes.with_capacity(24)
+    seed_glyph.push_byte(FLAG_GLYPH_INDEX)
+    seed_glyph.push_byte(0)
+    seed_glyph.push_u16_le(5)
+    seed_glyph.push_u32_le(4)
+    seed_glyph.push_u32_le(0)
+    seed_glyph.push_u32_le(0)
+    seed_glyph.push_bytes([0x11u8, 0x22, 0x33, (w * h).to_u8()])
+    d.decompress_into(mut dst.slice_mut(0, dst.len()), stride, seed_glyph, w, h)?
+
+    let glyph_hit: [u8; 4] = [FLAG_GLYPH_INDEX | FLAG_GLYPH_HIT, 10, 5, 0]
+    let res: [u8; 4] = [0x01, 0x02, 0x03, (w * h).to_u8()]
+    let band: [u8; 21] = [
+        0, 0, 1, 0, 0, 0, 1, 0,
+        0x10, 0x20, 0x30,
+        0x00, 0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        0x00, 0x80,
+    ]
+    let raw_rect = make_subcodec_rect(2, 2, 2, 2, SUBCODEC_RAW, [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    let composite = make_composition(0, 11, res, band, raw_rect)
+
+    // Pre-warm NSCodec scratch with an RLE-compressed plane (12 bytes of 10 + 4 tail bytes).
+    let ns = std.bytes.Bytes.with_capacity(64)
+    ns.push_u32_le(7)
+    ns.push_u32_le(16)
+    ns.push_u32_le(16)
+    ns.push_u32_le(0)
+    ns.push_bytes([1u8, 0, 0, 0])
+    ns.push_bytes([10u8, 10, 10, 1, 2, 3, 4])
+    ns.push_bytes([0u8; 16])
+    ns.push_bytes([0u8; 16])
+    let nscodec_pkt = make_composition(0, 12, [], [], make_subcodec_rect(0, 0, 4, 4, SUBCODEC_NSCODEC, ns))
+
+    // Warm up caches and scratch buffers once.
+    d.seq_number = 10
+    d.has_seq = true
+    d.decompress_into(mut dst.slice_mut(0, dst.len()), stride, glyph_hit, w, h)?
+    d.seq_number = 11
+    d.decompress_into(mut dst.slice_mut(0, dst.len()), stride, composite, w, h)?
+    d.seq_number = 12
+    d.decompress_into(mut dst.slice_mut(0, dst.len()), stride, nscodec_pkt, w, h)?
+
+    // Now enforce zero heap allocations across all layers.
+    run_zero_alloc_steady_state(mut d, mut dst.slice_mut(0, dst.len()), stride, glyph_hit, composite, nscodec_pkt, w, h)?
+    assert pixel_eq(dst.view_of(), stride, 3, 3, 4, 4, 4, 0xFF)
+}

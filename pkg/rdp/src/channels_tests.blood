@@ -1,0 +1,412 @@
+namespace rdp
+
+priv fn make_svc_pkt(total: u32, flags: u32, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8 + payload.len())
+    out.push_u32_le(total)
+    out.push_u32_le(flags)
+    if payload.len() > 0 {
+        out.push_bytes(payload)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_drdynvc_create(ch_id: u8, name: str) -> Vec<u8> {
+    let hdr = drdynvc.Header { cb_ch_id: 0, sp: 0, cmd: drdynvc.CMD_CREATE }
+    let out = std.bytes.Bytes.with_capacity(3 + name.len())
+    out.push_byte(hdr.encode())
+    out.push_byte(ch_id)
+    out.push_str(name)
+    out.push_byte(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_drdynvc_close(ch_id: u8) -> Vec<u8> {
+    let hdr = drdynvc.Header { cb_ch_id: 0, sp: 0, cmd: drdynvc.CMD_CLOSE }
+    let out: Vec<u8> = [hdr.encode(), ch_id]
+    out
+}
+
+priv fn make_drdynvc_data(ch_id: u8, payload: [u8]) -> Vec<u8> {
+    let hdr = drdynvc.Header { cb_ch_id: 0, sp: 0, cmd: drdynvc.CMD_DATA }
+    let out = std.bytes.Bytes.with_capacity(2 + payload.len())
+    out.push_byte(hdr.encode())
+    out.push_byte(ch_id)
+    if payload.len() > 0 {
+        out.push_bytes(payload)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_drdynvc_data_first_u16(ch_id: u8, total: u16, payload: [u8]) -> Vec<u8> {
+    let hdr = drdynvc.Header { cb_ch_id: 0, sp: 1, cmd: drdynvc.CMD_DATA_FIRST }
+    let out = std.bytes.Bytes.with_capacity(4 + payload.len())
+    out.push_byte(hdr.encode())
+    out.push_byte(ch_id)
+    out.push_u16_le(total)
+    if payload.len() > 0 {
+        out.push_bytes(payload)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_repeat_bytes(b: u8, count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count {
+        out.push_byte(b)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn svc_flags_from_wire(wire_pkt: [u8]) -> u32 {
+    // TPKT(4) + X224(3) + MCS(7 or 8) + SVC length(4) + SVC flags(4).
+    let mcs_off: u64 = 7
+    let mcs_hdr_len: u64 = if (wire_pkt[mcs_off + 6] & 0x80) != 0 { 8 } else { 7 }
+    std.bytes.load_u32_le(wire_pkt, mcs_off + mcs_hdr_len + 4)
+}
+
+priv fn split_tpkt_frames(stream: [u8]) -> Vec<Vec<u8>> {
+    let frames: Vec<Vec<u8>> = []
+    let pos: u64 = 0
+    while pos + 4 <= stream.len() {
+        let total = ((stream[pos + 2].to_u64() << 8) | stream[pos + 3].to_u64())
+        let b = std.bytes.Bytes.with_capacity(total)
+        b.push_bytes(stream[pos..(pos + total)])
+        frames.push(std.bytes.Bytes.into_vec(move b))
+        pos += total
+    }
+    frames
+}
+
+priv fn last_drdynvc_create_code(tx: [u8]) -> u32 {
+    let frames = split_tpkt_frames(tx)
+    let last = frames[frames.len() - 1].view_of()
+    // TPKT(4) + X224(3) + MCS(7 or 8) + SVC(8) + DYNVC_HDR(1) + chID(1) + code(4)
+    let mcs_hdr_len: u64 = if (last[7 + 6] & 0x80) != 0 { 8 } else { 7 }
+    std.bytes.load_u32_le(last, 7 + mcs_hdr_len + 8 + 2)
+}
+
+test "send_channel sets SHOW_PROTOCOL only for cliprdr" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()) } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+        defer Client.close(move c)
+        c.user_id = 1001
+        c.channel_id_map.insert("cliprdr", 1004)
+        c.channel_id_map.insert("drdynvc", 1005)
+        c.send_channel("cliprdr", [1, 2])?
+        c.send_channel("drdynvc", [3])?
+        let tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        let frames = split_tpkt_frames(tx)
+        assert frames.len() == 2
+        assert svc_flags_from_wire(frames[0]) == (CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST | CHANNEL_FLAG_SHOW_PROTOCOL)
+        assert svc_flags_from_wire(frames[1]) == (CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST)
+        assert (try c.send_channel("missing", [1])) is .Err(.ChannelNotOpen { .. })
+    }
+}
+
+test "static channel single, multi-chunk retention, and error paths" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    provide { wire.Transport.Memory(move pipe), std.Log.Null } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32).with_static_channel("testch"))
+        defer Client.close(move c)
+        c.channel_id_map.insert("testch", 1005)
+        c.rebuild_static_by_id()
+
+        // Single-chunk PDU dispatches without retaining reassembly buffer.
+        assert c.handle_static_channel_data(1005, make_svc_pkt(4, CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, [0xDE, 0xAD, 0xBE, 0xEF]))?
+        let evs = c.drain_events()
+        assert evs.len() == 1
+        assert evs[0] == Event.StaticChannelData { name: "testch", data: [0xDE, 0xAD, 0xBE, 0xEF] }
+        let .Some(st0) = c.static_channels.get_view("testch") else {
+            assert false
+            return
+        }
+        assert st0.buf.cap() == 0
+
+        // Multi-chunk PDU within 256 KiB retains buffer capacity.
+        let med_half = make_repeat_bytes(0x55, 40 * 1024)
+        assert c.handle_static_channel_data(1005, make_svc_pkt(80 * 1024, CHANNEL_FLAG_FIRST, med_half))?
+        assert c.handle_static_channel_data(1005, make_svc_pkt(80 * 1024, CHANNEL_FLAG_LAST, med_half))?
+        let evs2 = c.drain_events()
+        assert evs2.len() == 1
+        assert evs2[0] is .StaticChannelData { data, .. } && data.len() == 80 * 1024
+        let .Some(st1) = c.static_channels.get_view("testch") else {
+            assert false
+            return
+        }
+        assert st1.buf.cap() >= 80 * 1024
+
+        // Huge multi-chunk PDU (>256 KiB) releases buffer after completion.
+        let big_half = make_repeat_bytes(0x77, 150 * 1024)
+        assert c.handle_static_channel_data(1005, make_svc_pkt(300 * 1024, CHANNEL_FLAG_FIRST, big_half))?
+        assert c.handle_static_channel_data(1005, make_svc_pkt(300 * 1024, CHANNEL_FLAG_LAST, big_half))?
+        let evs3 = c.drain_events()
+        assert evs3.len() == 1
+        assert evs3[0] is .StaticChannelData { data, .. } && data.len() == 300 * 1024
+        let .Some(st2) = c.static_channels.get_view("testch") else {
+            assert false
+            return
+        }
+        assert st2.buf.cap() == 0
+
+        // Unknown channel returns false.
+        assert !c.handle_static_channel_data(1999, [1, 2])?
+        // Empty payload errors cleanly.
+        assert (try c.handle_static_channel_data(1005, b"")).is_err()
+        // Orphan Last chunk ignored safely.
+        assert c.handle_static_channel_data(1005, make_svc_pkt(4, CHANNEL_FLAG_LAST, [3, 4]))?
+        assert c.drain_events().len() == 0
+        // Truncated single-chunk errors.
+        assert (try c.handle_static_channel_data(1005, make_svc_pkt(10, CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, [1, 2]))).is_err()
+        // Truncated multi-chunk errors and resets state.
+        assert c.handle_static_channel_data(1005, make_svc_pkt(10, CHANNEL_FLAG_FIRST, [1, 2]))?
+        assert (try c.handle_static_channel_data(1005, make_svc_pkt(10, CHANNEL_FLAG_LAST, [3, 4]))).is_err()
+        let .Some(st3) = c.static_channels.get_view("testch") else {
+            assert false
+            return
+        }
+        assert !st3.active
+        // Intermediate padding overflow fails closed.
+        assert c.handle_static_channel_data(1005, make_svc_pkt(16, CHANNEL_FLAG_FIRST, make_repeat_bytes(1, 16)))?
+        assert (try c.handle_static_channel_data(1005, make_svc_pkt(16, 0, make_repeat_bytes(2, 4097)))).is_err()
+        let .Some(st4) = c.static_channels.get_view("testch") else {
+            assert false
+            return
+        }
+        assert !st4.active
+        // Trailing padding within cap trims cleanly to declared total.
+        let want16 = make_repeat_bytes(0x42, 16)
+        let tail = std.bytes.Bytes.new()
+        tail.push_bytes(want16[8..16])
+        tail.push_bytes([0xDE, 0xAD, 0xBE, 0xEF])
+        assert c.handle_static_channel_data(1005, make_svc_pkt(16, CHANNEL_FLAG_FIRST, want16[0..8]))?
+        assert c.handle_static_channel_data(1005, make_svc_pkt(16, CHANNEL_FLAG_LAST, tail.view_of()))?
+        assert c.drain_events()[0] == Event.StaticChannelData { name: "testch", data: want16 }
+    }
+}
+
+test "drdynvc caps version negotiation and display control resize queueing" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()), std.Log.Null } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32).with_display_control(true))
+        defer Client.close(move c)
+        c.user_id = 1001
+        c.channel_id_map.insert("drdynvc", 1005)
+        c.init_display_control(1005)
+
+        // Version 1 rejected; version 3 negotiated down to version 2.
+        assert (try c.handle_drdynvc(drdynvc.CapsPdu { version: 1 }.encode())).is_err()
+        c.handle_drdynvc(drdynvc.CapsPdu { version: 3 }.encode())?
+        let tx_caps = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        assert tx_caps.len() > 0
+
+        // Non-positive resize dimensions rejected.
+        assert (try c.request_resize(0, 720)).is_err()
+        assert (try c.request_resize(1280, 0)).is_err()
+
+        // Resize before caps is queued and sent once caps arrive.
+        c.handle_drdynvc(make_drdynvc_create(4, rdpedisp.CHANNEL_NAME))?
+        c.request_resize(1920, 1080)?
+        assert !c.display_control_ready()
+        assert c.display_control.has_pending
+
+        let _ = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        let caps = std.bytes.Bytes.with_capacity(20)
+        caps.push_u32_le(rdpedisp.PDU_TYPE_CAPS)
+        caps.push_u32_le(20)
+        caps.push_u32_le(1)
+        caps.push_u32_le(1920)
+        caps.push_u32_le(1080)
+        c.handle_drdynvc(make_drdynvc_data(4, caps.view_of()))?
+        assert c.display_control_ready()
+        assert !c.display_control.has_pending
+        assert c.drain_events().contains(Event.DisplayControlReady)
+        let tx_resize = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        assert tx_resize.len() > 0
+
+        // Area above server max_monitor_area_size rejected.
+        assert (try c.request_resize(2560, 1440)).is_err()
+    }
+}
+
+test "dynamic channel lifecycle, zero ID rejection, and collision eviction" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()), std.Log.Null } {
+        let c = Client.new(
+            ClientConfig.new("example.com", "u", "p", 1280, 720, 32)
+                .with_graphics(true)
+                .with_dynamic_channel("custom::a")
+                .with_dynamic_channel("custom::b")
+                .with_dynamic_channel("custom::c"),
+        )
+        defer Client.close(move c)
+        c.user_id = 1001
+        c.channel_id_map.insert("drdynvc", 1005)
+        c.init_display_control(1005)
+        c.rebuild_static_by_id()
+
+        assert (try c.send_dynamic_channel("missing", [1])).is_err()
+        assert (try c.send_dynamic_channel("custom::a", [1])).is_err()
+
+        // ID 0 must be rejected across display control, graphics, and custom channels.
+        let names: [str; 3] = [rdpedisp.CHANNEL_NAME, GRAPHICS_CHANNEL_NAME, "custom::a"]
+        for name in names {
+            c.handle_drdynvc(make_drdynvc_create(0, name))?
+            let tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+            assert last_drdynvc_create_code(tx) == drdynvc.CREATE_RESULT_NO_LISTENER
+        }
+        assert c.display_control.disp_channel_id == 0
+        assert c.graphics_channel_id() == 0
+        assert c.drain_events().len() == 0
+
+        // custom::a on ID 5 -> rdpedisp evicts custom::a.
+        c.handle_drdynvc(make_drdynvc_create(5, "custom::a"))?
+        let tx_a = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        assert last_drdynvc_create_code(tx_a) == drdynvc.CREATE_RESULT_OK
+        assert c.drain_events()[0] == Event.DynamicChannelOpened { name: "custom::a", channel_id: 5 }
+
+        c.handle_drdynvc(make_drdynvc_create(5, rdpedisp.CHANNEL_NAME))?
+        assert c.display_control.disp_channel_id == 5
+        assert (try c.send_dynamic_channel("custom::a", [1])).is_err()
+
+        let caps = std.bytes.Bytes.with_capacity(20)
+        caps.push_u32_le(rdpedisp.PDU_TYPE_CAPS)
+        caps.push_u32_le(20)
+        caps.push_u32_le(1)
+        caps.push_u32_le(8192)
+        caps.push_u32_le(8192)
+        c.handle_drdynvc(make_drdynvc_data(5, caps.view_of()))?
+        assert c.display_control_ready()
+        assert c.drain_events()[0] == Event.DisplayControlReady
+
+        // Graphics reuses ID 5 -> evicts rdpedisp.
+        c.handle_drdynvc(make_drdynvc_create(5, GRAPHICS_CHANNEL_NAME))?
+        assert c.display_control.disp_channel_id == 0
+        assert !c.display_control_ready()
+        assert c.graphics_channel_id() == 5
+        assert c.drain_events()[0] == Event.GraphicsOpened
+
+        // Partial gfx message evicted when custom::b reuses ID 5.
+        c.handle_drdynvc(make_drdynvc_data_first_u16(5, 20, b"part"))?
+        assert c.display_control.gfx_active
+        c.handle_drdynvc(make_drdynvc_create(5, "custom::b"))?
+        assert c.graphics_channel_id() == 0
+        assert !c.display_control.gfx_active
+        assert c.drain_events()[0] == Event.DynamicChannelOpened { name: "custom::b", channel_id: 5 }
+
+        c.handle_drdynvc(make_drdynvc_data(5, b"to-b"))?
+        assert c.drain_events()[0] == Event.DynamicChannelData { name: "custom::b", channel_id: 5, data: b"to-b" }
+
+        // Multi-chunk send fragments across static VC chunks.
+        let _ = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        c.send_dynamic_channel("custom::b", make_repeat_bytes(0x5A, CHANNEL_CHUNK_LENGTH * 2 + 10))?
+        let frag_tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        let frag_frames = split_tpkt_frames(frag_tx)
+        assert frag_frames.len() >= 3
+
+        // Multi-chunk receive reassembly on custom::b.
+        let msg40 = make_repeat_bytes(0x61, 40)
+        c.handle_drdynvc(make_drdynvc_data_first_u16(5, 40, msg40[0..15]))?
+        assert c.drain_events().len() == 0
+        c.handle_drdynvc(make_drdynvc_data(5, msg40[15..40]))?
+        assert c.drain_events()[0] == Event.DynamicChannelData { name: "custom::b", channel_id: 5, data: msg40 }
+
+        // Close custom::b.
+        c.handle_drdynvc(make_drdynvc_close(5))?
+        assert c.drain_events()[0] == Event.DynamicChannelClosed { name: "custom::b", channel_id: 5 }
+        assert (try c.send_dynamic_channel("custom::b", [1])).is_err()
+    }
+}
+
+test "graphics reassembly, trailing padding truncation, ZGFX reopen reset, and buffer recycling" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    provide { wire.Transport.Memory(move pipe), std.Log.Null } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32).with_graphics(true))
+        defer Client.close(move c)
+        c.user_id = 1001
+        c.channel_id_map.insert("drdynvc", 1005)
+        c.init_display_control(1005)
+
+        // Open channel 7.
+        c.handle_drdynvc(make_drdynvc_create(7, GRAPHICS_CHANNEL_NAME))?
+        assert c.drain_events()[0] == Event.GraphicsOpened
+
+        // 3-piece uncompressed RDP_SEGMENTED_DATA.
+        let msg = std.bytes.Bytes.new()
+        msg.push_bytes([0xE0, 0x04])
+        for _ in 0..10 { msg.push_str("pdu!") }
+        let mview = msg.view_of()
+        c.handle_drdynvc(make_drdynvc_data_first_u16(7, mview.len().to_u16(), mview[0..10]))?
+        assert c.drain_events().len() == 0
+        c.handle_drdynvc(make_drdynvc_data(7, mview[10..30]))?
+        assert c.drain_events().len() == 0
+        c.handle_drdynvc(make_drdynvc_data(7, mview[30..mview.len()]))?
+        let evs = c.drain_events()
+        assert evs.len() == 1
+        let first_ev = std.mem.replace(mut evs[0], .GraphicsOpened)
+        match move first_ev {
+            .GraphicsData(pdus) => {
+                assert pdus.view_of() == mview[2..mview.len()]
+                c.recycle_graphics_buf(move pdus)
+            }
+            _ => assert false
+        }
+
+        // Single-chunk DYNVC_DATA_FIRST trims trailing padding bytes.
+        let hdr = drdynvc.Header { cb_ch_id: 0, sp: 0, cmd: drdynvc.CMD_DATA_FIRST }
+        let padded: Vec<u8> = [hdr.encode(), 7, 6, 0xE0, 0x04, 'O', 'K', '!', '?', 0xDE, 0xAD, 0xBE]
+        c.handle_drdynvc(padded)?
+        let evs2 = c.drain_events()
+        assert evs2.len() == 1
+        assert evs2[0] == Event.GraphicsData(b"OK!?")
+
+        // Close and reopen resets ZGFX history in place.
+        c.handle_drdynvc(make_drdynvc_close(7))?
+        assert c.drain_events()[0] == Event.GraphicsClosed
+        c.handle_drdynvc(make_drdynvc_create(8, GRAPHICS_CHANNEL_NAME))?
+        assert c.drain_events()[0] == Event.GraphicsOpened
+        c.handle_drdynvc(make_drdynvc_data(8, [0xE0, 0x04, 'r', 'e', 'o', 'p', 'e', 'n']))?
+        assert c.drain_events()[0] == Event.GraphicsData(b"reopen")
+
+        // Empty payload recycles without emitting event; corrupt ZGFX errors and recycles.
+        c.handle_graphics_data([0xE0, 0x04])?
+        assert c.drain_events().len() == 0
+        assert (try c.handle_graphics_data([0xFF])).is_err()
+
+        // Oversized (>4 MiB) and empty buffers are dropped by recycle_graphics_buf.
+        let pool_before: u64 = match c.graphics {
+            .Some(g) => g.buf_pool.len()
+            .None => 0
+        }
+        let empty_buf: Vec<u8> = []
+        c.recycle_graphics_buf(move empty_buf)
+        let pool_after: u64 = match c.graphics {
+            .Some(g) => g.buf_pool.len()
+            .None => 0
+        }
+        assert pool_after == pool_before
+    }
+}
+
+test "client close_in_place and secure_settings_exchange zeroize password and packet buffer" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    provide { wire.Transport.Memory(move pipe), std.Log.Null } {
+        let secret = "SuperSecretRDPPassword!1234567890"
+        let c = Client.new(ClientConfig.new("example.com", "alice", secret, 1280, 720, 32))
+        defer Client.close(move c)
+        c.user_id = 1001
+        c.channel_id_map.insert("global", 1003)
+
+        c.secure_settings_exchange()?
+        // pkt_buf was wiped after sending ClientInfoPDU.
+        assert c.pkt_buf.len() == 0
+
+        assert !c.config.password.is_empty()
+        c.close_in_place()
+        assert c.config.password.is_empty()
+        assert c.is_closed()
+    }
+}

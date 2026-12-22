@@ -1,0 +1,126 @@
+namespace rdp
+
+// Fast-Path Input sending (zero steady-state heap allocations).
+
+/// Sends `count` pre-encoded Fast-Path input events in a single PDU, reusing `c.tx_buf`.
+pub fn Client.send_input_events(mut c: Client, count: u8, events: [u8])
+    needs { wire.Transport }
+    fails { Error } {
+    if count == 0 { return }
+    if c.closed {
+        fail Error.Closed
+    }
+    c.tx_buf.clear()
+    if (try fastpath.encode_input_pdu_into(count, events, mut c.tx_buf)) is .Err(err) {
+        fail Error.FastPath(err)
+    }
+    c.write_all_plain(c.tx_buf.view_of())?
+}
+
+/// Sends a single Fast-Path keyboard scancode event with zero heap allocations.
+pub fn Client.send_scancode(mut c: Client, scancode: u8, flags: u8)
+    needs { wire.Transport }
+    fails { Error } {
+    let frame = fastpath.encode_single_input_pdu_scancode(flags, scancode)
+    c.write_all_plain(frame)?
+}
+
+/// Sends a single Fast-Path Unicode keyboard event with zero heap allocations.
+pub fn Client.send_unicode(mut c: Client, code_point: u16, release: bool)
+    needs { wire.Transport }
+    fails { Error } {
+    let frame = fastpath.encode_single_input_pdu_unicode(code_point, release)
+    c.write_all_plain(frame)?
+}
+
+/// Sends a single Fast-Path pointer event with zero heap allocations.
+pub fn Client.send_mouse(mut c: Client, flags: u16, x: u16, y: u16)
+    needs { wire.Transport }
+    fails { Error } {
+    let frame = fastpath.encode_single_input_pdu_mouse(flags, x, y)
+    c.write_all_plain(frame)?
+}
+
+/// Sends a single Fast-Path extended pointer event with zero heap allocations.
+pub fn Client.send_extended_mouse(mut c: Client, flags: u16, x: u16, y: u16)
+    needs { wire.Transport }
+    fails { Error } {
+    let frame = fastpath.encode_single_input_pdu_extended_mouse(flags, x, y)
+    c.write_all_plain(frame)?
+}
+
+/// Sends a single Fast-Path lock-key synchronize event with zero heap allocations.
+pub fn Client.send_sync(mut c: Client, flags: u8)
+    needs { wire.Transport }
+    fails { Error } {
+    let frame = fastpath.encode_single_input_pdu_sync(flags)
+    c.write_all_plain(frame)?
+}
+
+// Refresh Rect & Suppress Output (MS-RDPBCGR 2.2.11.2 / 2.2.11.3).
+
+pub fn Client.supports_suppress_output(c: Client) -> bool {
+    for cs in c.server_capability_sets {
+        if cs is .General(g) {
+            return g.suppress_output_support != 0
+        }
+    }
+    false
+}
+
+pub fn Client.supports_refresh_rect(c: Client) -> bool {
+    for cs in c.server_capability_sets {
+        if cs is .General(g) {
+            return g.refresh_rect_support != 0
+        }
+    }
+    true
+}
+
+/// Sends a Client Suppress Output PDU when advertised by the server's `GeneralCapabilitySet`.
+pub fn Client.suppress_output(mut c: Client, allow: bool, width: u64, height: u64)
+    needs { wire.Transport }
+    fails { Error } {
+    if !c.supports_suppress_output() {
+        return
+    }
+    let sup = if !allow {
+        pdu.SuppressOutputPDU.suppress()
+    } else {
+        let w = if width == 0 { c.desktop_width.to_u64() } else { width }
+        let h = if height == 0 { c.desktop_height.to_u64() } else { height }
+        pdu.SuppressOutputPDU.allow(w, h)
+    }
+    let pkt = match (try sup.serialize_pdu(c.share_id, c.user_id)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Pdu(err)
+    }
+    let global_ch = c.channel_id_map.get_cloned("global") ?? 0
+    c.send_mcs(global_ch, pkt)?
+}
+
+/// Sends a Client Refresh Rect PDU for the full negotiated desktop bounds.
+pub fn Client.refresh_rect(mut c: Client)
+    needs { wire.Transport }
+    fails { Error } {
+    c.refresh_rect_size(0, 0)?
+}
+
+/// Sends a Client Refresh Rect PDU for `(0, 0, width - 1, height - 1)`, falling back
+/// to the negotiated desktop size when `width` or `height` is `0`.
+pub fn Client.refresh_rect_size(mut c: Client, width: u64, height: u64)
+    needs { wire.Transport }
+    fails { Error } {
+    if !c.supports_refresh_rect() {
+        return
+    }
+    let w = if width == 0 { c.desktop_width.to_u64() } else { width }
+    let h = if height == 0 { c.desktop_height.to_u64() } else { height }
+    let rr = pdu.RefreshRectPDU.full_screen(w, h)
+    let pkt = match (try rr.serialize_pdu(c.share_id, c.user_id)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Pdu(err)
+    }
+    let global_ch = c.channel_id_map.get_cloned("global") ?? 0
+    c.send_mcs(global_ch, pkt)?
+}

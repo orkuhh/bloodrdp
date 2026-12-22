@@ -1,0 +1,214 @@
+namespace codec_zgfx
+
+@overflow(wrap)
+priv fn bench_rng(mut state: u64) -> u64 {
+    state = state * 6364136223846793005u64 + 1442695040888963407u64
+    state
+}
+
+priv fn bench_ui_like(n: u64, seed: u64) -> Vec<u8> {
+    let s = seed + 0x517CC1B727220A95u64
+    let out = std.bytes.Bytes.with_capacity(n)
+    while out.len() < n {
+        let mode = bench_rng(mut s) & 3
+        if mode == 0 {
+            let b0 = (bench_rng(mut s) >> 32).to_u8()
+            let b1 = (bench_rng(mut s) >> 32).to_u8()
+            let b2 = (bench_rng(mut s) >> 32).to_u8()
+            let reps = 4 + ((bench_rng(mut s) >> 32) % 200)
+            for _ in 0..reps {
+                if out.len() >= n { break }
+                out.push_byte(b0)
+                if out.len() < n { out.push_byte(b1) }
+                if out.len() < n { out.push_byte(b2) }
+                if out.len() < n { out.push_byte(0xFF) }
+            }
+        } else if mode == 1 && out.len() > 64 {
+            let span = if out.len() - 1 < 60000 { out.len() - 1 } else { 60000 }
+            let src_idx = out.len() - 1 - ((bench_rng(mut s) >> 32) % span)
+            let l = 4 + ((bench_rng(mut s) >> 32) % 500)
+            for k in 0..l {
+                if out.len() >= n || src_idx + k >= out.len() { break }
+                let ch = out.byte(src_idx + k)
+                out.push_byte(ch)
+            }
+        } else {
+            let cnt = 1 + ((bench_rng(mut s) >> 32) % 40)
+            for _ in 0..cnt {
+                if out.len() >= n { break }
+                out.push_byte((bench_rng(mut s) >> 32).to_u8())
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bench_bit_put(mut out: std.bytes.Bytes, mut acc: u64, mut nacc: u64, v: u32, n: u64) {
+    let i = n
+    while i > 0 {
+        i -= 1
+        acc = (acc << 1) | ((v >> i.to_u32()) & 1).to_u64()
+        nacc += 1
+        if nacc == 8 {
+            out.push_byte(acc.to_u8())
+            acc = 0
+            nacc = 0
+        }
+    }
+}
+
+priv fn bench_encode_unencoded(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(PACKET_COMPRESSED | 0x04)
+    let acc: u64 = 0
+    let nacc: u64 = 0
+    let off: u64 = 0
+    while off < src.len() {
+        let rem = src.len() - off
+        let chunk = if rem < 32000 { rem } else { 32000 }
+        bench_bit_put(mut out, mut acc, mut nacc, 17, 5)
+        bench_bit_put(mut out, mut acc, mut nacc, 0, 5)
+        bench_bit_put(mut out, mut acc, mut nacc, chunk.to_u32(), 15)
+        if nacc > 0 {
+            bench_bit_put(mut out, mut acc, mut nacc, 0, 8 - nacc)
+        }
+        out.push_bytes(src[off..off + chunk])
+        off += chunk
+    }
+    let pad: u8 = 0
+    if nacc > 0 {
+        pad = (8 - nacc).to_u8()
+        out.push_byte((acc << (8 - nacc)).to_u8())
+    }
+    out.push_byte(pad)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bench_build_raw_msg(src: [u8]) -> Vec<u8> {
+    let msg = std.bytes.Bytes.with_capacity(2 + src.len())
+    msg.push_byte(SEGMENTED_SINGLE)
+    msg.push_byte(0x04)
+    msg.push_bytes(src)
+    std.bytes.Bytes.into_vec(move msg)
+}
+
+priv fn bench_build_multipart_raw(segs: u64, seg_size: u64, seed: u64) -> Vec<u8> {
+    let total = segs * seg_size
+    let src = bench_ui_like(total, seed)
+    let mp = std.bytes.Bytes.with_capacity(7 + segs * (seg_size + 5))
+    mp.push_byte(SEGMENTED_MULTIPART)
+    mp.push_u16_le(segs.to_u16())
+    mp.push_u32_le(total.to_u32())
+    for i in 0..segs {
+        let start = i * seg_size
+        let seg_bytes = bench_encode_unencoded(src.view_of()[start..start + seg_size])
+        mp.push_u32_le(seg_bytes.len().to_u32())
+        mp.push_bytes(seg_bytes)
+    }
+    std.bytes.Bytes.into_vec(move mp)
+}
+
+/// Benchmarks decompressing a 2 KB unencoded ZGFX packet into a reused buffer.
+pub fn bench_zgfx_small_typing_2kb(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_ui_like(2048, 21)
+    let seg = bench_encode_unencoded(src)
+    let msg = std.bytes.Bytes.with_capacity(1 + seg.len())
+    msg.push_byte(SEGMENTED_SINGLE)
+    msg.push_bytes(seg)
+    let z = Decompressor.new()
+    let dst = std.bytes.Bytes.with_capacity(src.len())
+    b.set_bytes_per_iter(src.len())
+    let total: u64 = 0
+    while b.step() {
+        dst.clear()
+        let n = z.decompress_into(msg, mut dst) ?? 0
+        total = total.wrapping_add(n)
+    }
+    total
+}
+
+/// Benchmarks decompressing a 65 KB uncompressed ZGFX single segment into a reused buffer.
+pub fn bench_zgfx_raw(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_ui_like(65000, 3)
+    let msg = bench_build_raw_msg(src)
+    let z = Decompressor.new()
+    let dst = std.bytes.Bytes.with_capacity(src.len())
+    b.set_bytes_per_iter(src.len())
+    let total: u64 = 0
+    while b.step() {
+        dst.clear()
+        let n = z.decompress_into(msg, mut dst) ?? 0
+        total = total.wrapping_add(n)
+    }
+    total
+}
+
+/// Benchmarks decompressing a 64 KB distance-0 unencoded chunk (representative of AVC/H.264 NALUs).
+pub fn bench_zgfx_unencoded_chunk(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_ui_like(64000, 23)
+    let seg = bench_encode_unencoded(src)
+    let msg = std.bytes.Bytes.with_capacity(1 + seg.len())
+    msg.push_byte(SEGMENTED_SINGLE)
+    msg.push_bytes(seg)
+    let z = Decompressor.new()
+    let dst = std.bytes.Bytes.with_capacity(src.len())
+    b.set_bytes_per_iter(src.len())
+    let total: u64 = 0
+    while b.step() {
+        dst.clear()
+        let n = z.decompress_into(msg, mut dst) ?? 0
+        total = total.wrapping_add(n)
+    }
+    total
+}
+
+/// Benchmarks decompressing a 16-segment (~1 MB) multipart ZGFX message into a reused buffer.
+pub fn bench_zgfx_decompress_into_multipart(mut b: std.perf.Bencher) -> u64 {
+    let msg = bench_build_multipart_raw(16, 65000, 2)
+    let z = Decompressor.new()
+    let dst = std.bytes.Bytes.with_capacity(16 * 65000)
+    b.set_bytes_per_iter(16 * 65000)
+    let total: u64 = 0
+    while b.step() {
+        dst.clear()
+        let n = z.decompress_into(msg, mut dst) ?? 0
+        total = total.wrapping_add(n)
+    }
+    total
+}
+
+/// Benchmarks decompressing 48 x 64 KB segments (~3.07 MB) wrapping across the 2.5 MB ring history.
+pub fn bench_zgfx_decompress_into_ring_wraparound(mut b: std.perf.Bencher) -> u64 {
+    let msg = bench_build_multipart_raw(48, 64000, 24)
+    let z = Decompressor.new()
+    let dst = std.bytes.Bytes.with_capacity(48 * 64000)
+    b.set_bytes_per_iter(48 * 64000)
+    let total: u64 = 0
+    while b.step() {
+        dst.clear()
+        let n = z.decompress_into(msg, mut dst) ?? 0
+        total = total.wrapping_add(n)
+    }
+    total
+}
+
+/// Benchmarks the MS-RDPEGFX "quick brown fox" multipart sample.
+pub fn bench_zgfx_fox(mut b: std.perf.Bencher) -> u64 {
+    let fox_mp: [u8; 66] = [
+        0xE1, 0x03, 0x00, 0x2B, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x04, 0x54, 0x68, 0x65, 0x20,
+        0x71, 0x75, 0x69, 0x63, 0x6B, 0x20, 0x62, 0x72, 0x6F, 0x77, 0x6E, 0x20, 0x0E, 0x00, 0x00, 0x00,
+        0x04, 0x66, 0x6F, 0x78, 0x20, 0x6A, 0x75, 0x6D, 0x70, 0x73, 0x20, 0x6F, 0x76, 0x65, 0x10, 0x00,
+        0x00, 0x00, 0x24, 0x39, 0x08, 0x0E, 0x91, 0xF8, 0xD8, 0x61, 0x3D, 0x1E, 0x44, 0x06, 0x43, 0x79,
+        0x9C, 0x02,
+    ]
+    let z = Decompressor.new()
+    let dst = std.bytes.Bytes.with_capacity(64)
+    b.set_bytes_per_iter(43)
+    let total: u64 = 0
+    while b.step() {
+        dst.clear()
+        let n = z.decompress_into(fox_mp, mut dst) ?? 0
+        total = total.wrapping_add(n)
+    }
+    total
+}

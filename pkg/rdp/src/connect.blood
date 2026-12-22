@@ -1,0 +1,646 @@
+namespace rdp
+
+/// Performs the full RDP connection sequence: negotiation, TLS/NLA setup, MCS setup,
+/// secure settings exchange, MS-RDPELE licensing, capabilities exchange, connection
+/// finalization, DRDYNVC initialization, and initial full-screen `RefreshRect`.
+pub fn Client.connect(mut c: Client)
+    needs { wire.Transport, wire.CertVerifier, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+    fails { Error } {
+    if c.init_err is .Some(err) {
+        fail err.clone()
+    }
+    if c.closed {
+        fail Error.Closed
+    }
+    if c.connect_started {
+        fail Error.AlreadyConnected
+    }
+    c.connect_started = true
+
+    let connect_start = std.sys.Clock.now()
+
+    let t0 = std.sys.Clock.now()
+    c.connection_initiation()?
+    let neg_ns = std.sys.Clock.now() - t0
+
+    let t1 = std.sys.Clock.now()
+    c.basic_settings_exchange()?
+    let settings_ns = std.sys.Clock.now() - t1
+
+    let t2 = std.sys.Clock.now()
+    c.channel_connection()?
+    let channels_ns = std.sys.Clock.now() - t2
+
+    let t3 = std.sys.Clock.now()
+    c.secure_settings_exchange()?
+    let secure_ns = std.sys.Clock.now() - t3
+
+    let t4 = std.sys.Clock.now()
+    c.run_licensing()?
+    let licensing_ns = std.sys.Clock.now() - t4
+
+    let t5 = std.sys.Clock.now()
+    c.capabilities_exchange()?
+    let caps_ns = std.sys.Clock.now() - t5
+
+    let t6 = std.sys.Clock.now()
+    c.connection_finalization()?
+    let final_ns = std.sys.Clock.now() - t6
+
+    if c.display_control.enabled {
+        if c.channel_id_map.get_cloned(drdynvc.CHANNEL_NAME) is .Some(drd_id) && drd_id != 0 {
+            c.init_display_control(drd_id)
+        }
+    }
+
+    if (try c.refresh_rect()) is .Err(err) {
+        std.Log.warn("RDP: Failed to send refresh rect: ${err.message()}")
+    }
+
+    let total_ns = std.sys.Clock.now() - connect_start
+    std.Log.info("Connection timing: total=${total_ns}ns neg=${neg_ns}ns settings=${settings_ns}ns channels=${channels_ns}ns secure=${secure_ns}ns licensing=${licensing_ns}ns caps=${caps_ns}ns final=${final_ns}ns")
+}
+
+/// Runs X.224 Connection Request/Confirm and upgrades to TLS or TLS+NLA.
+/// Enforces INV-RDP-1 against plaintext or unrequested protocol downgrades.
+pub fn Client.connection_initiation(mut c: Client)
+    needs { wire.Transport, wire.CertVerifier, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+    fails { Error } {
+    let requested = if c.config.use_nla {
+        pdu.NegotiationProtocol.with(pdu.NegotiationProtocol.ssl(), pdu.NegotiationProtocol.hybrid())
+    } else {
+        c.selected_protocol
+    }
+    if requested.bits == pdu.PROTOCOL_RDP {
+        fail Error.ProtocolDowngrade {
+            msg: "protocol downgrade rejected: unencrypted standard RDP security is disabled",
+        }
+    }
+
+    let neg_req = pdu.NegotiationRequest {
+        flags: pdu.NegotiationRequestFlag.new(0),
+        requested_protocols: requested,
+    }
+    let conn_req = pdu.ClientConnectionRequest {
+        negotiation_request: neg_req,
+    }
+    let cr_payload = conn_req.serialize()
+    let x224_cr = match (try x224.encode_connection_request(x224.ConnectionRequestHeader {}, cr_payload)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.X224(err)
+    }
+
+    let sent_ns = std.sys.Clock.now()
+    c.send_tpkt_chunks(b"", x224_cr)?
+    let rx = std.mem.replace(mut c.recv_buf, std.bytes.Bytes.new())
+    let r = try c.receive_tpkt_into(mut rx)
+    c.recv_buf = rx
+    if r is .Err(err) {
+        fail err
+    }
+    let now_ns = std.sys.Clock.now()
+    c.rtt_ns = if now_ns >= sent_ns { now_ns - sent_ns } else { 0 }
+
+    let (_, cc_off) = match (try x224.decode_connection_confirm(c.recv_buf.view_of())) {
+        .Ok(v) => v
+        .Err(err) => fail Error.X224(err)
+    }
+    let cc_tail = c.recv_buf.view_range(cc_off, c.recv_buf.len())
+    let (resp, _) = match (try pdu.ServerConnectionConfirm.deserialize(cc_tail)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Pdu(err)
+    }
+
+    if resp.neg_type.is_failure() {
+        let fc = resp.failure_code()
+        let code = fc.to_u32()
+        let msg = match fc {
+            .HybridRequired => "server requires Network Level Authentication (NLA/CredSSP)"
+            .SslRequired => "server requires SSL/TLS but negotiation failed"
+            .SslWithUserAuthRequired => "server requires SSL with user authentication"
+            _ => "negotiation failure: ${fc.description()} (code=$code)"
+        }
+        fail Error.NegotiationFailed { code, msg }
+    }
+
+    c.server_negotiation_flags = resp.flags
+    let selected = resp.selected_protocol()
+    validate_selected_protocol(requested, selected)?
+    if c.config.use_nla && !selected.is_hybrid() {
+        fail Error.ProtocolDowngrade {
+            msg: "protocol downgrade rejected: NLA requested but server selected 0x${format_hex_u32(selected.bits)}",
+        }
+    }
+    c.selected_protocol = selected
+
+    let proto_name = if selected.is_hybrid() {
+        "NLA/CredSSP"
+    } else if selected.is_ssl() {
+        "TLS"
+    } else {
+        "unknown"
+    }
+    std.Log.info("Security: protocol=$proto_name")
+
+    if selected.is_hybrid() {
+        c.start_nla()?
+    } else if selected.is_ssl() {
+        c.start_tls()?
+    } else {
+        fail Error.UnsupportedProtocol {
+            code: selected.bits,
+            msg: "unsupported requested protocol",
+        }
+    }
+}
+
+priv fn build_tls_config(mut c: Client, version_policy: tls_rdp.VersionPolicy, prefer_tls13: bool) -> tls_rdp.Config {
+    let mode = std.mem.replace(mut c.config.verify_mode, .SystemCa)
+    tls_rdp.Config.new()
+        .with_dial_host(c.dial_host)
+        .with_server_name(c.config.tls_server_name)
+        .with_version_policy(version_policy)
+        .with_verify_mode(move mode)
+        .with_prefer_tls13(prefer_tls13)
+}
+
+/// Upgrades the connection to TLS 1.2 or TLS 1.3 for standard RDP TLS security.
+pub fn Client.start_tls(mut c: Client)
+    needs { wire.Transport, wire.CertVerifier, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+    fails { Error } {
+    if c.closed {
+        fail Error.Closed
+    }
+    let tls_cfg = build_tls_config(mut c, .Tls12Or13, c.config.prefer_tls13)
+    let session = match (try tls_rdp.connect(move tls_cfg)) {
+        .Ok(s) => s
+        .Err(err) => fail Error.Tls(err)
+    }
+    if c.closed {
+        session.abort()
+        fail Error.Closed
+    }
+    c.rx_plain.clear()
+    c.rx_pos = 0
+    let prev = std.mem.replace(mut c.tls, .Tls(session))
+    match move prev {
+        .Tls(old) => old.abort()
+        .Plain => ()
+    }
+}
+
+/// Upgrades the connection to strict TLS 1.2 for NLA/CredSSP.
+pub fn Client.start_tls_for_nla(mut c: Client)
+    needs { wire.Transport, wire.CertVerifier, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+    fails { Error } {
+    if c.closed {
+        fail Error.Closed
+    }
+    let tls_cfg = build_tls_config(mut c, .Tls12Only, false)
+    let session = match (try tls_rdp.connect(move tls_cfg)) {
+        .Ok(s) => s
+        .Err(err) => fail Error.Tls(err)
+    }
+    if c.closed {
+        session.abort()
+        fail Error.Closed
+    }
+    c.rx_plain.clear()
+    c.rx_pos = 0
+    let prev = std.mem.replace(mut c.tls, .Tls(session))
+    match move prev {
+        .Tls(old) => old.abort()
+        .Plain => ()
+    }
+}
+
+priv fn early_graphics_flag(c: Client) -> u16 {
+    if c.graphics is .Some(g) {
+        if g.enabled {
+            return pdu.ECF_SUPPORT_DYNVC_GFX_PROTOCOL
+        }
+    }
+    0
+}
+
+/// Sends MCS Connect Initial and parses MCS Connect Response.
+/// For NLA/CredSSP, peeks the first byte so a `0x30` DER `TSRequest` credential rejection
+/// is surfaced as `Error.NlaRefused`.
+pub fn Client.basic_settings_exchange(mut c: Client)
+    needs { wire.Transport, std.Log }
+    fails { Error } {
+    let ud = pdu.ClientUserDataSet.new(
+        c.selected_protocol.bits,
+        c.desktop_width,
+        c.desktop_height,
+        c.color_depth.to_i64(),
+        c.channels,
+    )
+    if ud.core is .Some(core) {
+        core.keyboard_layout = resolve_keyboard_layout(c.config.keyboard_layout)
+        let (ds, dv) = resolve_scale(c.config.desktop_scale, c.config.device_scale)
+        core.desktop_scale_factor = ds
+        core.device_scale_factor = dv
+        core.early_capability_flags |= pdu.ECF_VALID_CONNECTION_TYPE
+            | pdu.ECF_SUPPORT_SKIP_CHANNEL_JOIN
+            | early_graphics_flag(c)
+        if c.rtt_ns < LAN_RTT_NS {
+            core.connection_type = pdu.CONNECTION_TYPE_LAN
+        } else {
+            core.connection_type = pdu.CONNECTION_TYPE_AUTODETECT
+            core.early_capability_flags |= pdu.ECF_SUPPORT_NETCHAR_AUTODETECT
+        }
+        std.Log.info("Connection: rtt=${c.rtt_ns}ns type=${core.connection_type}")
+        ud.core = .Some(core)
+    }
+    if c.config.console_session {
+        ud.cluster = .Some(pdu.ClientClusterData {
+            flags: 0x01 | 0x02 | (0x03 << 2),
+            redirected_session_id: 0,
+        })
+    }
+
+    let serialized_ud = match (try ud.serialize()) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Pdu(err)
+    }
+    let mcs_ci = match (try mcs.encode_connect_initial(serialized_ud)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Mcs(err)
+    }
+    c.send_x224_data(mcs_ci)?
+
+    if c.selected_protocol.is_hybrid() {
+        let first = c.peek_byte_plain()?
+        if first == 0x30 {
+            fail c.read_ts_request_error()
+        }
+    }
+
+    let (off, end) = c.receive_x224_data_range()?
+    let pkt = c.recv_buf.view_range(off, end)
+    let resp = match (try mcs.decode_connect_response(pkt)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Mcs(err)
+    }
+    if resp.result != mcs.RT_SUCCESSFUL {
+        fail Error.Mcs(mcs.Error.UnsuccessfulConnect { result: resp.result })
+    }
+    let u_off = resp.gcc.user_data_offset
+    let u_end = u_off + resp.gcc.user_data_len
+    c.read_server_user_data(pkt[u_off..u_end])?
+}
+
+/// Parses server GCC user data blocks, mapping static channels and negotiating SkipChannelJoin.
+pub fn Client.read_server_user_data(mut c: Client, data: [u8]) fails { Error } {
+    let server_ud = match (try pdu.ServerUserData.deserialize(data)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Pdu(err)
+    }
+    let .Some(net_data) = server_ud.network else {
+        fail Error.Pdu(pdu.Error.Malformed { msg: "server user data missing ServerNetworkData" })
+    }
+    c.init_channels(net_data)
+    // RNS_UD_SC_SKIP_CHANNELJOIN_SUPPORTED = 0x00000008 (MS-RDPBCGR 2.2.1.4.2).
+    c.skip_channel_join = match server_ud.core {
+        .Some(core) => (core.early_capability_flags & 0x00000008) != 0
+        .None => false
+    }
+}
+
+priv fn Client.init_channels(mut c: Client, net_data: pdu.ServerNetworkData) {
+    for i in 0..c.channels.len() {
+        if i < net_data.channel_ids.len() {
+            c.channel_id_map.insert(c.channels[i].clone(), net_data.channel_ids[i])
+        }
+    }
+    c.channel_id_map.insert("global", net_data.mcs_channel_id)
+    c.rebuild_static_by_id()
+}
+
+priv struct JoinEntry {
+    priv name: str
+    priv id: u16
+}
+
+/// Runs MCS ErectDomain, AttachUser, and pipelined ChannelJoin (skipped when negotiated).
+pub fn Client.channel_connection(mut c: Client)
+    needs { wire.Transport }
+    fails { Error } {
+    let erect = mcs.encode_erect_domain()
+    c.send_x224_data(erect)?
+
+    let attach_req = mcs.encode_attach_user_request()
+    c.send_x224_data(attach_req)?
+    let (off, end) = c.receive_x224_data_range()?
+    let attach_conf = match (try mcs.decode_attach_user_confirm(c.recv_buf.view_range(off, end))) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Mcs(err)
+    }
+    if attach_conf.result != mcs.RT_SUCCESSFUL {
+        fail Error.Mcs(mcs.Error.UnsuccessfulAttachUser { result: attach_conf.result })
+    }
+    let .Some(uid) = attach_conf.initiator else {
+        fail Error.Mcs(mcs.Error.Malformed { msg: "mcs: attach user confirm missing initiator" })
+    }
+    c.user_id = uid
+    c.channel_id_map.insert("user", uid)
+
+    if c.skip_channel_join {
+        return
+    }
+
+    let entries: Vec<JoinEntry> = []
+    let id_to_name: Map<u16, str> = Map.new()
+    let remaining: Map<u16, u64> = Map.new()
+    c.channel_id_map.for_each { name, id =>
+        entries.push(JoinEntry { name: name.clone(), id })
+        id_to_name.insert(id, name.clone())
+        let prev: u64 = remaining.get_cloned(id) ?? 0
+        remaining.insert(id, prev + 1)
+    }
+    entries.sort_by { a, b =>
+        let cmp = a.id.cmp(b.id)
+        if cmp != .Equal { cmp } else { a.name.cmp(b.name) }
+    }
+    for entry in entries {
+        let req = mcs.encode_channel_join_request(uid, entry.id)
+        c.send_x224_data(req)?
+    }
+    for _ in 0..entries.len() {
+        let (j_off, j_end) = c.receive_x224_data_range()?
+        let confirm = match (try mcs.decode_channel_join_confirm(c.recv_buf.view_range(j_off, j_end))) {
+            .Ok(v) => v
+            .Err(err) => fail Error.Mcs(err)
+        }
+        let req_id = confirm.requested
+        if confirm.result != mcs.RT_SUCCESSFUL {
+            let ch_name = match id_to_name.get_view(req_id) {
+                .Some(n) => n.to_owned()
+                .None => "id=$req_id"
+            }
+            fail Error.Mcs(mcs.Error.UnsuccessfulChannelJoin {
+                channel_name: ch_name,
+                channel_id: req_id,
+                result: confirm.result,
+            })
+        }
+        let .Some(name_view) = id_to_name.get_view(req_id) else {
+            fail Error.Mcs(mcs.Error.UnexpectedChannelJoin { channel_id: req_id })
+        }
+        let count: u64 = remaining.get_cloned(req_id) ?? 0
+        if count == 0 {
+            fail Error.Mcs(mcs.Error.DuplicateChannelJoin {
+                channel_name: name_view.to_owned(),
+                channel_id: req_id,
+            })
+        }
+        if count == 1 {
+            let _ = remaining.remove(req_id)
+        } else {
+            remaining.insert(req_id, count - 1)
+        }
+    }
+}
+
+/// Sends `ClientInfoPDU` (including `SEC_INFO_PKT` basic security header for Windows/xrdp/FreeRDP parity)
+/// and zeroizes temporary plaintext credential buffers immediately after transmission.
+pub fn Client.secure_settings_exchange(mut c: Client)
+    needs { wire.Transport }
+    fails { Error } {
+    let (domain, user) = parse_domain_user(c.config.domain, c.config.user)
+    let info_pdu = pdu.ClientInfoPDU.new(domain, user, c.config.password)
+    defer std.text.zeroize(mut info_pdu.info_packet.password)
+    info_pdu.info_packet.extra_info.performance_flags = c.config.performance_flags
+    info_pdu.info_packet.flags |= pdu.INFO_FLAG_COMPRESSION | (pdu.COMPRESSION_TYPE_64K << 9)
+
+    let use_enhanced = c.selected_protocol.is_ssl() || c.selected_protocol.is_hybrid()
+    let data = info_pdu.serialize(use_enhanced)
+    defer std.mem.volatile_zero(mut data)
+    defer c.pkt_buf.zeroize()
+    let global_ch = c.channel_id_map.get_cloned("global") ?? 0
+    c.send_mcs(global_ch, data)?
+}
+
+/// Runs the MS-RDPELE licensing exchange over the unified plain stream.
+pub fn Client.run_licensing(mut c: Client)
+    needs { wire.Transport, std.sys.Random }
+    fails { Error } {
+    let (_, user) = parse_domain_user(c.config.domain, c.config.user)
+    let machine = if c.config.workstation.is_empty() { "bloodrdp" } else { c.config.workstation.clone() }
+    let global_ch = c.channel_id_map.get_cloned("global") ?? 0
+    let st = licensing.State.new()
+    defer st.wipe()
+    let rx = std.bytes.Bytes.new()
+    for _ in 0..licensing.MAX_LICENSING_PDUS {
+        rx.clear()
+        let _ = match (try c.receive_mcs_into(mut rx)) {
+            .Ok(ch) => ch
+            .Err(Error.Mcs(mcs.Error.DisconnectUltimatum)) => {
+                fail Error.Licensing(licensing.Error.DisconnectDuringLicensing)
+            }
+            .Err(err) => fail err
+        }
+        let action = match (try st.handle_pdu(rx, user, machine)) {
+            .Ok(a) => a
+            .Err(err) => fail Error.Licensing(err)
+        }
+        match action {
+            .Complete => return
+            .SendPdu { msg_type, body } => {
+                let encoded = match (try licensing.encode_licensing_pdu(msg_type, body)) {
+                    .Ok(v) => v
+                    .Err(err) => fail Error.Licensing(err)
+                }
+                c.send_mcs(global_ch, encoded)?
+            }
+        }
+    }
+    fail Error.Licensing(licensing.Error.TooManyPdus)
+}
+
+/// Reads the next I/O-channel PDU during handshake/reactivation, dispatching virtual channels,
+/// decompressing fast-path updates (to preserve MPPC history), and answering auto-detect PDUs.
+priv fn Client.receive_io_into(mut c: Client, mut out: std.bytes.Bytes)
+    needs { wire.Transport, std.sys.Clock, std.Log }
+    fails { Error } {
+    let tmp = std.bytes.Bytes.new()
+    loop {
+        let proto = c.receive_protocol()?
+        if !proto.is_x224() {
+            tmp.clear()
+            c.receive_fastpath_into(mut tmp)?
+            let _ = c.decompress_fastpath(tmp.view_of())?
+            continue
+        }
+        tmp.clear()
+        let ch_id = c.receive_mcs_into(mut tmp)?
+        if c.handle_static_channel_data(ch_id, tmp.view_of())? {
+            continue
+        }
+        if is_autodetect(tmp.view_of()) {
+            c.handle_autodetect(tmp.view_range(4, tmp.len()))?
+            continue
+        }
+        let decomp = c.decompress_slowpath(tmp.view_of())?
+        out.clear()
+        out.push_bytes(decomp)
+        return
+    }
+}
+
+/// Exchanges `DemandActivePDU` and `ConfirmActivePDU`, updating negotiated desktop dimensions,
+/// server capabilities, and clamped static virtual channel chunk size.
+pub fn Client.capabilities_exchange(mut c: Client)
+    needs { wire.Transport, std.sys.Clock, std.Log }
+    fails { Error } {
+    let io_buf = std.bytes.Bytes.new()
+    c.receive_io_into(mut io_buf)?
+    c.process_demand_active(io_buf.view_of())?
+}
+
+/// Processes a `DemandActivePDU` payload and sends the corresponding `ConfirmActivePDU`.
+pub fn Client.process_demand_active(mut c: Client, data: [u8])
+    needs { wire.Transport }
+    fails { Error } {
+    let (demand, _) = match (try pdu.DemandActivePDU.deserialize(data)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Pdu(err)
+    }
+    c.share_id = demand.share_id
+    c.server_vc_chunk_size = CHANNEL_CHUNK_LENGTH
+    for cs in demand.capability_sets {
+        match cs {
+            .Bitmap(b) => {
+                if b.desktop_width > 0 && b.desktop_height > 0 {
+                    c.desktop_width = b.desktop_width
+                    c.desktop_height = b.desktop_height
+                }
+            }
+            .VirtualChannel(vc) => {
+                if vc.vc_chunk_size.to_u64() >= CHANNEL_CHUNK_LENGTH {
+                    c.server_vc_chunk_size = clamp_vc_chunk_size(vc.vc_chunk_size)
+                }
+            }
+            _ => ()
+        }
+    }
+    c.server_capability_sets = demand.capability_sets
+
+    let confirm = pdu.ConfirmActivePDU.new(c.share_id, c.user_id, c.desktop_width, c.desktop_height)
+    let layout = resolve_keyboard_layout(c.config.keyboard_layout)
+    for cs in mut confirm.capability_sets {
+        if cs is .Input(in_cap) {
+            in_cap.keyboard_layout = layout
+            cs = .Input(in_cap)
+        }
+    }
+    if c.config.enable_rfx {
+        for cs in mut confirm.capability_sets {
+            if cs is .MultifragmentUpdate(mf) {
+                mf.max_request_size = 0x200000
+                cs = .MultifragmentUpdate(mf)
+                break
+            }
+        }
+        confirm.capability_sets.push(.SurfaceCommands(pdu.SurfaceCommandsCapabilitySet.default_client()))
+        confirm.capability_sets.push(pdu.new_bitmap_codecs_with_rfx_capability_set())
+    }
+    let bytes = match (try confirm.serialize()) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Pdu(err)
+    }
+    let global_ch = c.channel_id_map.get_cloned("global") ?? 0
+    c.send_mcs(global_ch, bytes)?
+}
+
+/// Completes MS-RDPBCGR connection finalization (Synchronize, Control Cooperate,
+/// Control RequestControl, FontList / FontMap).
+pub fn Client.connection_finalization(mut c: Client)
+    needs { wire.Transport, std.sys.Clock, std.Log }
+    fails { Error } {
+    let global_ch = c.channel_id_map.get_cloned("global") ?? 0
+
+    let sync_bytes = match (try pdu.new_synchronize_pdu(c.share_id, c.user_id).serialize()) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Pdu(err)
+    }
+    c.send_mcs(global_ch, sync_bytes)?
+
+    let coop_bytes = match (try pdu.new_control_pdu(c.share_id, c.user_id, .Cooperate).serialize()) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Pdu(err)
+    }
+    c.send_mcs(global_ch, coop_bytes)?
+
+    let req_ctrl_bytes = match (try pdu.new_control_pdu(c.share_id, c.user_id, .RequestControl).serialize()) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Pdu(err)
+    }
+    c.send_mcs(global_ch, req_ctrl_bytes)?
+
+    let font_bytes = match (try pdu.new_font_list_pdu(c.share_id, c.user_id).serialize()) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Pdu(err)
+    }
+    c.send_mcs(global_ch, font_bytes)?
+
+    let got_sync = false
+    let got_coop = false
+    let got_grant = false
+    let got_font_map = false
+    let io_buf = std.bytes.Bytes.new()
+
+    for _ in 0..MAX_FINALIZATION_PDUS {
+        if got_sync && got_coop && got_grant && got_font_map {
+            return
+        }
+        c.receive_io_into(mut io_buf)?
+        let (data_pdu, _) = match (try pdu.DataPDU.deserialize(io_buf.view_of())) {
+            .Ok(v) => v
+            .Err(err) => fail Error.Pdu(err)
+        }
+        let t2 = data_pdu.share_data_header.pdu_type2
+        std.Log.debug("Finalization: got pduType2=${t2.to_u8()}")
+        if t2.is_synchronize() {
+            got_sync = true
+        } else if t2.is_control() {
+            if data_pdu.payload is .Some(.Control(ctrl)) {
+                match ctrl.action {
+                    .Cooperate => got_coop = true
+                    .GrantedControl => got_grant = true
+                    _ => ()
+                }
+            }
+        } else if t2.is_font_map() {
+            got_font_map = true
+        } else if t2.is_error_info() {
+            if data_pdu.payload is .Some(.ErrorInfo(ei)) {
+                c.last_error_info_code = ei.error_info
+                fail Error.Pdu(pdu.Error.Malformed {
+                    msg: "server error info: ${ei.error_info} (${ei.message()})",
+                })
+            }
+            fail Error.Pdu(pdu.Error.Malformed { msg: "server error info" })
+        } else {
+            std.Log.debug("Finalization: skipping server message pduType2=${t2.to_u8()}")
+        }
+    }
+
+    if got_sync && got_coop && got_grant && got_font_map {
+        return
+    }
+    fail Error.Pdu(pdu.Error.Malformed {
+        msg: "connection finalization exceeded maximum PDU count",
+    })
+}
+
+/// Re-runs capabilities exchange, finalization, and `RefreshRect` after `DeactivateAll`.
+pub fn Client.reactivate(mut c: Client)
+    needs { wire.Transport, std.sys.Clock, std.Log }
+    fails { Error } {
+    c.capabilities_exchange()?
+    c.connection_finalization()?
+    std.Log.debug("reactivated at ${c.desktop_width}x${c.desktop_height}, share ${c.share_id}")
+    c.refresh_rect()?
+}

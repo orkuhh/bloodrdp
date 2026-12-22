@@ -1,0 +1,546 @@
+namespace licensing
+
+// MS-RDPELE licensing protocol constants.
+pub const SEC_LICENSE_PKT: u16 = 0x0080
+
+pub const LICENSE_REQUEST: u8 = 0x01
+pub const LICENSE_PLATFORM_CHALLENGE: u8 = 0x02
+pub const LICENSE_NEW_LICENSE: u8 = 0x03
+pub const LICENSE_UPGRADE_LICENSE: u8 = 0x04
+pub const LICENSE_NEW_LICENSE_REQUEST: u8 = 0x13
+pub const LICENSE_CHALLENGE_RESPONSE: u8 = 0x15
+pub const LICENSE_ERROR_ALERT: u8 = 0xFF
+
+pub const PREAMBLE_VERSION_3: u8 = 0x03
+pub const STATUS_VALID_CLIENT: u32 = 0x0000_0007
+pub const KEY_EXCHANGE_ALG_RSA: u32 = 0x0000_0001
+/// `CLIENT_OS_ID_WINNT_POST_52 | CLIENT_IMAGE_ID_MICROSOFT`.
+pub const PLATFORM_ID: u32 = 0x0401_0000
+
+pub const BB_RANDOM_BLOB: u16 = 0x0002
+pub const BB_ENCRYPTED_DATA_BLOB: u16 = 0x0009
+pub const BB_CLIENT_USER_NAME_BLOB: u16 = 0x000F
+pub const BB_CLIENT_MACHINE_NAME_BLOB: u16 = 0x0010
+
+/// Maximum number of licensing PDUs processed in one exchange.
+pub const MAX_LICENSING_PDUS: u64 = 6
+
+/// Errors returned by MS-RDPELE licensing framing, certificate validation, and crypto.
+@derive(Eq, Show)
+pub enum Error {
+    DisconnectDuringLicensing
+    Truncated
+    NotLicensingPdu
+    InvalidPreambleSize
+    ServerRefused { code: u32, state: u32 }
+    UnexpectedMessageType { msg_type: u8 }
+    TooManyPdus
+    ChallengeBeforeRequest
+    BadMac
+    ChallengeTooLarge
+    PduTooLarge
+    BlobTooLarge
+    BadCertificate
+    UnknownCertVersion { version: u32 }
+    NoRsaKey
+    BadRsaKey
+    RandomFailed
+    Mcs(mcs.Error)
+}
+
+/// Action returned by `State.handle_pdu` / `State.handle_pdu_with_random`.
+@derive(Eq, Show)
+pub enum StepAction {
+    Complete
+    SendPdu { msg_type: u8, body: Vec<u8> }
+}
+
+/// Mutable state for one MS-RDPELE licensing exchange. Non-`Copy`; call `wipe` when finished.
+pub struct State {
+    priv client_random: [u8; 32]
+    priv server_random: [u8; 32]
+    priv premaster_secret: [u8; 48]
+    priv mac_salt_key: [u8; 16]
+    priv encryption_key: [u8; 16]
+    priv has_keys: bool
+}
+
+/// Returns a fresh, empty licensing exchange state.
+pub fn State.new() -> State {
+    State {
+        client_random: [0; 32],
+        server_random: [0; 32],
+        premaster_secret: [0; 48],
+        mac_salt_key: [0; 16],
+        encryption_key: [0; 16],
+        has_keys: false,
+    }
+}
+
+/// Zeroizes all secrets and randoms stored in `st` using volatile wipes.
+pub fn State.wipe(mut st: State) {
+    std.mem.volatile_zero(mut st.premaster_secret)
+    std.mem.volatile_zero(mut st.mac_salt_key)
+    std.mem.volatile_zero(mut st.encryption_key)
+    std.mem.volatile_zero(mut st.client_random)
+    std.mem.volatile_zero(mut st.server_random)
+    st.has_keys = false
+}
+
+/// Splits a licensing PDU (after its Basic Security Header) into `(msg_type, body_start, body_end)`.
+pub fn parse_licensing_pdu(raw: [u8]) -> (u8, u64, u64) fails { Error } {
+    if raw.len() < 8 {
+        fail .Truncated
+    }
+    let flags = read_u16_le_checked(raw, 0)?
+    if (flags & SEC_LICENSE_PKT) == 0 {
+        fail .NotLicensingPdu
+    }
+    let msg_type = raw[4]
+    let size = read_u16_le_checked(raw, 6)?.to_u64()
+    let avail = raw.len() - 4
+    if size < 4 || size > avail {
+        fail .InvalidPreambleSize
+    }
+    (msg_type, 8, 4 + size)
+}
+
+/// Wraps a licensing message body with its 4-byte Basic Security Header and 4-byte preamble.
+pub fn encode_licensing_pdu(msg_type: u8, body: [u8]) -> Vec<u8> fails { Error } {
+    if body.len() > 0xFFFF - 4 {
+        fail .PduTooLarge
+    }
+    let out = std.bytes.Bytes.with_capacity(8 + body.len())
+    out.push_u16_le(SEC_LICENSE_PKT)
+    out.push_u16_le(0)
+    out.push_byte(msg_type)
+    out.push_byte(PREAMBLE_VERSION_3)
+    out.push_u16_le((4 + body.len()).to_u16())
+    if body.len() > 0 {
+        out.push_bytes(body)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn licensing_error_alert(body: [u8]) fails { Error } {
+    if body.len() < 8 {
+        fail .Truncated
+    }
+    let code = read_u32_le_checked(body, 0)?
+    if code == STATUS_VALID_CLIENT {
+        return
+    }
+    let state = read_u32_le_checked(body, 4)?
+    fail .ServerRefused { code, state }
+}
+
+priv fn read_blob_range(body: [u8], mut pos: u64) -> (u64, u64) fails { Error } {
+    let _typ = read_u16_le_checked(body, pos)?
+    let size = read_u16_le_checked(body, pos + 2)?.to_u64()
+    pos += 4
+    if size > body.len() - pos {
+        fail .Truncated
+    }
+    let start = pos
+    pos += size
+    (start, pos)
+}
+
+priv fn append_blob(mut out: std.bytes.Bytes, typ: u16, data: [u8]) fails { Error } {
+    if data.len() > 0xFFFF {
+        fail .BlobTooLarge
+    }
+    out.push_u16_le(typ)
+    out.push_u16_le(data.len().to_u16())
+    if data.len() > 0 {
+        out.push_bytes(data)
+    }
+}
+
+priv fn skip_bytes(total: u64, mut pos: u64, count: u64) fails { Error } {
+    if count > total - pos {
+        fail .Truncated
+    }
+    pos += count
+}
+
+@overflow(wrap)
+priv fn rc4_add_u8(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+/// Applies RC4 encryption/decryption with a 16-byte licensing key, wiping the S-box on return.
+priv fn rc4_crypt(key: [u8; 16], data: [u8]) -> Vec<u8> {
+    let s: [u8; 256] = [0; 256]
+    for k in 0..256 {
+        s[k] = k.to_u8()
+    }
+    let j: u8 = 0
+    for k in 0..256 {
+        j = rc4_add_u8(rc4_add_u8(j, s[k]), key[k % 16])
+        let tmp = s[k]
+        s[k] = s[j.to_u64()]
+        s[j.to_u64()] = tmp
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    let i: u8 = 0
+    let j2: u8 = 0
+    for b in data {
+        i = rc4_add_u8(i, 1)
+        let ii = i.to_u64()
+        j2 = rc4_add_u8(j2, s[ii])
+        let jj = j2.to_u64()
+        let si = s[ii]
+        let sj = s[jj]
+        s[ii] = sj
+        s[jj] = si
+        let ks = s[rc4_add_u8(si, sj).to_u64()]
+        out.push(b ^ ks)
+    }
+    std.mem.volatile_zero(mut s)
+    out
+}
+
+/// `SaltedHash(secret, "A") || SaltedHash(secret, "BB") || SaltedHash(secret, "CCC")`,
+/// where `SaltedHash(secret, salt) = MD5(secret || SHA1(salt || secret || r1 || r2))`.
+priv fn triple_hash(secret: [u8], r1: [u8], r2: [u8]) -> [u8; 48] {
+    let out: [u8; 48] = [0; 48]
+    let sha_in = std.bytes.Bytes.with_capacity(3 + secret.len() + r1.len() + r2.len())
+    let sha_out: [u8; 20] = [0; 20]
+    let md5_in = std.bytes.Bytes.with_capacity(secret.len() + 20)
+    let md5_out: [u8; 16] = [0; 16]
+
+    let salts: [str; 3] = ["A", "BB", "CCC"]
+    for idx in 0..3 {
+        sha_in.clear()
+        sha_in.push_str(salts[idx])
+        sha_in.push_bytes(secret)
+        sha_in.push_bytes(r1)
+        sha_in.push_bytes(r2)
+        std.crypto.sha1_into(sha_in, mut sha_out)
+
+        md5_in.clear()
+        md5_in.push_bytes(secret)
+        md5_in.push_bytes(sha_out)
+        std.crypto.md5_into(md5_in, mut md5_out)
+
+        let base = idx * 16
+        for j in 0..16 {
+            out[base + j] = md5_out[j]
+        }
+    }
+
+    sha_in.zeroize()
+    md5_in.zeroize()
+    std.mem.volatile_zero(mut sha_out)
+    std.mem.volatile_zero(mut md5_out)
+    out
+}
+
+/// Derives `mac_salt_key` and `encryption_key` from randoms and premaster secret (MS-RDPELE 5.1.3).
+priv fn derive_keys(mut st: State) {
+    let master = triple_hash(st.premaster_secret, st.client_random, st.server_random)
+    let session_key_blob = triple_hash(master, st.server_random, st.client_random)
+    for i in 0..16 {
+        st.mac_salt_key[i] = session_key_blob[i]
+    }
+    let enc_in = std.bytes.Bytes.with_capacity(16 + 32 + 32)
+    enc_in.push_bytes(session_key_blob[16..32])
+    enc_in.push_bytes(st.client_random)
+    enc_in.push_bytes(st.server_random)
+    std.crypto.md5_into(enc_in, mut st.encryption_key)
+    st.has_keys = true
+
+    enc_in.zeroize()
+    std.mem.volatile_zero(mut master)
+    std.mem.volatile_zero(mut session_key_blob)
+}
+
+/// Computes the MS-RDPELE licensing MAC (MS-RDPBCGR 5.3.6.1).
+priv fn licensing_mac(key: [u8; 16], data: [u8]) -> [u8; 16] {
+    let pad1: [u8; 40] = [0x36; 40]
+    let pad2: [u8; 48] = [0x5C; 48]
+
+    let sha_in = std.bytes.Bytes.with_capacity(16 + 40 + 4 + data.len())
+    sha_in.push_bytes(key)
+    sha_in.push_bytes(pad1)
+    sha_in.push_u32_le(data.len().to_u32())
+    if data.len() > 0 {
+        sha_in.push_bytes(data)
+    }
+    let sha_out: [u8; 20] = [0; 20]
+    std.crypto.sha1_into(sha_in, mut sha_out)
+    sha_in.zeroize()
+
+    let md5_in = std.bytes.Bytes.with_capacity(16 + 48 + 20)
+    md5_in.push_bytes(key)
+    md5_in.push_bytes(pad2)
+    md5_in.push_bytes(sha_out)
+    let out: [u8; 16] = [0; 16]
+    std.crypto.md5_into(md5_in, mut out)
+    md5_in.zeroize()
+    std.mem.volatile_zero(mut sha_out)
+    out
+}
+
+priv fn client_hardware_id(machine: str) -> [u8; 20] {
+    let sum: [u8; 16] = [0; 16]
+    std.crypto.md5_into(machine, mut sum)
+    let out: [u8; 20] = [0; 20]
+    out[0] = PLATFORM_ID.to_u8()
+    out[1] = (PLATFORM_ID >> 8).to_u8()
+    out[2] = (PLATFORM_ID >> 16).to_u8()
+    out[3] = (PLATFORM_ID >> 24).to_u8()
+    for i in 0..16 {
+        out[4 + i] = sum[i]
+    }
+    out
+}
+
+/// Processes a Server License Request body (MS-RDPELE 2.2.2.1) with caller-supplied
+/// randoms and returns the Client New License Request body (2.2.2.2).
+pub fn State.new_license_request_with_random(
+    mut st: State,
+    body: [u8],
+    user: str,
+    machine: str,
+    client_random: [u8; 32],
+    premaster_secret: [u8; 48],
+) -> Vec<u8> fails { Error } {
+    if body.len() < 32 {
+        fail .Truncated
+    }
+    let srv_rand: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        srv_rand[i] = body[i]
+    }
+    let pos: u64 = 32
+    // ProductInfo: dwVersion (4 bytes), then companyName and productId (u32 LE length-prefixed).
+    skip_bytes(body.len(), mut pos, 4)?
+    for _ in 0..2 {
+        let field_len = read_u32_le_checked(body, pos)?.to_u64()
+        pos += 4
+        skip_bytes(body.len(), mut pos, field_len)?
+    }
+    // KeyExchangeList blob.
+    let _kex_range = read_blob_range(body, mut pos)?
+    // ServerCertificate blob.
+    let (cert_start, cert_end) = read_blob_range(body, mut pos)?
+    let key = parse_server_certificate(body[cert_start..cert_end])?
+
+    st.server_random = srv_rand
+    st.client_random = client_random
+    st.premaster_secret = premaster_secret
+    derive_keys(mut st)
+
+    let encrypted = rsa_encrypt_le(key, st.premaster_secret)?
+    let user_bytes = std.bytes.Bytes.with_capacity(user.len() + 1)
+    user_bytes.push_str(user)
+    user_bytes.push_byte(0)
+    let machine_bytes = std.bytes.Bytes.with_capacity(machine.len() + 1)
+    machine_bytes.push_str(machine)
+    machine_bytes.push_byte(0)
+
+    let out = std.bytes.Bytes.with_capacity(48 + encrypted.len() + user_bytes.len() + machine_bytes.len())
+    out.push_u32_le(KEY_EXCHANGE_ALG_RSA)
+    out.push_u32_le(PLATFORM_ID)
+    out.push_bytes(st.client_random)
+    append_blob(mut out, BB_RANDOM_BLOB, encrypted)?
+    append_blob(mut out, BB_CLIENT_USER_NAME_BLOB, user_bytes)?
+    append_blob(mut out, BB_CLIENT_MACHINE_NAME_BLOB, machine_bytes)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Processes a Server License Request body (MS-RDPELE 2.2.2.1) using `std.sys.Random`
+/// and returns the Client New License Request body (2.2.2.2).
+pub fn State.new_license_request(
+    mut st: State,
+    body: [u8],
+    user: str,
+    machine: str,
+) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let cr_vec = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        std.os.Errno { .. } => fail .RandomFailed,
+    }
+    if cr_vec.len() != 32 {
+        std.mem.volatile_zero(mut cr_vec)
+        fail .RandomFailed
+    }
+    let pm_vec = try {
+        std.sys.Random.bytes(48)?
+    } catch {
+        std.os.Errno { .. } => {
+            std.mem.volatile_zero(mut cr_vec)
+            fail .RandomFailed
+        }
+    }
+    if pm_vec.len() != 48 {
+        std.mem.volatile_zero(mut cr_vec)
+        std.mem.volatile_zero(mut pm_vec)
+        fail .RandomFailed
+    }
+    let cr: [u8; 32] = [0; 32]
+    let pm: [u8; 48] = [0; 48]
+    defer std.mem.volatile_zero(mut pm)
+    for i in 0..32 {
+        cr[i] = cr_vec[i]
+    }
+    for i in 0..48 {
+        pm[i] = pm_vec[i]
+    }
+    std.mem.volatile_zero(mut cr_vec)
+    std.mem.volatile_zero(mut pm_vec)
+    st.new_license_request_with_random(body, user, machine, cr, pm)?
+}
+
+/// Processes a Server Platform Challenge body (MS-RDPELE 2.2.2.4) and returns
+/// the Client Platform Challenge Response body (2.2.2.5).
+pub fn State.platform_challenge_response(
+    st: State,
+    body: [u8],
+    machine: str,
+) -> Vec<u8> fails { Error } {
+    if !st.has_keys {
+        fail .ChallengeBeforeRequest
+    }
+    let pos: u64 = 0
+    // ConnectFlags (4 bytes).
+    skip_bytes(body.len(), mut pos, 4)?
+    let (ch_start, ch_end) = read_blob_range(body, mut pos)?
+    if body.len() - pos < 16 {
+        fail .Truncated
+    }
+    let mac = body[pos..(pos + 16)]
+
+    let challenge = rc4_crypt(st.encryption_key, body[ch_start..ch_end])
+    let expected_mac = licensing_mac(st.mac_salt_key, challenge)
+    if !std.crypto.ct_eq(expected_mac, mac) {
+        std.mem.volatile_zero(mut challenge)
+        fail .BadMac
+    }
+    if challenge.len() > 0xFFFF {
+        std.mem.volatile_zero(mut challenge)
+        fail .ChallengeTooLarge
+    }
+
+    // PLATFORM_CHALLENGE_RESPONSE_DATA: version 1.0, Win32 client, LICENSE_DETAIL_DETAIL, challenge.
+    let data = std.bytes.Bytes.with_capacity(8 + challenge.len())
+    data.push_u16_le(0x0100)
+    data.push_u16_le(0x0100)
+    data.push_u16_le(0x0003)
+    data.push_u16_le(challenge.len().to_u16())
+    if challenge.len() > 0 {
+        data.push_bytes(challenge)
+    }
+    let hwid = client_hardware_id(machine)
+
+    let enc_data = rc4_crypt(st.encryption_key, data)
+    let enc_hwid = rc4_crypt(st.encryption_key, hwid)
+
+    let mac_input = std.bytes.Bytes.with_capacity(data.len() + 20)
+    mac_input.push_bytes(data)
+    mac_input.push_bytes(hwid)
+    let resp_mac = licensing_mac(st.mac_salt_key, mac_input)
+
+    std.mem.volatile_zero(mut challenge)
+    data.zeroize()
+    mac_input.zeroize()
+
+    let out = std.bytes.Bytes.with_capacity(8 + enc_data.len() + enc_hwid.len() + 16)
+    append_blob(mut out, BB_ENCRYPTED_DATA_BLOB, enc_data)?
+    append_blob(mut out, BB_ENCRYPTED_DATA_BLOB, enc_hwid)?
+    out.push_bytes(resp_mac)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Handles one raw licensing PDU deterministically using caller-supplied randoms.
+pub fn State.handle_pdu_with_random(
+    mut st: State,
+    raw_pdu: [u8],
+    user: str,
+    machine: str,
+    client_random: [u8; 32],
+    premaster_secret: [u8; 48],
+) -> StepAction fails { Error } {
+    let (msg_type, body_start, body_end) = parse_licensing_pdu(raw_pdu)?
+    let body = raw_pdu[body_start..body_end]
+    match msg_type {
+        LICENSE_ERROR_ALERT => {
+            licensing_error_alert(body)?
+            .Complete
+        }
+        LICENSE_NEW_LICENSE | LICENSE_UPGRADE_LICENSE => .Complete,
+        LICENSE_REQUEST => {
+            let req = st.new_license_request_with_random(body, user, machine, client_random, premaster_secret)?
+            .SendPdu { msg_type: LICENSE_NEW_LICENSE_REQUEST, body: req }
+        }
+        LICENSE_PLATFORM_CHALLENGE => {
+            let resp = st.platform_challenge_response(body, machine)?
+            .SendPdu { msg_type: LICENSE_CHALLENGE_RESPONSE, body: resp }
+        }
+        _ => fail .UnexpectedMessageType { msg_type },
+    }
+}
+
+/// Handles one raw licensing PDU using `std.sys.Random` when answering a License Request.
+pub fn State.handle_pdu(
+    mut st: State,
+    raw_pdu: [u8],
+    user: str,
+    machine: str,
+) -> StepAction needs { std.sys.Random } fails { Error } {
+    let (msg_type, body_start, body_end) = parse_licensing_pdu(raw_pdu)?
+    let body = raw_pdu[body_start..body_end]
+    match msg_type {
+        LICENSE_ERROR_ALERT => {
+            licensing_error_alert(body)?
+            .Complete
+        }
+        LICENSE_NEW_LICENSE | LICENSE_UPGRADE_LICENSE => .Complete,
+        LICENSE_REQUEST => {
+            let req = st.new_license_request(body, user, machine)?
+            .SendPdu { msg_type: LICENSE_NEW_LICENSE_REQUEST, body: req }
+        }
+        LICENSE_PLATFORM_CHALLENGE => {
+            let resp = st.platform_challenge_response(body, machine)?
+            .SendPdu { msg_type: LICENSE_CHALLENGE_RESPONSE, body: resp }
+        }
+        _ => fail .UnexpectedMessageType { msg_type },
+    }
+}
+
+/// Runs the complete MS-RDPELE licensing exchange over `mcs_proto`, bounded to `MAX_LICENSING_PDUS`.
+pub fn run_exchange(
+    mut mcs_proto: mcs.Protocol,
+    mut r: wire.ByteBufReader,
+    user_id: u16,
+    global_ch: u16,
+    user: str,
+    machine: str,
+) needs { wire.Transport, std.sys.Random } fails { Error } {
+    let st = State.new()
+    defer st.wipe()
+    let effective_machine = if machine.len() == 0 { "bloodrdp" } else { machine }
+    let rx_buf = std.bytes.Bytes.new()
+    for _ in 0..MAX_LICENSING_PDUS {
+        rx_buf.clear()
+        match (try mcs_proto.receive_into(mut r, mut rx_buf)) {
+            .Ok(_) => (),
+            .Err(.DisconnectUltimatum) => fail .DisconnectDuringLicensing,
+            .Err(e) => fail .Mcs(e),
+        }
+        let action = st.handle_pdu(rx_buf, user, effective_machine)?
+        match action {
+            .Complete => return,
+            .SendPdu { msg_type, body } => {
+                let pdu = encode_licensing_pdu(msg_type, body)?
+                if (try mcs_proto.send(user_id, global_ch, pdu)) is .Err(e) {
+                    fail .Mcs(e)
+                }
+            }
+        }
+    }
+    fail .TooManyPdus
+}

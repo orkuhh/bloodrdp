@@ -1,0 +1,521 @@
+namespace pdu
+
+// Early capability flags (MS-RDPBCGR 2.2.1.3.2).
+pub const ECF_SUPPORT_ERRINFO_PDU: u16 = 0x0001
+pub const ECF_WANT_32BPP_SESSION: u16 = 0x0002
+pub const ECF_SUPPORT_STATUSINFO_PDU: u16 = 0x0004
+pub const ECF_STRONG_ASYMMETRIC_KEYS: u16 = 0x0008
+pub const ECF_UNUSED: u16 = 0x0010
+pub const ECF_VALID_CONNECTION_TYPE: u16 = 0x0020
+pub const ECF_SUPPORT_MONITOR_LAYOUT_PDU: u16 = 0x0040
+pub const ECF_SUPPORT_NETCHAR_AUTODETECT: u16 = 0x0080
+pub const ECF_SUPPORT_DYNVC_GFX_PROTOCOL: u16 = 0x0100
+pub const ECF_SUPPORT_DYNAMIC_TIME_ZONE: u16 = 0x0200
+pub const ECF_SUPPORT_HEARTBEAT_PDU: u16 = 0x0400
+pub const ECF_SUPPORT_SKIP_CHANNEL_JOIN: u16 = 0x0800
+
+// HighColorDepth values (MS-RDPBCGR 2.2.1.3.2).
+pub const HIGH_COLOR_4BPP: u16 = 0x0004
+pub const HIGH_COLOR_8BPP: u16 = 0x0008
+pub const HIGH_COLOR_15BPP: u16 = 0x000F
+pub const HIGH_COLOR_16BPP: u16 = 0x0010
+pub const HIGH_COLOR_24BPP: u16 = 0x0018
+
+// SupportedColorDepths flags (MS-RDPBCGR 2.2.1.3.2).
+pub const RNS_UD_24BPP_SUPPORT: u16 = 0x0001
+pub const RNS_UD_16BPP_SUPPORT: u16 = 0x0002
+pub const RNS_UD_15BPP_SUPPORT: u16 = 0x0004
+pub const RNS_UD_32BPP_SUPPORT: u16 = 0x0008
+
+// Encryption method flags (MS-RDPBCGR 2.2.1.3.3).
+pub const ENCRYPTION_METHOD_FLAG_40BIT: u32 = 0x00000001
+pub const ENCRYPTION_METHOD_FLAG_128BIT: u32 = 0x00000002
+pub const ENCRYPTION_METHOD_FLAG_56BIT: u32 = 0x00000008
+pub const ENCRYPTION_METHOD_FLAG_FIPS: u32 = 0x00000010
+
+// Static virtual channel options (MS-RDPBCGR 2.2.1.3.4.1).
+pub const CHANNEL_OPTION_INITIALIZED: u32 = 0x80000000
+pub const CHANNEL_OPTION_ENCRYPT_RDP: u32 = 0x40000000
+pub const CHANNEL_OPTION_COMPRESS_RDP: u32 = 0x00800000
+pub const CHANNEL_OPTION_SHOW_PROTOCOL: u32 = 0x00200000
+
+// MonitorDef primary monitor flag (MS-RDPBCGR 2.2.1.3.6.1).
+pub const MONITOR_DEF_PRIMARY: u32 = 0x00000001
+
+// User Data Block header types (MS-RDPBCGR 2.2.1.3 / 2.2.1.4).
+pub const CS_CORE: u16 = 0xC001
+pub const CS_SECURITY: u16 = 0xC002
+pub const CS_NET: u16 = 0xC003
+pub const CS_CLUSTER: u16 = 0xC004
+pub const CS_MONITOR: u16 = 0xC005
+pub const SC_CORE: u16 = 0x0C01
+pub const SC_SECURITY: u16 = 0x0C02
+pub const SC_NET: u16 = 0x0C03
+
+/// Client Core Data (`TS_UD_CS_CORE`, MS-RDPBCGR 2.2.1.3.2).
+@derive(Eq, Show)
+pub struct ClientCoreData {
+    pub version: u32 = RDP_VERSION_5_PLUS
+    pub desktop_width: u16 = 0
+    pub desktop_height: u16 = 0
+    pub color_depth: u16 = 0xCA01
+    pub sas_sequence: u16 = 0xAA03
+    pub keyboard_layout: u32 = 0x00000409
+    pub client_build: u32 = 0x0ECE
+    pub client_name: [u8; 32] = [0; 32]
+    pub keyboard_type: u32 = KEYBOARD_TYPE_IBM_101_102
+    pub keyboard_sub_type: u32 = 0
+    pub keyboard_function_key: u32 = 12
+    pub ime_file_name: [u8; 64] = [0; 64]
+    pub post_beta2_color_depth: u16 = 0xCA03
+    pub client_product_id: u16 = 0x0001
+    pub serial_number: u32 = 0
+    pub high_color_depth: u16 = HIGH_COLOR_16BPP
+    pub supported_color_depths: u16 = RNS_UD_16BPP_SUPPORT
+    pub early_capability_flags: u16 = ECF_SUPPORT_ERRINFO_PDU
+    pub client_dig_product_id: [u8; 64] = [0; 64]
+    pub connection_type: u8 = 0
+    pub pad1_octet: u8 = 0
+    pub server_selected_protocol: u32 = 0
+    pub desktop_physical_width: u32 = 0
+    pub desktop_physical_height: u32 = 0
+    pub desktop_orientation: u16 = 0
+    pub desktop_scale_factor: u32 = 100
+    pub device_scale_factor: u32 = 100
+}
+
+pub fn ClientCoreData.new(selected_protocol: u32, desktop_width: u16, desktop_height: u16, color_depth: i64) -> ClientCoreData {
+    let high_color_depth: u16 = HIGH_COLOR_16BPP
+    let supported_color_depths: u16 = RNS_UD_16BPP_SUPPORT
+    let early_capability_flags: u16 = ECF_SUPPORT_ERRINFO_PDU
+
+    match color_depth {
+        32 => {
+            high_color_depth = HIGH_COLOR_24BPP
+            supported_color_depths = RNS_UD_32BPP_SUPPORT | RNS_UD_24BPP_SUPPORT | RNS_UD_16BPP_SUPPORT
+            early_capability_flags |= ECF_WANT_32BPP_SESSION
+        },
+        24 => {
+            high_color_depth = HIGH_COLOR_24BPP
+            supported_color_depths = RNS_UD_24BPP_SUPPORT | RNS_UD_16BPP_SUPPORT
+        },
+        15 => {
+            high_color_depth = HIGH_COLOR_15BPP
+            supported_color_depths = RNS_UD_15BPP_SUPPORT | RNS_UD_16BPP_SUPPORT
+        },
+        8 => {
+            high_color_depth = HIGH_COLOR_8BPP
+            supported_color_depths = RNS_UD_16BPP_SUPPORT
+        },
+        _ => {
+            high_color_depth = HIGH_COLOR_16BPP
+            supported_color_depths = RNS_UD_16BPP_SUPPORT
+        },
+    }
+
+    let name_utf16 = wire.encode_utf16_le(PROJECT_NAME)
+    let name_buf: [u8; 32] = [0; 32]
+    let n = if name_utf16.len() < 32 { name_utf16.len() } else { 32 }
+    for i in 0..n {
+        name_buf[i] = name_utf16[i]
+    }
+
+    let phys_w = (desktop_width.to_f64() * 25.4 / 96.0).to_u32()
+    let phys_h = (desktop_height.to_f64() * 25.4 / 96.0).to_u32()
+
+    ClientCoreData {
+        desktop_width,
+        desktop_height,
+        client_name: name_buf,
+        high_color_depth,
+        supported_color_depths,
+        early_capability_flags,
+        server_selected_protocol: selected_protocol,
+        desktop_physical_width: phys_w,
+        desktop_physical_height: phys_h,
+    }
+}
+
+pub fn ClientCoreData.serialize_into(d: ClientCoreData, mut out: std.bytes.Bytes) {
+    out.push_u16_le(CS_CORE)
+    out.push_u16_le(234)
+    out.push_u32_le(d.version)
+    out.push_u16_le(d.desktop_width)
+    out.push_u16_le(d.desktop_height)
+    out.push_u16_le(d.color_depth)
+    out.push_u16_le(d.sas_sequence)
+    out.push_u32_le(d.keyboard_layout)
+    out.push_u32_le(d.client_build)
+    out.push_bytes(d.client_name)
+    out.push_u32_le(d.keyboard_type)
+    out.push_u32_le(d.keyboard_sub_type)
+    out.push_u32_le(d.keyboard_function_key)
+    out.push_bytes(d.ime_file_name)
+    out.push_u16_le(d.post_beta2_color_depth)
+    out.push_u16_le(d.client_product_id)
+    out.push_u32_le(d.serial_number)
+    out.push_u16_le(d.high_color_depth)
+    out.push_u16_le(d.supported_color_depths)
+    out.push_u16_le(d.early_capability_flags)
+    out.push_bytes(d.client_dig_product_id)
+    out.push_byte(d.connection_type)
+    out.push_byte(d.pad1_octet)
+    out.push_u32_le(d.server_selected_protocol)
+    out.push_u32_le(d.desktop_physical_width)
+    out.push_u32_le(d.desktop_physical_height)
+    out.push_u16_le(d.desktop_orientation)
+    out.push_u32_le(d.desktop_scale_factor)
+    out.push_u32_le(d.device_scale_factor)
+}
+
+pub fn ClientCoreData.serialize(d: ClientCoreData) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(234)
+    d.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Client Security Data (`TS_UD_CS_SEC`, MS-RDPBCGR 2.2.1.3.3).
+@derive(Copy, Eq, Show)
+pub struct ClientSecurityData {
+    pub encryption_methods: u32 = 0
+    pub ext_encryption_methods: u32 = 0
+}
+
+pub fn ClientSecurityData.new() -> ClientSecurityData {
+    ClientSecurityData {}
+}
+
+pub fn ClientSecurityData.serialize_into(d: ClientSecurityData, mut out: std.bytes.Bytes) {
+    out.push_u16_le(CS_SECURITY)
+    out.push_u16_le(12)
+    out.push_u32_le(d.encryption_methods)
+    out.push_u32_le(d.ext_encryption_methods)
+}
+
+pub fn ClientSecurityData.serialize(d: ClientSecurityData) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12)
+    d.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Static virtual channel definition (`CHANNEL_DEF`, MS-RDPBCGR 2.2.1.3.4.1).
+@derive(Copy, Eq, Show)
+pub struct ChannelDef {
+    pub name: [u8; 8] = [0; 8]
+    pub options: u32 = 0
+}
+
+pub fn ChannelDef.from_name(channel_name: str, options: u32) -> ChannelDef {
+    let name: [u8; 8] = [0; 8]
+    let n = if channel_name.len() < 8 { channel_name.len() } else { 8 }
+    for i in 0..n {
+        name[i] = channel_name.byte(i)
+    }
+    ChannelDef { name, options }
+}
+
+pub fn ChannelDef.serialize_into(c: ChannelDef, mut out: std.bytes.Bytes) {
+    out.push_bytes(c.name)
+    out.push_u32_le(c.options)
+}
+
+pub fn ChannelDef.serialize(c: ChannelDef) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12)
+    c.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Returns the default static virtual channel options opened by the client.
+pub fn channel_options(name: str) -> u32 {
+    let opts = CHANNEL_OPTION_INITIALIZED | CHANNEL_OPTION_ENCRYPT_RDP
+    if name == "cliprdr" {
+        opts | CHANNEL_OPTION_SHOW_PROTOCOL
+    } else {
+        opts
+    }
+}
+
+/// Reports whether a channel opened with `options` sets `CHANNEL_OPTION_SHOW_PROTOCOL`.
+pub fn shows_protocol(options: u32) -> bool {
+    (options & CHANNEL_OPTION_SHOW_PROTOCOL) != 0
+}
+
+/// Client Network Data (`TS_UD_CS_NET`, MS-RDPBCGR 2.2.1.3.4).
+@derive(Eq, Show)
+pub struct ClientNetworkData {
+    pub channel_count: u32 = 0
+    pub channel_defs: Vec<ChannelDef> = []
+}
+
+pub fn ClientNetworkData.new(channel_names: Vec<str>) -> ClientNetworkData {
+    let defs: Vec<ChannelDef> = Vec.with_capacity(channel_names.len())
+    for name in channel_names {
+        defs.push(ChannelDef.from_name(name, channel_options(name)))
+    }
+    ClientNetworkData {
+        channel_count: defs.len().to_u32(),
+        channel_defs: defs,
+    }
+}
+
+pub fn ClientNetworkData.serialize_into(d: ClientNetworkData, mut out: std.bytes.Bytes) fails { Error } {
+    let count = d.channel_defs.len()
+    let pkt_size = 8 + count * 12
+    if count > std.u32.MAX.to_u64() || pkt_size > std.u16.MAX.to_u64() {
+        fail Error.Overflow { msg: "ClientNetworkData exceeds 65535 bytes ($pkt_size)" }
+    }
+    out.push_u16_le(CS_NET)
+    out.push_u16_le(pkt_size.to_u16())
+    out.push_u32_le(count.to_u32())
+    for ch in d.channel_defs {
+        ch.serialize_into(mut out)
+    }
+}
+
+pub fn ClientNetworkData.serialize(d: ClientNetworkData) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(8 + d.channel_defs.len() * 12)
+    d.serialize_into(mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Client Cluster Data (`TS_UD_CS_CLUSTER`, MS-RDPBCGR 2.2.1.3.5).
+@derive(Copy, Eq, Show)
+pub struct ClientClusterData {
+    pub flags: u32 = 0
+    pub redirected_session_id: u32 = 0
+}
+
+pub fn ClientClusterData.serialize_into(d: ClientClusterData, mut out: std.bytes.Bytes) {
+    out.push_u16_le(CS_CLUSTER)
+    out.push_u16_le(12)
+    out.push_u32_le(d.flags)
+    out.push_u32_le(d.redirected_session_id)
+}
+
+pub fn ClientClusterData.serialize(d: ClientClusterData) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12)
+    d.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Monitor definition (`MONITOR_DEF`, MS-RDPBCGR 2.2.1.3.6.1).
+@derive(Copy, Eq, Show)
+pub struct MonitorDef {
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+    pub flags: u32 = 0
+}
+
+/// Client Monitor Data (`TS_UD_CS_MONITOR`, MS-RDPBCGR 2.2.1.3.6).
+@derive(Eq, Show)
+pub struct ClientMonitorData {
+    pub flags: u32 = 0
+    pub monitors: Vec<MonitorDef> = []
+}
+
+pub fn ClientMonitorData.serialize_into(d: ClientMonitorData, mut out: std.bytes.Bytes) fails { Error } {
+    let count = d.monitors.len()
+    let total_len = 12 + count * 20
+    if count > std.u32.MAX.to_u64() || total_len > std.u16.MAX.to_u64() {
+        fail Error.Overflow { msg: "ClientMonitorData exceeds 65535 bytes ($total_len)" }
+    }
+    out.push_u16_le(CS_MONITOR)
+    out.push_u16_le(total_len.to_u16())
+    out.push_u32_le(d.flags)
+    out.push_u32_le(count.to_u32())
+    for m in d.monitors {
+        out.push_u32_le(m.left.to_u32())
+        out.push_u32_le(m.top.to_u32())
+        out.push_u32_le(m.right.to_u32())
+        out.push_u32_le(m.bottom.to_u32())
+        out.push_u32_le(m.flags)
+    }
+}
+
+pub fn ClientMonitorData.serialize(d: ClientMonitorData) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(12 + d.monitors.len() * 20)
+    d.serialize_into(mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Aggregates client GCC user data blocks sent during Basic Settings Exchange.
+@derive(Eq, Show)
+pub struct ClientUserDataSet {
+    pub core: Option<ClientCoreData> = .None
+    pub security: Option<ClientSecurityData> = .None
+    pub network: Option<ClientNetworkData> = .None
+    pub cluster: Option<ClientClusterData> = .None
+    pub monitor: Option<ClientMonitorData> = .None
+}
+
+pub fn ClientUserDataSet.new(
+    selected_protocol: u32,
+    desktop_width: u16,
+    desktop_height: u16,
+    color_depth: i64,
+    channel_names: Vec<str>,
+) -> ClientUserDataSet {
+    ClientUserDataSet {
+        core: .Some(ClientCoreData.new(selected_protocol, desktop_width, desktop_height, color_depth)),
+        security: .Some(ClientSecurityData.new()),
+        network: .Some(ClientNetworkData.new(channel_names)),
+        cluster: .None,
+        monitor: .None,
+    }
+}
+
+pub fn ClientUserDataSet.serialize(ud: ClientUserDataSet) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(280)
+    if ud.core is .Some(core) {
+        core.serialize_into(mut out)
+    }
+    if ud.cluster is .Some(cluster) {
+        cluster.serialize_into(mut out)
+    }
+    if ud.security is .Some(sec) {
+        sec.serialize_into(mut out)
+    }
+    if ud.network is .Some(net) {
+        net.serialize_into(mut out)?
+    }
+    if ud.monitor is .Some(mon) {
+        mon.serialize_into(mut out)?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Server Core Data (`TS_UD_SC_CORE`, MS-RDPBCGR 2.2.1.4.2).
+@derive(Copy, Eq, Show)
+pub struct ServerCoreData {
+    pub version: u32 = 0
+    pub client_requested_protocols: u32 = 0
+    pub early_capability_flags: u32 = 0
+    pub data_len: u16 = 0
+}
+
+pub fn ServerCoreData.deserialize(data: [u8], data_len: u16) -> ServerCoreData fails { Error } {
+    if data_len < 4 {
+        fail Error.Malformed { msg: "invalid server core data length: $data_len" }
+    }
+    check_remaining(data, 0, data_len.to_u64(), "ServerCoreData")?
+    let version = std.bytes.load_u32_le(data, 0)
+    let client_requested_protocols = if data_len >= 8 { std.bytes.load_u32_le(data, 4) } else { 0u32 }
+    let early_capability_flags = if data_len >= 12 { std.bytes.load_u32_le(data, 8) } else { 0u32 }
+    ServerCoreData {
+        version,
+        client_requested_protocols,
+        early_capability_flags,
+        data_len,
+    }
+}
+
+/// Server Security Data (`TS_UD_SC_SEC`, MS-RDPBCGR 2.2.1.4.3).
+@derive(Eq, Show)
+pub struct ServerSecurityData {
+    pub encryption_method: u32 = 0
+    pub encryption_level: u32 = 0
+    pub server_random: Vec<u8> = []
+    pub server_cert: Vec<u8> = []
+}
+
+pub fn ServerSecurityData.deserialize(data: [u8]) -> ServerSecurityData fails { Error } {
+    check_remaining(data, 0, 8, "ServerSecurityData")?
+    let encryption_method = std.bytes.load_u32_le(data, 0)
+    let encryption_level = std.bytes.load_u32_le(data, 4)
+    if encryption_method == 0 && encryption_level == 0 {
+        return ServerSecurityData { encryption_method, encryption_level, server_random: [], server_cert: [] }
+    }
+    if data.len() == 8 {
+        return ServerSecurityData { encryption_method, encryption_level, server_random: [], server_cert: [] }
+    }
+    check_remaining(data, 8, 8, "ServerSecurityData lengths")?
+    let rand_len = std.bytes.load_u32_le(data, 8).to_u64()
+    let cert_len = std.bytes.load_u32_le(data, 12).to_u64()
+    check_remaining(data, 16, rand_len, "ServerSecurityData serverRandom")?
+    let cert_off = 16 + rand_len
+    check_remaining(data, cert_off, cert_len, "ServerSecurityData serverCertificate")?
+    ServerSecurityData {
+        encryption_method,
+        encryption_level,
+        server_random: copy_slice_to_vec(data, 16, cert_off),
+        server_cert: copy_slice_to_vec(data, cert_off, cert_off + cert_len),
+    }
+}
+
+/// Server Network Data (`TS_UD_SC_NET`, MS-RDPBCGR 2.2.1.4.4).
+@derive(Eq, Show)
+pub struct ServerNetworkData {
+    pub mcs_channel_id: u16 = 0
+    pub channel_count: u16 = 0
+    pub channel_ids: Vec<u16> = []
+}
+
+pub fn ServerNetworkData.deserialize(data: [u8]) -> ServerNetworkData fails { Error } {
+    check_remaining(data, 0, 4, "ServerNetworkData")?
+    let mcs_channel_id = std.bytes.load_u16_le(data, 0)
+    let channel_count = std.bytes.load_u16_le(data, 2)
+    if channel_count == 0 {
+        return ServerNetworkData { mcs_channel_id, channel_count: 0, channel_ids: [] }
+    }
+    let rem = data.len() - 4
+    if channel_count.to_u64() > rem / 2 {
+        fail Error.Malformed {
+            msg: "server network data channel count $channel_count exceeds remaining $rem bytes",
+        }
+    }
+    let ids: Vec<u16> = Vec.with_capacity(channel_count.to_u64())
+    let off: u64 = 4
+    for _ in 0..channel_count.to_u64() {
+        ids.push(std.bytes.load_u16_le(data, off))
+        off += 2
+    }
+    if (channel_count % 2) == 1 {
+        check_remaining(data, off, 2, "ServerNetworkData padding")?
+    }
+    ServerNetworkData {
+        mcs_channel_id,
+        channel_count,
+        channel_ids: ids,
+    }
+}
+
+/// Aggregates server GCC user data blocks received during Basic Settings Exchange.
+@derive(Eq, Show)
+pub struct ServerUserData {
+    pub core: Option<ServerCoreData> = .None
+    pub security: Option<ServerSecurityData> = .None
+    pub network: Option<ServerNetworkData> = .None
+}
+
+pub fn ServerUserData.deserialize(data: [u8]) -> ServerUserData fails { Error } {
+    let out = ServerUserData {}
+    let off: u64 = 0
+    while off < data.len() {
+        let data_type = read_u16_le_at(data, off, "GCC user data header type")?
+        let raw_len = read_u16_le_at(data, off + 2, "GCC user data header length")?
+        if raw_len < 4 {
+            fail Error.Malformed { msg: "invalid GCC user data length: $raw_len" }
+        }
+        let body_len = (raw_len - 4).to_u64()
+        let body_start = off + 4
+        check_remaining(data, body_start, body_len, "GCC user data body")?
+        let body_end = body_start + body_len
+        let block = data[body_start..body_end]
+        match data_type {
+            SC_CORE => {
+                out.core = .Some(ServerCoreData.deserialize(block, raw_len - 4)?)
+            },
+            SC_SECURITY => {
+                out.security = .Some(ServerSecurityData.deserialize(block)?)
+            },
+            SC_NET => {
+                out.network = .Some(ServerNetworkData.deserialize(block)?)
+            },
+            _ => (),
+        }
+        off = body_end
+    }
+    out
+}

@@ -1,0 +1,553 @@
+namespace pdu
+
+priv fn assert_bytes_eq(got: [u8], want: [u8]) needs { std.test.Asserts } {
+    assert got.len() == want.len()
+    for i in 0..want.len() {
+        assert got[i] == want[i]
+    }
+}
+
+// --- capabilities_test.go ---
+
+test "RFXClientCapsContainer byte exact" {
+    let got = rfx_client_caps_container()
+    assert got.len() == 49
+
+    // TS_RFX_CLNT_CAPS_CONTAINER (12 bytes)
+    assert std.bytes.load_u32_le(got, 0) == 49
+    assert std.bytes.load_u32_le(got, 4) == 0x00000001
+    assert std.bytes.load_u32_le(got, 8) == 37
+
+    // TS_RFX_CAPS (8 bytes)
+    assert std.bytes.load_u16_le(got, 12) == 0xCBC0
+    assert std.bytes.load_u32_le(got, 14) == 8
+    assert std.bytes.load_u16_le(got, 18) == 1
+
+    // TS_RFX_CAPSET (13-byte header + 2 * 8-byte TS_RFX_ICAP = 29 bytes)
+    assert std.bytes.load_u16_le(got, 20) == 0xCBC1
+    assert std.bytes.load_u32_le(got, 22) == 29
+    assert got[26] == 0x01
+    assert std.bytes.load_u16_le(got, 27) == 0xCFC0
+    assert std.bytes.load_u16_le(got, 29) == 2
+    assert std.bytes.load_u16_le(got, 31) == 8
+
+    let want_icap0: [u8; 8] = [0x00, 0x01, 0x40, 0x00, 0x00, 0x01, 0x01, 0x01]
+    let want_icap1: [u8; 8] = [0x00, 0x01, 0x40, 0x00, 0x00, 0x01, 0x01, 0x04]
+    assert_bytes_eq(got[33..41], want_icap0)
+    assert_bytes_eq(got[41..49], want_icap1)
+}
+
+test "bitmap codecs capability set with RFX" {
+    let cs = new_bitmap_codecs_with_rfx_capability_set()
+    let .BitmapCodecs(bc) = cs else {
+        assert false
+        return
+    }
+    assert bc.codecs.len() == 2
+
+    let want_nscodec_guid: [u8; 16] = [
+        0xB9, 0x1B, 0x8D, 0xCA, 0x0F, 0x00, 0x4F, 0x15,
+        0x58, 0x9F, 0xAE, 0x2D, 0x1A, 0x87, 0xE2, 0xD6,
+    ]
+    assert bc.codecs[0].codec_guid == want_nscodec_guid
+    assert bc.codecs[0].codec_id == 1
+    let want_ns_props: [u8; 3] = [1, 1, 1]
+    assert_bytes_eq(bc.codecs[0].codec_properties, want_ns_props)
+
+    let want_rfx_guid: [u8; 16] = [
+        0x12, 0x2F, 0x77, 0x76, 0x72, 0xBD, 0x63, 0x44,
+        0xAF, 0xB3, 0xB7, 0x3C, 0x9C, 0x6F, 0x78, 0x86,
+    ]
+    assert bc.codecs[1].codec_guid == want_rfx_guid
+    assert bc.codecs[1].codec_id == 2
+    assert bc.codecs[1].codec_properties.len() == 49
+
+    // Wire length: header(4) + count(1) + NSCodec(22) + RFX(68) = 95 bytes.
+    let wire_bytes = cs.serialize()?
+    assert wire_bytes.len() == 95
+    assert std.bytes.load_u16_le(wire_bytes, 2) == 95
+}
+
+test "General and Bitmap capability hygiene and round-trip" {
+    let gen = CapabilitySet.General(GeneralCapabilitySet.default_client())
+    let want_extra: u16 = 0x0001 | 0x0004 | 0x0400
+    let .General(gen_inner) = gen else {
+        assert false
+        return
+    }
+    assert gen_inner.extra_flags == want_extra
+
+    let gen_wire = gen.serialize()?
+    let (round_gen, gen_used) = CapabilitySet.deserialize(gen_wire)?
+    assert gen_used == gen_wire.len()
+    let .General(rg) = round_gen else {
+        assert false
+        return
+    }
+    assert rg.extra_flags == want_extra
+    assert rg.suppress_output_support == 1
+    assert rg.refresh_rect_support == 1
+
+    let bmp = CapabilitySet.Bitmap(BitmapCapabilitySet.new(1920, 1080))
+    let want_draw: u8 = DRAW_ALLOW_DYNAMIC_COLOR_FIDELITY | DRAW_ALLOW_SKIP_ALPHA
+    let bmp_wire = bmp.serialize()?
+    let (round_bmp, bmp_used) = CapabilitySet.deserialize(bmp_wire)?
+    assert bmp_used == bmp_wire.len()
+    let .Bitmap(rb) = round_bmp else {
+        assert false
+        return
+    }
+    assert rb.drawing_flags == want_draw
+    assert rb.desktop_width == 1920
+    assert rb.desktop_height == 1080
+}
+
+// --- wave1_test.go ---
+
+test "CorrelationInfo validation and NegotiationResponseFlag description" {
+    let id: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17]
+    let ci = CorrelationInfo.from_bytes(id)?
+    id[1] = 0xFF // mutating caller buffer must not affect stored ID
+    let raw = ci.serialize()
+    assert raw.len() == 36
+    assert raw[0] == 0x06
+    assert std.bytes.load_u16_le(raw, 2) == 36
+    assert raw[4] == 1 && raw[5] == 2
+
+    // Invalid correlation IDs
+    let bad_len = try {
+        let _ = CorrelationInfo.from_bytes(b"\x01\x02")?
+        false
+    } catch {
+        Error.InvalidCorrelationId => true,
+        e => e is .InvalidCorrelationId,
+    }
+    assert bad_len
+
+    let bad_first_zero = try {
+        let z: [u8; 16] = [0; 16]
+        let _ = CorrelationInfo.from_bytes(z)?
+        false
+    } catch {
+        e => e is .InvalidCorrelationId,
+    }
+    assert bad_first_zero
+
+    let bad_first_f4: [u8; 16] = [0xF4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16]
+    let bad_f4 = try {
+        let _ = CorrelationInfo.from_bytes(bad_first_f4)?
+        false
+    } catch {
+        e => e is .InvalidCorrelationId,
+    }
+    assert bad_f4
+
+    let bad_cr: [u8; 16] = [1, 2, 3, 0x0D, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17]
+    let cr_err = try {
+        let _ = CorrelationInfo.from_bytes(bad_cr)?
+        false
+    } catch {
+        e => e is .InvalidCorrelationId,
+    }
+    assert cr_err
+
+    let flags = NegotiationResponseFlag.new(
+        NEG_RSP_FLAG_ECDB_SUPPORTED
+            | NEG_RSP_FLAG_GFX_SUPPORTED
+            | NEG_RSP_FLAG_ADMIN_MODE_SUPPORTED
+            | NEG_RSP_FLAG_AUTH_MODE_SUPPORTED
+    )
+    let desc = flags.description()
+    assert desc.contains("EXTENDED_CLIENT_DATA_SUPPORTED")
+    assert desc.contains("DYNVC_GFX_PROTOCOL_SUPPORTED")
+    assert desc.contains("RESTRICTED_ADMIN_MODE_SUPPORTED")
+    assert desc.contains("REDIRECTED_AUTHENTICATION_MODE_SUPPORTED")
+}
+
+test "InfoPacket preserves password spaces and trims other fields" {
+    let pkt = InfoPacket {
+        domain: " dom ",
+        username: " usr ",
+        password: " pw with spaces ",
+    }
+    let raw = pkt.serialize()
+    let cb_domain = std.bytes.load_u16_le(raw, 8)
+    let cb_user = std.bytes.load_u16_le(raw, 10)
+    let cb_pass = std.bytes.load_u16_le(raw, 12)
+    assert cb_domain == 6  // "dom" * 2
+    assert cb_user == 6    // "usr" * 2
+    assert cb_pass == 32   // " pw with spaces " (16 chars) * 2
+
+    let info = ClientInfoPDU.new(" dom ", " usr ", " pw ")
+    let wrapped = info.serialize(true)
+    let (sec_flag, off) = try {
+        wire.unwrap_security_flag(wrapped)?
+    } catch {
+        wire.FormatError { .. } => (0u16, 0u64),
+    }
+    assert sec_flag == SEC_INFO_PKT
+    assert off == 4
+}
+
+test "empty guards and ClientNetworkData uses actual slice length" {
+    let empty_raw = CapabilitySet.Raw { cap_type: 0x0001, data: [] }
+    assert (empty_raw.serialize()?).len() == 4
+
+    let empty_ud = ClientUserDataSet {}
+    assert (empty_ud.serialize()?).len() == 0
+
+    let cnd = ClientNetworkData {
+        channel_count: 99,
+        channel_defs: [
+            ChannelDef { name: [0; 8], options: 1 },
+            ChannelDef { name: [0; 8], options: 2 },
+        ],
+    }
+    let raw = cnd.serialize()?
+    assert std.bytes.load_u32_le(raw, 4) == 2
+
+    let d = DataPDU {
+        share_data_header: ShareDataHeader.new(1, 1002, .Data, .Synchronize),
+        payload: .None,
+    }
+    assert (d.serialize()?).len() == 18
+}
+
+test "ServerUserData skips unknown blocks, parses ServerSecurityData, and bounds channels" {
+    let buf = std.bytes.Bytes.new()
+    // SC_CORE with extra 4 unknown bytes (totalLen = 20 -> body 16)
+    buf.push_u16_le(SC_CORE)
+    buf.push_u16_le(20)
+    buf.push_u32_le(RDP_VERSION_5_PLUS)
+    buf.push_u32_le(2)
+    buf.push_u32_le(1)
+    buf.push_u32_le(0xDEADBEEF)
+
+    // SC_SECURITY (no encryption, 8-byte body -> totalLen = 12)
+    buf.push_u16_le(SC_SECURITY)
+    buf.push_u16_le(12)
+    buf.push_u32_le(0)
+    buf.push_u32_le(0)
+
+    // Unknown block SC_MULTITRANSPORT (0x0C0A)
+    buf.push_u16_le(0x0C0A)
+    buf.push_u16_le(8)
+    buf.push_u32_le(0x11223344)
+
+    // SC_NET with 1 channel + 2-byte padding
+    buf.push_u16_le(SC_NET)
+    buf.push_u16_le(12)
+    buf.push_u16_le(1003)
+    buf.push_u16_le(1)
+    buf.push_u16_le(1004)
+    buf.push_u16_le(0)
+
+    let sud = ServerUserData.deserialize(buf.view_of())?
+    let .Some(core) = sud.core else {
+        assert false
+        return
+    }
+    assert core.version == RDP_VERSION_5_PLUS
+    assert core.client_requested_protocols == 2
+    assert core.early_capability_flags == 1
+
+    let .Some(sec) = sud.security else {
+        assert false
+        return
+    }
+    assert sec.encryption_method == 0 && sec.encryption_level == 0
+
+    let .Some(net) = sud.network else {
+        assert false
+        return
+    }
+    assert net.mcs_channel_id == 1003
+    assert net.channel_ids.len() == 1
+    assert net.channel_ids[0] == 1004
+
+    // Excessive channel count must fail cleanly.
+    let bad = std.bytes.Bytes.new()
+    bad.push_u16_le(SC_NET)
+    bad.push_u16_le(8)
+    bad.push_u16_le(1003)
+    bad.push_u16_le(500)
+    let rejected = try {
+        let _ = ServerUserData.deserialize(bad.view_of())?
+        false
+    } catch {
+        e => e is .Malformed { .. },
+    }
+    assert rejected
+}
+
+test "DemandActivePDU validates numberCapabilities against lengthCombinedCapabilities" {
+    let buf = std.bytes.Bytes.new()
+    let sch = ShareControlHeader { total_length: 30, pdu_type: .DemandActive, pdu_source: 1002 }
+    sch.serialize_into(mut buf)
+    buf.push_u32_le(1) // shareID
+    buf.push_u16_le(0) // lengthSourceDescriptor
+    buf.push_u16_le(4) // lengthCombinedCapabilities
+    buf.push_u16_le(5) // numberCapabilities (impossible for 0 cap bytes)
+    buf.push_u16_le(0) // pad2Octets
+    buf.push_u32_le(0) // sessionId
+
+    let rejected = try {
+        let _ = DemandActivePDU.deserialize(buf.view_of())?
+        false
+    } catch {
+        e => e is .Malformed { .. },
+    }
+    assert rejected
+}
+
+// --- wave3_test.go ---
+
+test "ErrorInfoPDUData message and deserialize" {
+    let raw: [u8; 4] = [0x05, 0x00, 0x00, 0x00]
+    let (p, used) = ErrorInfoPDUData.deserialize(raw)?
+    assert used == 4
+    let msg = p.message()
+    assert msg.starts_with("0x00000005 (")
+    assert msg.contains("ERRINFO_DISCONNECTED_BY_OTHERCONNECTION")
+
+    let logoff = ErrorInfoPDUData { error_info: 0x0000000C }
+    assert logoff.message().contains("ERRINFO_LOGOFF_BY_USER")
+
+    let unknown = ErrorInfoPDUData { error_info: 0xDEADBEEF }
+    assert unknown.message() == "0xdeadbeef"
+    assert std.text.show(unknown) == "0xdeadbeef"
+}
+
+test "ClientMonitorData and ClientUserDataSet serialization" {
+    let md = ClientMonitorData {
+        flags: 0,
+        monitors: [
+            MonitorDef { left: 0, top: 0, right: 1919, bottom: 1079, flags: MONITOR_DEF_PRIMARY },
+            MonitorDef { left: 1920, top: 0, right: 3839, bottom: 1079, flags: 0 },
+        ],
+    }
+    let raw = md.serialize()?
+    let want_len: u64 = 12 + 2 * 20
+    assert raw.len() == want_len
+    assert std.bytes.load_u16_le(raw, 0) == 0xC005
+    assert std.bytes.load_u16_le(raw, 2) == want_len.to_u16()
+    assert std.bytes.load_u32_le(raw, 8) == 2
+    assert std.bytes.load_u32_le(raw, 28) == MONITOR_DEF_PRIMARY
+
+    let ud = ClientUserDataSet { monitor: .Some(md) }
+    assert_bytes_eq(ud.serialize()?, raw)
+}
+
+test "NegotiationFailureCode descriptions and GUID constants" {
+    assert NegotiationFailureCode.SslRequired.description() == "SSL_REQUIRED_BY_SERVER"
+    assert NegotiationFailureCode.HybridRequired.description() == "HYBRID_REQUIRED_BY_SERVER"
+    assert NegotiationFailureCode.Unknown(0xFF).description() == ""
+    assert NegotiationProtocol.with(NegotiationProtocol.ssl(), NegotiationProtocol.hybrid())
+        .contains(NegotiationProtocol.hybrid())
+    assert !NegotiationProtocol.ssl().contains(NegotiationProtocol.hybrid())
+
+    let cs = new_bitmap_codecs_with_rfx_capability_set()
+    let .BitmapCodecs(bc) = cs else {
+        assert false
+        return
+    }
+    assert bc.codecs[0].codec_guid == NS_CODEC_GUID
+    assert bc.codecs[1].codec_guid == REMOTE_FX_GUID
+}
+
+// --- Additional coverage tests ---
+
+test "ClientConnectionRequest and ServerConnectionConfirm" {
+    let req = ClientConnectionRequest {
+        cookie: "alice\r\n",
+        negotiation_request: NegotiationRequest {
+            flags: NegotiationRequestFlag.new(0),
+            requested_protocols: NegotiationProtocol.with(NegotiationProtocol.ssl(), NegotiationProtocol.hybrid()),
+        },
+    }
+    let raw = req.serialize()
+    let expected_prefix = b"Cookie: mstshash=alice\r\n"
+    assert raw.len() == expected_prefix.len() + 8
+    assert_bytes_eq(raw[0..expected_prefix.len()], expected_prefix)
+
+    let confirm = ServerConnectionConfirm {
+        neg_type: .Response,
+        flags: NegotiationResponseFlag.new(NEG_RSP_FLAG_ECDB_SUPPORTED),
+        length: 8,
+        data: PROTOCOL_HYBRID,
+    }
+    let c_raw = confirm.serialize()
+    let (decoded, used) = ServerConnectionConfirm.deserialize(c_raw)?
+    assert used == 8
+    assert decoded.neg_type.is_response()
+    assert decoded.selected_protocol().is_hybrid()
+    assert decoded.flags.is_extended_client_data_supported()
+}
+
+test "ClientCoreData, ConfirmActivePDU, DataPDU, RefreshRect, SuppressOutput, Shutdown, AutoDetect" {
+    let core = ClientCoreData.new(PROTOCOL_HYBRID, 1920, 1080, 32)
+    let core_bytes = core.serialize()
+    assert core_bytes.len() == 234
+    assert std.bytes.load_u16_le(core_bytes, 0) == CS_CORE
+    assert std.bytes.load_u16_le(core_bytes, 2) == 234
+    assert std.bytes.load_u16_le(core_bytes, 144) == (ECF_SUPPORT_ERRINFO_PDU | ECF_WANT_32BPP_SESSION)
+
+    let ca = ConfirmActivePDU.new(0x000103EA, 1007, 1280, 720)
+    let ca_bytes = ca.serialize()?
+    assert std.bytes.load_u16_le(ca_bytes, 0) == ca_bytes.len().to_u16()
+    assert std.bytes.load_u16_le(ca_bytes, 2) == Type.to_u16(.ConfirmActive)
+    assert std.bytes.load_u16_le(ca_bytes, 10) == 0x03EA
+
+    // DeactivateAll must map to Error.DeactivateAll
+    let deact = ShareControlHeader { total_length: 6, pdu_type: .DeactivateAll, pdu_source: 1002 }.serialize()
+    let got_deact = try {
+        let _ = ShareDataHeader.deserialize(deact)?
+        false
+    } catch {
+        e => e is .DeactivateAll,
+    }
+    assert got_deact
+
+    // Connection finalization round-trips
+    let sync = new_synchronize_pdu(42, 1007)
+    let sync_bytes = sync.serialize()?
+    let (sync_dec, sync_used) = DataPDU.deserialize(sync_bytes)?
+    assert sync_used == sync_bytes.len()
+    assert sync_dec.share_data_header.share_id == 42
+    assert sync_dec.payload is .Some(.Synchronize(_))
+
+    let ctrl = new_control_pdu(42, 1007, .Cooperate)
+    let ctrl_bytes = ctrl.serialize()?
+    let (ctrl_dec, _) = DataPDU.deserialize(ctrl_bytes)?
+    assert ctrl_dec.payload is .Some(.Control(c)) && c.action is .Cooperate
+
+    let fl = new_font_list_pdu(42, 1007).serialize()?
+    assert fl.len() == 26
+
+    let rr = RefreshRectPDU.full_screen(1280, 720).serialize_pdu(42, 1007)?
+    assert rr.len() == 30
+    assert rr[14] == Type2.to_u8(.RefreshRect)
+    assert std.bytes.load_u16_le(rr, 26) == 1279
+    assert std.bytes.load_u16_le(rr, 28) == 719
+
+    let sup_off = SuppressOutputPDU.suppress().serialize_pdu(42, 1007)?
+    assert sup_off.len() == 22
+    assert sup_off[14] == Type2.to_u8(.SuppressOutput)
+    assert sup_off[18] == 0
+
+    let sup_on = SuppressOutputPDU.allow(800, 600).serialize_pdu(42, 1007)?
+    assert sup_on.len() == 30
+    assert sup_on[18] == 1
+
+    let shut = ShutdownRequestPDU {}.serialize_pdu(42, 1007)?
+    assert shut.len() == 18
+    assert shut[14] == Type2.to_u8(.ShutdownRequest)
+
+    // AutoDetect request / response
+    let (ad_fixed, ad_len) = encode_autodetect_response_fixed(7, AUTODETECT_RTT_RESPONSE, b"")?
+    assert ad_len == 10
+    assert std.bytes.load_u16_le(ad_fixed, 0) == SEC_AUTODETECT_RSP
+    assert ad_fixed[4] == 6
+    assert ad_fixed[5] == AUTODETECT_TYPE_RESPONSE
+    assert std.bytes.load_u16_le(ad_fixed, 6) == 7
+
+    let ad_req_pkt: [u8; 10] = [0x00, 0x10, 0x00, 0x00, 0x06, 0x00, 0x07, 0x00, 0x01, 0x10]
+    assert is_autodetect(ad_req_pkt)
+    let ad_req = parse_autodetect_request(ad_req_pkt[4..])?
+    assert ad_req.sequence_number == 7
+    assert ad_req.request_type == AUTODETECT_RTT_REQUEST_CONNECT
+}
+
+// --- Property tests with verify.property ---
+
+test "property: ShareDataHeader round-trips losslessly" {
+    verify.property(verify.TrialOptions { trials: 100, name: "pdu_share_data_header_rt" }) { t =>
+        let total_len = t.uint_span(0, 65535).to_u16()
+        let pdu_type_raw = t.uint_span(0, 65535).to_u16()
+        let pdu_type = Type.from_u16(if pdu_type_raw == 0x16 { 0x17 } else { pdu_type_raw })
+        let pdu_src = t.uint_span(0, 65535).to_u16()
+        let share_id = t.uint_span(0, 4294967295).to_u32()
+        let stream_id = t.uint_span(0, 255).to_u8()
+        let uncomp_len = t.uint_span(0, 65535).to_u16()
+        let pdu_type2 = Type2.from_u8(t.uint_span(0, 255).to_u8())
+        let comp_type = t.uint_span(0, 255).to_u8()
+        let comp_len = t.uint_span(0, 65535).to_u16()
+
+        let orig = ShareDataHeader {
+            share_control_header: ShareControlHeader { total_length: total_len, pdu_type, pdu_source: pdu_src },
+            share_id,
+            stream_id,
+            uncompressed_length: uncomp_len,
+            pdu_type2,
+            compressed_type: comp_type,
+            compressed_length: comp_len,
+        }
+        let wire_bytes = orig.serialize()
+        let ok = try {
+            let (dec, used) = ShareDataHeader.deserialize(wire_bytes)?
+            used == 18 && dec == orig
+        } catch {
+            e => e.message().len() == 0 && false,
+        }
+        ok
+    }
+}
+
+test "property: General, Bitmap, and VirtualChannel capability sets round-trip" {
+    verify.property(verify.TrialOptions { trials: 100, name: "pdu_caps_rt" }) { t =>
+        let gen = GeneralCapabilitySet {
+            os_major_type: t.uint_span(0, 65535).to_u16(),
+            os_minor_type: t.uint_span(0, 65535).to_u16(),
+            extra_flags: t.uint_span(0, 65535).to_u16(),
+            refresh_rect_support: t.uint_span(0, 255).to_u8(),
+            suppress_output_support: t.uint_span(0, 255).to_u8(),
+        }
+        let bmp = BitmapCapabilitySet {
+            preferred_bits_per_pixel: t.uint_span(0, 65535).to_u16(),
+            receive_1bpp: t.uint_span(0, 65535).to_u16(),
+            receive_4bpp: t.uint_span(0, 65535).to_u16(),
+            receive_8bpp: t.uint_span(0, 65535).to_u16(),
+            desktop_width: t.uint_span(0, 65535).to_u16(),
+            desktop_height: t.uint_span(0, 65535).to_u16(),
+            desktop_resize_flag: t.uint_span(0, 65535).to_u16(),
+            drawing_flags: t.uint_span(0, 255).to_u8(),
+        }
+        let vc = VirtualChannelCapabilitySet {
+            flags: t.uint_span(0, 4294967295).to_u32(),
+            vc_chunk_size: t.uint_span(0, 4294967295).to_u32(),
+        }
+        try {
+            let g2 = GeneralCapabilitySet.deserialize(gen.serialize())?
+            let b2 = BitmapCapabilitySet.deserialize(bmp.serialize())?
+            let v2 = VirtualChannelCapabilitySet.deserialize(vc.serialize())?
+            g2 == gen && b2 == bmp && v2 == vc
+        } catch {
+            e => e.message().len() == 0 && false,
+        }
+    }
+}
+
+test "property: untrusted DemandActivePDU and ServerUserData bytes never trap" {
+    verify.property(verify.TrialOptions { trials: 120, name: "pdu_untrusted_parse_no_trap" }) { t =>
+        let raw = t.bytes(64)
+        let r1 = try {
+            let _ = DemandActivePDU.deserialize(raw)?
+            true
+        } catch {
+            e => e.message().len() > 0,
+        }
+        let r2 = try {
+            let _ = ServerUserData.deserialize(raw)?
+            true
+        } catch {
+            e => e.message().len() > 0,
+        }
+        let r3 = try {
+            let _ = DataPDU.deserialize(raw)?
+            true
+        } catch {
+            e => e.message().len() > 0,
+        }
+        r1 && r2 && r3
+    }
+}

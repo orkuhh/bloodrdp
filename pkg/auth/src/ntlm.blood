@@ -1,0 +1,956 @@
+namespace auth
+
+// NTLM negotiate flags (MS-NLMP 2.2.2.5).
+pub const FLAG_NEGOTIATE_56: u32 = 0x80000000
+pub const FLAG_NEGOTIATE_KEY_EXCH: u32 = 0x40000000
+pub const FLAG_NEGOTIATE_128: u32 = 0x20000000
+pub const FLAG_NEGOTIATE_VERSION: u32 = 0x02000000
+pub const FLAG_NEGOTIATE_TARGET_INFO: u32 = 0x00800000
+pub const FLAG_REQUEST_NON_NT_SESSION_KEY: u32 = 0x00400000
+pub const FLAG_NEGOTIATE_IDENTIFY: u32 = 0x00100000
+pub const FLAG_NEGOTIATE_EXTENDED_SESSION_SECURITY: u32 = 0x00080000
+pub const FLAG_TARGET_TYPE_SERVER: u32 = 0x00020000
+pub const FLAG_TARGET_TYPE_DOMAIN: u32 = 0x00010000
+pub const FLAG_NEGOTIATE_ALWAYS_SIGN: u32 = 0x00008000
+pub const FLAG_NEGOTIATE_OEM_WORKSTATION_SUPPLIED: u32 = 0x00002000
+pub const FLAG_NEGOTIATE_OEM_DOMAIN_SUPPLIED: u32 = 0x00001000
+pub const FLAG_NEGOTIATE_NTLM: u32 = 0x00000200
+pub const FLAG_NEGOTIATE_LM_KEY: u32 = 0x00000080
+pub const FLAG_NEGOTIATE_DATAGRAM: u32 = 0x00000040
+pub const FLAG_NEGOTIATE_SEAL: u32 = 0x00000020
+pub const FLAG_NEGOTIATE_SIGN: u32 = 0x00000010
+pub const FLAG_REQUEST_TARGET: u32 = 0x00000004
+pub const FLAG_NEGOTIATE_OEM: u32 = 0x00000002
+pub const FLAG_NEGOTIATE_UNICODE: u32 = 0x00000001
+
+// NTLM AV_PAIR attribute IDs (MS-NLMP 2.2.2.1).
+pub const AV_PAIR_EOL: u16 = 0x0000
+pub const AV_PAIR_NB_COMPUTER_NAME: u16 = 0x0001
+pub const AV_PAIR_NB_DOMAIN_NAME: u16 = 0x0002
+pub const AV_PAIR_DNS_COMPUTER_NAME: u16 = 0x0003
+pub const AV_PAIR_DNS_DOMAIN_NAME: u16 = 0x0004
+pub const AV_PAIR_DNS_TREE_NAME: u16 = 0x0005
+pub const AV_PAIR_FLAGS: u16 = 0x0006
+pub const AV_PAIR_TIMESTAMP: u16 = 0x0007
+pub const AV_PAIR_CHANNEL_BINDINGS: u16 = 0x000A
+
+priv const AV_FLAG_MIC_PROVIDED: u32 = 0x00000002
+priv const NTLM_SIGNATURE: [u8; 8] = b"NTLMSSP\x00"
+priv const NTLM_VERSION_BYTES: [u8; 8] = [0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F]
+priv const CLIENT_SIGN_KEY_MAGIC: [u8; 59] = b"session key to client-to-server signing key magic constant\x00"
+priv const SERVER_SIGN_KEY_MAGIC: [u8; 59] = b"session key to server-to-client signing key magic constant\x00"
+priv const CLIENT_SEAL_KEY_MAGIC: [u8; 59] = b"session key to client-to-server sealing key magic constant\x00"
+priv const SERVER_SEAL_KEY_MAGIC: [u8; 59] = b"session key to server-to-client sealing key magic constant\x00"
+
+priv const CBT_PREFIX: [u8; 21] = b"tls-server-end-point:"
+priv const WINDOWS_EPOCH_OFFSET_SEC: i64 = 11644473600
+
+// X.509 signatureAlgorithm OIDs (DER value bytes without tag/length).
+priv const OID_MD2_WITH_RSA: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x02]
+priv const OID_MD5_WITH_RSA: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x04]
+priv const OID_SHA1_WITH_RSA: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05]
+priv const OID_RSASSA_PSS: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A]
+priv const OID_SHA256_WITH_RSA: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B]
+priv const OID_SHA384_WITH_RSA: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C]
+priv const OID_SHA512_WITH_RSA: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D]
+priv const OID_DSA_WITH_SHA1: [u8; 7] = [0x2A, 0x86, 0x48, 0xCE, 0x38, 0x04, 0x03]
+priv const OID_DSA_WITH_SHA256: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x02]
+priv const OID_ECDSA_WITH_SHA1: [u8; 7] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01]
+priv const OID_ECDSA_WITH_SHA256: [u8; 8] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]
+priv const OID_ECDSA_WITH_SHA384: [u8; 8] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03]
+priv const OID_ECDSA_WITH_SHA512: [u8; 8] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04]
+priv const OID_HASH_SHA1: [u8; 5] = [0x2B, 0x0E, 0x03, 0x02, 0x1A]
+priv const OID_HASH_SHA256: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]
+priv const OID_HASH_SHA384: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02]
+priv const OID_HASH_SHA512: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03]
+
+@derive(Copy, Eq)
+priv enum CertHashKind {
+    Sha256
+    Sha384
+    Sha512
+}
+
+priv fn select_pss_hash(params: [u8]) -> CertHashKind fails { Error } {
+    if params.len() == 0 {
+        // RFC 4055 default hashAlgorithm for RSASSA-PSS is SHA-1, which maps to SHA-256 per RFC 5929.
+        return .Sha256
+    }
+    let (ptag, p_start, p_end, pstep) = parse_tag_exact(params) catch {
+        _ => fail .InvalidCertificate { msg: "malformed RSASSA-PSS-params" },
+    }
+    if ptag != 0x30 || pstep != params.len() {
+        fail .InvalidCertificate { msg: "RSASSA-PSS-params is not a SEQUENCE" }
+    }
+    let body = params[p_start..p_end]
+    if body.len() == 0 {
+        return .Sha256
+    }
+    let (ftag, f_start, f_end, _) = parse_tag_exact(body) catch {
+        _ => fail .InvalidCertificate { msg: "malformed RSASSA-PSS hashAlgorithm" },
+    }
+    if ftag != 0xA0 {
+        // hashAlgorithm [0] omitted -> default SHA-1 -> SHA-256.
+        return .Sha256
+    }
+    let alg_seq = body[f_start..f_end]
+    let (atag, a_start, a_end, astep) = parse_tag_exact(alg_seq) catch {
+        _ => fail .InvalidCertificate { msg: "malformed RSASSA-PSS hash AlgorithmIdentifier" },
+    }
+    if atag != 0x30 || astep != alg_seq.len() {
+        fail .InvalidCertificate { msg: "RSASSA-PSS hash AlgorithmIdentifier is not a SEQUENCE" }
+    }
+    let alg_body = alg_seq[a_start..a_end]
+    let (otag, o_start, o_end, _) = parse_tag_exact(alg_body) catch {
+        _ => fail .InvalidCertificate { msg: "missing RSASSA-PSS hash OID" },
+    }
+    if otag != 0x06 {
+        fail .InvalidCertificate { msg: "RSASSA-PSS hash algorithm is not an OID" }
+    }
+    let hash_oid = alg_body[o_start..o_end]
+    if std.bytes.eq(hash_oid, OID_HASH_SHA1) || std.bytes.eq(hash_oid, OID_HASH_SHA256) {
+        .Sha256
+    } else if std.bytes.eq(hash_oid, OID_HASH_SHA384) {
+        .Sha384
+    } else if std.bytes.eq(hash_oid, OID_HASH_SHA512) {
+        .Sha512
+    } else {
+        fail .UnsupportedCertAlgorithm { msg: "unsupported RSASSA-PSS hash OID" }
+    }
+}
+
+priv fn cert_hash_kind_from_der(leaf_cert_der: [u8]) -> CertHashKind fails { Error } {
+    let (tag, c_start, c_end, step) = parse_tag_exact(leaf_cert_der) catch {
+        _ => fail .InvalidCertificate { msg: "malformed X.509 Certificate TLV" },
+    }
+    if tag != 0x30 || step != leaf_cert_der.len() {
+        fail .InvalidCertificate { msg: "X.509 Certificate is not a DER SEQUENCE" }
+    }
+    let cert_body = leaf_cert_der[c_start..c_end]
+
+    // Field 1: tbsCertificate SEQUENCE
+    let (tbs_tag, _, _, tbs_step) = parse_tag_exact(cert_body) catch {
+        _ => fail .InvalidCertificate { msg: "missing tbsCertificate" },
+    }
+    if tbs_tag != 0x30 {
+        fail .InvalidCertificate { msg: "tbsCertificate is not a SEQUENCE" }
+    }
+
+    // Field 2: signatureAlgorithm AlgorithmIdentifier SEQUENCE
+    let after_tbs = cert_body[tbs_step..]
+    let (alg_tag, a_start, a_end, alg_step) = parse_tag_exact(after_tbs) catch {
+        _ => fail .InvalidCertificate { msg: "missing signatureAlgorithm" },
+    }
+    if alg_tag != 0x30 {
+        fail .InvalidCertificate { msg: "signatureAlgorithm is not a SEQUENCE" }
+    }
+
+    // Field 3: signatureValue BIT STRING (must end Certificate SEQUENCE cleanly)
+    let after_alg = after_tbs[alg_step..]
+    let (sig_tag, s_start, s_end, sig_step) = parse_tag_exact(after_alg) catch {
+        _ => fail .InvalidCertificate { msg: "missing signatureValue" },
+    }
+    if sig_tag != 0x03 || s_end <= s_start || sig_step != after_alg.len() {
+        fail .InvalidCertificate { msg: "invalid signatureValue BIT STRING" }
+    }
+
+    let alg_body = after_tbs[a_start..a_end]
+    let (oid_tag, o_start, o_end, oid_step) = parse_tag_exact(alg_body) catch {
+        _ => fail .InvalidCertificate { msg: "missing signatureAlgorithm OID" },
+    }
+    if oid_tag != 0x06 || o_end <= o_start {
+        fail .InvalidCertificate { msg: "signatureAlgorithm is not an OID" }
+    }
+    let oid = alg_body[o_start..o_end]
+
+    if std.bytes.eq(oid, OID_MD2_WITH_RSA)
+        || std.bytes.eq(oid, OID_MD5_WITH_RSA)
+        || std.bytes.eq(oid, OID_SHA1_WITH_RSA)
+        || std.bytes.eq(oid, OID_SHA256_WITH_RSA)
+        || std.bytes.eq(oid, OID_DSA_WITH_SHA1)
+        || std.bytes.eq(oid, OID_DSA_WITH_SHA256)
+        || std.bytes.eq(oid, OID_ECDSA_WITH_SHA1)
+        || std.bytes.eq(oid, OID_ECDSA_WITH_SHA256) {
+        .Sha256
+    } else if std.bytes.eq(oid, OID_SHA384_WITH_RSA) || std.bytes.eq(oid, OID_ECDSA_WITH_SHA384) {
+        .Sha384
+    } else if std.bytes.eq(oid, OID_SHA512_WITH_RSA) || std.bytes.eq(oid, OID_ECDSA_WITH_SHA512) {
+        .Sha512
+    } else if std.bytes.eq(oid, OID_RSASSA_PSS) {
+        select_pss_hash(alg_body[oid_step..])?
+    } else {
+        fail .UnsupportedCertAlgorithm { msg: "signature algorithm OID unsupported for tls-server-end-point" }
+    }
+}
+
+/// Computes the 16-byte NTLM `MsvAvChannelBindings` token (MS-NLMP 3.1.5.1.2)
+/// from a DER-encoded TLS leaf certificate using RFC 5929 `tls-server-end-point`.
+pub fn compute_tls_server_end_point_cbt(leaf_cert_der: [u8]) -> [u8; 16] fails { Error } {
+    let hash_kind = cert_hash_kind_from_der(leaf_cert_der)?
+    let cert_hash = std.bytes.Bytes.with_capacity(64)
+    match hash_kind {
+        .Sha256 => {
+            let d = std.crypto.sha256(leaf_cert_der)
+            cert_hash.push_bytes(d)
+        },
+        .Sha384 => {
+            let d = std.crypto.sha384(leaf_cert_der)
+            cert_hash.push_bytes(d)
+        },
+        .Sha512 => {
+            let d = std.crypto.sha512(leaf_cert_der)
+            cert_hash.push_bytes(d)
+        },
+    }
+
+    let app_data_len = (CBT_PREFIX.len() + cert_hash.len()).to_u32()
+    // RFC 4121 section 4.1.1.2 gss_channel_bindings_struct with empty initiator/acceptor addresses.
+    let cbt_input = std.bytes.Bytes.with_capacity(20 + CBT_PREFIX.len() + cert_hash.len())
+    for _ in 0..16 {
+        cbt_input.push_byte(0)
+    }
+    cbt_input.push_u32_le(app_data_len)
+    cbt_input.push_bytes(CBT_PREFIX)
+    cbt_input.push_bytes(cert_hash)
+    std.crypto.md5(cbt_input)
+}
+
+/// Parsed NTLM Type 2 (Challenge) message.
+pub struct ChallengeMessage {
+    pub negotiate_flags: u32
+    pub server_challenge: [u8; 8]
+    pub target_info: Vec<u8>
+    pub timestamp: Option<[u8; 8]>
+    pub raw_data: Vec<u8>
+}
+
+/// Parses an NTLM Type 2 (Challenge) message without aliasing the caller's slice.
+pub fn parse_challenge_message(data: [u8]) -> ChallengeMessage fails { Error } {
+    if data.len() < 56 {
+        fail .Truncated { msg: "challenge message shorter than 56 bytes" }
+    }
+    if !std.bytes.eq(data[0..8], NTLM_SIGNATURE) {
+        fail .InvalidSignature { msg: "expected NTLMSSP\\0" }
+    }
+    let msg_type = read_u32_le(data, 8)
+    if msg_type != 2 {
+        fail .UnexpectedMessageType { got: msg_type, want: 2 }
+    }
+
+    let raw_data = vec_from_slice(data)
+    let flags = read_u32_le(raw_data, 20)
+    let server_challenge = copy_slice_8(raw_data.view_of()[24..32])
+    let ti_len = read_u16_le(raw_data, 40).to_u64()
+    let ti_offset = read_u32_le(raw_data, 44).to_u64()
+
+    let target_info: Vec<u8> = []
+    let timestamp: Option<[u8; 8]> = .None
+    if ti_len > 0 && ti_offset <= raw_data.len() && ti_len <= raw_data.len() - ti_offset {
+        let ti_slice = raw_data.view_of()[ti_offset..ti_offset + ti_len]
+        target_info = vec_from_slice(ti_slice)
+        timestamp = extract_timestamp(ti_slice)
+    }
+
+    ChallengeMessage {
+        negotiate_flags: flags,
+        server_challenge,
+        target_info,
+        timestamp,
+        raw_data,
+    }
+}
+
+priv fn extract_timestamp(target_info: [u8]) -> Option<[u8; 8]> {
+    let offset: u64 = 0
+    while offset + 4 <= target_info.len() {
+        let av_id = read_u16_le(target_info, offset)
+        let av_len = read_u16_le(target_info, offset + 2).to_u64()
+        offset += 4
+        if av_id == AV_PAIR_EOL {
+            return .None
+        }
+        if av_len > target_info.len() - offset {
+            return .None
+        }
+        if av_id == AV_PAIR_TIMESTAMP && av_len == 8 {
+            return .Some(copy_slice_8(target_info[offset..offset + 8]))
+        }
+        offset += av_len
+    }
+    .None
+}
+
+priv fn push_av_pair_flags(mut buf: std.bytes.Bytes, flags: u32) {
+    buf.push_u16_le(AV_PAIR_FLAGS)
+    buf.push_u16_le(4)
+    buf.push_u32_le(flags)
+}
+
+priv fn push_av_pair_cbt(mut buf: std.bytes.Bytes, cbt: [u8]) {
+    buf.push_u16_le(AV_PAIR_CHANNEL_BINDINGS)
+    buf.push_u16_le(16)
+    buf.push_bytes(cbt)
+}
+
+priv fn push_av_pair_eol(mut buf: std.bytes.Bytes) {
+    buf.push_u32_le(0)
+}
+
+priv fn modify_target_info_for_mic(target_info: [u8]) -> Vec<u8> {
+    modify_target_info(target_info, true, b"")
+}
+
+priv fn modify_target_info(target_info: [u8], set_mic: bool, channel_bindings: [u8]) -> Vec<u8> {
+    let has_cbt = channel_bindings.len() == 16
+    if !set_mic && !has_cbt {
+        return vec_from_slice(target_info)
+    }
+
+    if target_info.len() == 0 {
+        if !has_cbt {
+            return []
+        }
+        let buf = std.bytes.Bytes.new()
+        if set_mic {
+            push_av_pair_flags(mut buf, AV_FLAG_MIC_PROVIDED)
+        }
+        push_av_pair_cbt(mut buf, channel_bindings)
+        push_av_pair_eol(mut buf)
+        return std.bytes.Bytes.into_vec(move buf)
+    }
+
+    let has_flags = false
+    let flags_offset: u64 = 0
+    let has_cb = false
+    let cb_offset: u64 = 0
+    let has_eol = false
+    let eol_offset: u64 = 0
+    let offset: u64 = 0
+
+    while offset + 4 <= target_info.len() {
+        let av_id = read_u16_le(target_info, offset)
+        let av_len = read_u16_le(target_info, offset + 2).to_u64()
+        if av_len > target_info.len() - (offset + 4) {
+            break
+        }
+        if av_id == AV_PAIR_FLAGS && av_len >= 4 {
+            has_flags = true
+            flags_offset = offset
+        } else if av_id == AV_PAIR_CHANNEL_BINDINGS && av_len == 16 {
+            has_cb = true
+            cb_offset = offset
+        } else if av_id == AV_PAIR_EOL {
+            has_eol = true
+            eol_offset = offset
+            break
+        }
+        offset += 4 + av_len
+    }
+
+    let prefix_end = if has_eol { eol_offset } else { offset }
+    let prefix = vec_from_slice(target_info[0..prefix_end])
+    if set_mic && has_flags {
+        let existing = read_u32_le(prefix, flags_offset + 4)
+        write_u32_le(mut prefix.items.slice_mut(0, prefix.len()), flags_offset + 4, existing | AV_FLAG_MIC_PROVIDED)
+    }
+    if has_cbt && has_cb {
+        for i in 0..16 {
+            prefix[cb_offset + 4 + i] = channel_bindings[i]
+        }
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(target_info.len() + 32)
+    buf.push_bytes(prefix)
+    if set_mic && !has_flags {
+        push_av_pair_flags(mut buf, AV_FLAG_MIC_PROVIDED)
+    }
+    if has_cbt && !has_cb {
+        push_av_pair_cbt(mut buf, channel_bindings)
+    }
+    if has_eol {
+        buf.push_bytes(target_info[eol_offset..])
+    } else {
+        push_av_pair_eol(mut buf)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn ntowfv2(password: str, user: str, domain: str) -> [u8; 16] {
+    let pass_u16 = wire.encode_utf16_le(password)
+    let pass_hash = md4(pass_u16)
+    std.Vec.zeroize(mut pass_u16)
+
+    let upper_user = std.text.upper(user)
+    let concat = std.bytes.Bytes.with_capacity((upper_user.len() + domain.len()) * 2)
+    wire.encode_utf16_le_into(upper_user, mut concat)
+    wire.encode_utf16_le_into(domain, mut concat)
+
+    let key = hmac_md5(pass_hash, concat)
+    std.mem.volatile_zero(mut pass_hash)
+    concat.zeroize()
+    key
+}
+
+priv fn derive_key(session_key: [u8; 16], magic: [u8]) -> [u8; 16] {
+    let buf = std.bytes.Bytes.with_capacity(16 + magic.len())
+    buf.push_bytes(session_key)
+    buf.push_bytes(magic)
+    let out = std.crypto.md5(buf)
+    buf.zeroize()
+    out
+}
+
+priv fn make_timestamp() -> [u8; 8] needs { std.sys.Clock } {
+    let now_ns: i64 = std.sys.Clock.wall().ns
+    let sec: i64 = now_ns / 1_000_000_000
+    let nsec: i64 = now_ns % 1_000_000_000
+    if nsec < 0 {
+        sec -= 1
+        nsec += 1_000_000_000
+    }
+    let ft: u64 = 0
+    let win_sec = sec + WINDOWS_EPOCH_OFFSET_SEC
+    if win_sec >= 0 {
+        ft = win_sec.to_u64() * 10_000_000 + nsec.to_u64() / 100
+    }
+    let out: [u8; 8] = [0; 8]
+    write_u64_le(mut out, 0, ft)
+    out
+}
+
+priv fn encode_oem(s: str) -> Vec<u8> {
+    vec_from_slice(std.bytes.of_str(s))
+}
+
+/// NTLM message sealing and unsealing state. Non-`Copy`; call `wipe` when finished.
+/// On ANY decrypt/unseal error, `poisoned` becomes `true` permanently and decrypt state
+/// is wiped so subsequent calls always fail without advancing or reusing keystream.
+pub struct NtlmSecurity {
+    priv encrypt_rc4: Rc4State
+    priv decrypt_rc4: Rc4State
+    priv signing_key: [u8; 16]
+    priv verify_key: [u8; 16]
+    priv seq_num: u32
+    priv recv_seq_num: u32
+    priv poisoned: bool
+}
+
+/// Constructs an `NtlmSecurity` instance directly from sealing and signing keys.
+pub fn NtlmSecurity.new(
+    client_seal_key: [u8; 16],
+    server_seal_key: [u8; 16],
+    client_sign_key: [u8; 16],
+    server_sign_key: [u8; 16],
+) -> NtlmSecurity fails { Error } {
+    let encrypt_rc4 = Rc4State.new(client_seal_key)?
+    let decrypt_rc4 = Rc4State.new(server_seal_key)?
+    NtlmSecurity {
+        encrypt_rc4,
+        decrypt_rc4,
+        signing_key: client_sign_key,
+        verify_key: server_sign_key,
+        seq_num: 0,
+        recv_seq_num: 0,
+        poisoned: false,
+    }
+}
+
+/// Reports whether the receive context has been permanently poisoned by a prior error.
+pub fn NtlmSecurity.is_poisoned(s: NtlmSecurity) -> bool {
+    s.poisoned
+}
+
+/// Returns the next expected receive sequence number.
+pub fn NtlmSecurity.recv_seq_num(s: NtlmSecurity) -> u32 {
+    s.recv_seq_num
+}
+
+priv fn poison_recv(mut s: NtlmSecurity) {
+    s.poisoned = true
+    s.decrypt_rc4.wipe()
+    std.mem.volatile_zero(mut s.verify_key)
+}
+
+/// Encrypts `data` using NTLM GSS seal (`Version(4) || Checksum(8) || SeqNum(4) || Ciphertext`).
+pub fn NtlmSecurity.gss_encrypt(mut s: NtlmSecurity, data: [u8]) -> Vec<u8> {
+    let encrypted = vec_from_slice(data)
+    if encrypted.len() > 0 {
+        s.encrypt_rc4.xor_in_place(mut encrypted.items.slice_mut(0, encrypted.len()))
+    }
+
+    let seq_buf: [u8; 4] = [0; 4]
+    write_u32_le(mut seq_buf, 0, s.seq_num)
+    let mac = hmac_md5_parts(s.signing_key, seq_buf, data, b"")
+    let checksum: [u8; 8] = copy_slice_8(mac[0..8])
+    std.mem.volatile_zero(mut mac)
+    s.encrypt_rc4.xor_in_place(mut checksum)
+
+    let out = std.bytes.Bytes.with_capacity(16 + encrypted.len())
+    out.push_u32_le(1)
+    out.push_bytes(checksum)
+    out.push_u32_le(s.seq_num)
+    out.push_bytes(encrypted)
+
+    s.seq_num += 1
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decrypts and verifies a GSS-wrapped NTLM token in constant time using `std.crypto.ct_eq`.
+/// Permanently poisons the receive state on ANY error (short buffer, version mismatch,
+/// sequence mismatch, or bad MAC) without advancing `recv_seq_num`.
+pub fn NtlmSecurity.unseal(mut s: NtlmSecurity, data: [u8]) -> Vec<u8> fails { Error } {
+    if s.poisoned {
+        fail .ContextPoisoned
+    }
+    if data.len() < 16 {
+        poison_recv(mut s)
+        fail .Truncated { msg: "sealed message shorter than 16 bytes" }
+    }
+
+    let version = read_u32_le(data, 0)
+    if version != 1 {
+        poison_recv(mut s)
+        fail .UnsupportedSealVersion { version }
+    }
+    let received_checksum = data[4..12]
+    let received_seq_num = read_u32_le(data, 12)
+    if received_seq_num != s.recv_seq_num {
+        poison_recv(mut s)
+        fail .SequenceMismatch { got: received_seq_num, want: s.recv_seq_num }
+    }
+
+    let decrypted = vec_from_slice(data[16..])
+    if decrypted.len() > 0 {
+        s.decrypt_rc4.xor_in_place(mut decrypted.items.slice_mut(0, decrypted.len()))
+    }
+
+    let seq_buf: [u8; 4] = [0; 4]
+    write_u32_le(mut seq_buf, 0, received_seq_num)
+    let mac = hmac_md5_parts(s.verify_key, seq_buf, decrypted, b"")
+    let expected_checksum: [u8; 8] = copy_slice_8(mac[0..8])
+    std.mem.volatile_zero(mut mac)
+    s.decrypt_rc4.xor_in_place(mut expected_checksum)
+
+    let ok = std.crypto.ct_eq(received_checksum, expected_checksum)
+    std.mem.volatile_zero(mut expected_checksum)
+    if !ok {
+        std.Vec.zeroize(mut decrypted)
+        poison_recv(mut s)
+        fail .InvalidChecksum
+    }
+
+    s.recv_seq_num += 1
+    decrypted
+}
+
+/// Alias for `unseal` enforcing the same constant-time MAC check and permanent poison-on-error.
+pub fn NtlmSecurity.gss_decrypt(mut s: NtlmSecurity, data: [u8]) -> Vec<u8> fails { Error } {
+    s.unseal(data)?
+}
+
+/// Zeroizes all RC4 states and signing/verify keys and permanently poisons the context.
+pub fn NtlmSecurity.wipe(mut s: NtlmSecurity) {
+    s.encrypt_rc4.wipe()
+    s.decrypt_rc4.wipe()
+    std.mem.volatile_zero(mut s.signing_key)
+    std.mem.volatile_zero(mut s.verify_key)
+    s.seq_num = 0
+    s.recv_seq_num = 0
+    s.poisoned = true
+}
+
+/// NTLMv2 client authentication context. Flat non-`Copy` struct; call `wipe` when finished.
+pub struct NtlmContext {
+    priv domain: str
+    priv user: str
+    priv password: str
+    priv workstation: str
+    priv channel_bindings: [u8; 16]
+    priv has_channel_bindings: bool
+    priv resp_key_nt: [u8; 16]
+    priv resp_key_lm: [u8; 16]
+    priv enable_unicode: bool
+    priv negotiate_msg: Vec<u8>
+    priv challenge_raw: Vec<u8>
+    priv has_challenge: bool
+    priv auth_msg: Vec<u8>
+}
+
+/// Creates a new NTLMv2 client context and derives NTOWFv2/LMOWFv2 response keys.
+pub fn NtlmContext.new(domain: str, user: str, password: str) -> NtlmContext {
+    let key = ntowfv2(password, user, domain)
+    NtlmContext {
+        domain: domain.clone(),
+        user: user.clone(),
+        password: password.clone(),
+        workstation: "",
+        channel_bindings: [0; 16],
+        has_channel_bindings: false,
+        resp_key_nt: key,
+        resp_key_lm: key,
+        enable_unicode: false,
+        negotiate_msg: [],
+        challenge_raw: [],
+        has_challenge: false,
+        auth_msg: [],
+    }
+}
+
+/// Sets the client workstation name included in the NTLM Type 3 message.
+pub fn NtlmContext.set_workstation(mut ctx: NtlmContext, name: str) {
+    ctx.workstation = name.clone()
+}
+
+/// Configures the 16-byte `MsvAvChannelBindings` token for EPA.
+/// Empty slice clears bindings; lengths other than 0 or 16 are ignored.
+pub fn NtlmContext.set_channel_bindings(mut ctx: NtlmContext, cbt: [u8]) {
+    if cbt.len() == 16 {
+        ctx.channel_bindings = copy_slice_16(cbt)
+        ctx.has_channel_bindings = true
+    } else if cbt.len() == 0 {
+        std.mem.volatile_zero(mut ctx.channel_bindings)
+        ctx.has_channel_bindings = false
+    }
+}
+
+/// Builds and records the 40-byte NTLM Type 1 (Negotiate) message.
+pub fn NtlmContext.negotiate_message(mut ctx: NtlmContext) -> Vec<u8> {
+    let flags: u32 = FLAG_NEGOTIATE_KEY_EXCH
+        | FLAG_NEGOTIATE_128
+        | FLAG_NEGOTIATE_EXTENDED_SESSION_SECURITY
+        | FLAG_NEGOTIATE_ALWAYS_SIGN
+        | FLAG_NEGOTIATE_NTLM
+        | FLAG_NEGOTIATE_SEAL
+        | FLAG_NEGOTIATE_SIGN
+        | FLAG_REQUEST_TARGET
+        | FLAG_NEGOTIATE_UNICODE
+        | FLAG_NEGOTIATE_VERSION
+
+    let buf = std.bytes.Bytes.with_capacity(40)
+    buf.push_bytes(NTLM_SIGNATURE)
+    buf.push_u32_le(1)
+    buf.push_u32_le(flags)
+    // DomainNameFields (8 zero bytes)
+    buf.push_u64_le(0)
+    // WorkstationFields (8 zero bytes)
+    buf.push_u64_le(0)
+    // Version (Windows Vista, NTLMSSP_REVISION_W2K3)
+    buf.push_bytes(NTLM_VERSION_BYTES)
+
+    let msg = std.bytes.Bytes.into_vec(move buf)
+    ctx.negotiate_msg = msg.clone()
+    msg
+}
+
+/// Returns `(domain, user, password)` encoded according to the negotiated Unicode/OEM mode.
+pub fn NtlmContext.encoded_credentials(ctx: NtlmContext) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    if ctx.enable_unicode {
+        (
+            wire.encode_utf16_le(ctx.domain),
+            wire.encode_utf16_le(ctx.user),
+            wire.encode_utf16_le(ctx.password),
+        )
+    } else {
+        (encode_oem(ctx.domain), encode_oem(ctx.user), encode_oem(ctx.password))
+    }
+}
+
+/// Returns `(domain, user, password)` encoded as UTF-16LE for CredSSP `TSCredentials`.
+pub fn NtlmContext.credssp_credentials(ctx: NtlmContext) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    (
+        wire.encode_utf16_le(ctx.domain),
+        wire.encode_utf16_le(ctx.user),
+        wire.encode_utf16_le(ctx.password),
+    )
+}
+
+priv fn compute_response_v2(
+    ctx: NtlmContext,
+    server_challenge: [u8],
+    client_challenge: [u8],
+    timestamp: [u8],
+    target_info: [u8],
+) -> (Vec<u8>, Vec<u8>, [u8; 16]) {
+    let temp = std.bytes.Bytes.with_capacity(32 + target_info.len())
+    temp.push_byte(0x01) // RespType
+    temp.push_byte(0x01) // HiRespType
+    temp.push_bytes([0, 0, 0, 0, 0, 0]) // Reserved (6 bytes)
+    temp.push_bytes(timestamp)
+    temp.push_bytes(client_challenge)
+    temp.push_u32_le(0) // Reserved (4 bytes)
+    temp.push_bytes(target_info)
+    temp.push_u32_le(0) // Reserved (4 bytes)
+
+    let nt_proof = hmac_md5_parts(ctx.resp_key_nt, server_challenge, temp, b"")
+    let nt_resp = std.bytes.Bytes.with_capacity(16 + temp.len())
+    nt_resp.push_bytes(nt_proof)
+    nt_resp.push_bytes(temp)
+
+    let lm_proof = hmac_md5_parts(ctx.resp_key_lm, server_challenge, client_challenge, b"")
+    let lm_resp = std.bytes.Bytes.with_capacity(16 + client_challenge.len())
+    lm_resp.push_bytes(lm_proof)
+    lm_resp.push_bytes(client_challenge)
+
+    let session_base_key = hmac_md5(ctx.resp_key_nt, nt_proof)
+    std.mem.volatile_zero(mut nt_proof)
+    std.mem.volatile_zero(mut lm_proof)
+
+    (
+        std.bytes.Bytes.into_vec(move nt_resp),
+        std.bytes.Bytes.into_vec(move lm_resp),
+        session_base_key,
+    )
+}
+
+priv fn push_sec_buf(mut buf: std.bytes.Bytes, len: u64, offset: u32) {
+    let f = len.to_u16()
+    buf.push_u16_le(f)
+    buf.push_u16_le(f)
+    buf.push_u32_le(offset)
+}
+
+priv fn build_authenticate_message(
+    flags: u32,
+    domain: [u8],
+    user: [u8],
+    workstation: [u8],
+    lm_response: [u8],
+    nt_response: [u8],
+    encrypted_key: [u8],
+) -> Vec<u8> fails { Error } {
+    let lens: [u64; 6] = [
+        lm_response.len(),
+        nt_response.len(),
+        domain.len(),
+        user.len(),
+        workstation.len(),
+        encrypted_key.len(),
+    ]
+    let total_payload: u64 = 0
+    for l in lens {
+        if l > 65535 {
+            fail .FieldTooLarge { len: l }
+        }
+        total_payload += l
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(88 + total_payload)
+    buf.push_bytes(NTLM_SIGNATURE)
+    buf.push_u32_le(3)
+
+    let cur_offset: u32 = 88
+    for l in lens {
+        push_sec_buf(mut buf, l, cur_offset)
+        cur_offset += l.to_u32()
+    }
+
+    buf.push_u32_le(flags)
+    if (flags & FLAG_NEGOTIATE_VERSION) != 0 {
+        buf.push_bytes(NTLM_VERSION_BYTES)
+    } else {
+        buf.push_u64_le(0)
+    }
+    // Zeroed 16-byte MIC placeholder (offset 72..88).
+    buf.push_u64_le(0)
+    buf.push_u64_le(0)
+
+    buf.push_bytes(lm_response)
+    buf.push_bytes(nt_response)
+    buf.push_bytes(domain)
+    buf.push_bytes(user)
+    buf.push_bytes(workstation)
+    buf.push_bytes(encrypted_key)
+
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn compute_mic(
+    ctx: NtlmContext,
+    exported_session_key: [u8; 16],
+    auth_msg: [u8],
+) -> [u8; 16] {
+    let zero_mic: [u8; 16] = [0; 16]
+    if auth_msg.len() >= 88 {
+        let auth_zeroed = std.bytes.Bytes.with_capacity(auth_msg.len())
+        auth_zeroed.push_bytes(auth_msg[0..72])
+        auth_zeroed.push_bytes(zero_mic)
+        auth_zeroed.push_bytes(auth_msg[88..])
+        return hmac_md5_4(exported_session_key, ctx.negotiate_msg, ctx.challenge_raw, auth_zeroed, b"")
+    }
+    let auth_zeroed = vec_from_slice(auth_msg)
+    let i: u64 = 72
+    while i < auth_zeroed.len() {
+        auth_zeroed[i] = 0
+        i += 1
+    }
+    hmac_md5_4(exported_session_key, ctx.negotiate_msg, ctx.challenge_raw, auth_zeroed, b"")
+}
+
+/// Deterministic variant of `authenticate_message` taking explicit client challenge,
+/// timestamp, and exported session key (for exact MS-NLMP vector verification).
+pub fn NtlmContext.authenticate_message_with_key(
+    mut ctx: NtlmContext,
+    challenge_msg: [u8],
+    client_challenge: [u8; 8],
+    timestamp_le: [u8; 8],
+    exported_session_key: [u8; 16],
+) -> (Vec<u8>, NtlmSecurity) fails { Error } {
+    let challenge = parse_challenge_message(challenge_msg)?
+    ctx.challenge_raw = challenge.raw_data.clone()
+    ctx.has_challenge = true
+    ctx.enable_unicode = (challenge.negotiate_flags & FLAG_NEGOTIATE_UNICODE) != 0
+
+    let ts = match challenge.timestamp {
+        .Some(server_ts) => server_ts,
+        .None => timestamp_le,
+    }
+    let compute_mic_flag = challenge.timestamp.is_some() || ctx.has_channel_bindings
+
+    let cbt_slice = if ctx.has_channel_bindings {
+        ctx.channel_bindings[0..16]
+    } else {
+        ctx.channel_bindings[0..0]
+    }
+    let target_info = modify_target_info(challenge.target_info, compute_mic_flag, cbt_slice)
+
+    let (nt_resp, lm_resp, session_base_key) = compute_response_v2(
+        ctx,
+        challenge.server_challenge,
+        client_challenge,
+        ts,
+        target_info,
+    )
+
+    let enc_session_key: [u8; 16] = [0; 16]
+    let kex_rc4 = Rc4State.new(session_base_key)?
+    kex_rc4.xor_key_stream(exported_session_key, mut enc_session_key)
+    kex_rc4.wipe()
+    std.mem.volatile_zero(mut session_base_key)
+
+    let (domain, user, password) = ctx.encoded_credentials()
+    std.Vec.zeroize(mut password)
+    let workstation = if ctx.workstation.len() > 0 {
+        if ctx.enable_unicode {
+            wire.encode_utf16_le(ctx.workstation)
+        } else {
+            encode_oem(ctx.workstation)
+        }
+    } else {
+        []
+    }
+
+    let auth_msg = build_authenticate_message(
+        challenge.negotiate_flags,
+        domain,
+        user,
+        workstation,
+        lm_resp,
+        nt_resp,
+        enc_session_key,
+    )?
+
+    if compute_mic_flag {
+        let mic = compute_mic(ctx, exported_session_key, auth_msg)
+        for i in 0..16 {
+            auth_msg[72 + i] = mic[i]
+        }
+        std.mem.volatile_zero(mut mic)
+    }
+
+    ctx.auth_msg = auth_msg.clone()
+
+    let client_sign_key = derive_key(exported_session_key, CLIENT_SIGN_KEY_MAGIC)
+    let server_sign_key = derive_key(exported_session_key, SERVER_SIGN_KEY_MAGIC)
+    let client_seal_key = derive_key(exported_session_key, CLIENT_SEAL_KEY_MAGIC)
+    let server_seal_key = derive_key(exported_session_key, SERVER_SEAL_KEY_MAGIC)
+
+    let sec = NtlmSecurity.new(client_seal_key, server_seal_key, client_sign_key, server_sign_key)?
+    std.mem.volatile_zero(mut client_seal_key)
+    std.mem.volatile_zero(mut server_seal_key)
+    std.mem.volatile_zero(mut client_sign_key)
+    std.mem.volatile_zero(mut server_sign_key)
+
+    (auth_msg, sec)
+}
+
+/// Deterministic variant of `authenticate_message` for pure vector tests.
+/// Uses `client_challenge` and `timestamp_le` (when server omits a timestamp) and derives
+/// a deterministic exported session key from `client_challenge` and `timestamp_le`.
+pub fn NtlmContext.authenticate_message_with(
+    mut ctx: NtlmContext,
+    challenge_msg: [u8],
+    client_challenge: [u8; 8],
+    timestamp_le: [u8; 8],
+) -> (Vec<u8>, NtlmSecurity) fails { Error } {
+    let exported_session_key = hmac_md5(client_challenge, timestamp_le)
+    let res = try {
+        ctx.authenticate_message_with_key(
+            challenge_msg,
+            client_challenge,
+            timestamp_le,
+            exported_session_key,
+        )?
+    } catch {
+        e => {
+            std.mem.volatile_zero(mut exported_session_key)
+            fail e
+        },
+    }
+    std.mem.volatile_zero(mut exported_session_key)
+    res
+}
+
+/// Processes an NTLM Type 2 (Challenge) message using OS/service randomness and wall clock.
+pub fn NtlmContext.authenticate_message(
+    mut ctx: NtlmContext,
+    challenge_msg: [u8],
+) -> (Vec<u8>, NtlmSecurity) needs { std.sys.Random, std.sys.Clock } fails { Error } {
+    let rnd = try {
+        std.sys.Random.bytes(24)?
+    } catch {
+        std.os.Errno { code } => fail .RandomFailed { msg: "errno $code" },
+    }
+    if rnd.len() < 24 {
+        std.Vec.zeroize(mut rnd)
+        fail .RandomFailed { msg: "short random read" }
+    }
+    let client_challenge = copy_slice_8(rnd.view_of()[0..8])
+    let exported_session_key = copy_slice_16(rnd.view_of()[8..24])
+    std.Vec.zeroize(mut rnd)
+
+    let ts = make_timestamp()
+    let res = try {
+        ctx.authenticate_message_with_key(
+            challenge_msg,
+            client_challenge,
+            ts,
+            exported_session_key,
+        )?
+    } catch {
+        e => {
+            std.mem.volatile_zero(mut client_challenge)
+            std.mem.volatile_zero(mut exported_session_key)
+            fail e
+        },
+    }
+    std.mem.volatile_zero(mut client_challenge)
+    std.mem.volatile_zero(mut exported_session_key)
+    res
+}
+
+/// Zeroizes credentials, derived response keys, channel bindings, and cached messages.
+pub fn NtlmContext.wipe(mut ctx: NtlmContext) {
+    std.text.zeroize(mut ctx.domain)
+    std.text.zeroize(mut ctx.user)
+    std.text.zeroize(mut ctx.password)
+    std.text.zeroize(mut ctx.workstation)
+    std.mem.volatile_zero(mut ctx.channel_bindings)
+    ctx.has_channel_bindings = false
+    std.mem.volatile_zero(mut ctx.resp_key_nt)
+    std.mem.volatile_zero(mut ctx.resp_key_lm)
+    ctx.enable_unicode = false
+    std.Vec.zeroize(mut ctx.negotiate_msg)
+    std.Vec.zeroize(mut ctx.challenge_raw)
+    ctx.has_challenge = false
+    std.Vec.zeroize(mut ctx.auth_msg)
+}

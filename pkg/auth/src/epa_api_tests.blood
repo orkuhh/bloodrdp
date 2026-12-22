@@ -1,0 +1,452 @@
+namespace auth
+
+priv fn encode_oid_tlv(oid: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(oid.len() + 4)
+    out.push_byte(0x06)
+    push_length(mut out, oid.len())
+    out.push_bytes(oid)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_test_cert_der(sig_alg_oid: [u8], params: [u8]) -> Vec<u8> {
+    let tbs_inner = std.bytes.Bytes.new()
+    let serial = encode_integer_u32(1)
+    tbs_inner.push_bytes(serial)
+    let tbs = encode_sequence(tbs_inner)
+
+    let alg_inner = std.bytes.Bytes.new()
+    let oid_tlv = encode_oid_tlv(sig_alg_oid)
+    alg_inner.push_bytes(oid_tlv)
+    alg_inner.push_bytes(params)
+    let alg = encode_sequence(alg_inner)
+
+    let sig_val: [u8; 4] = [0x03, 0x02, 0x00, 0xAA]
+
+    let cert_inner = std.bytes.Bytes.new()
+    cert_inner.push_bytes(tbs)
+    cert_inner.push_bytes(alg)
+    cert_inner.push_bytes(sig_val)
+    encode_sequence(cert_inner)
+}
+
+priv fn make_pss_params(hash_oid: [u8]) -> Vec<u8> {
+    let alg_inner = std.bytes.Bytes.new()
+    let oid_tlv = encode_oid_tlv(hash_oid)
+    alg_inner.push_bytes(oid_tlv)
+    alg_inner.push_bytes([0x05, 0x00])
+    let alg_seq = encode_sequence(alg_inner)
+    let tagged = encode_context_tag(0, alg_seq)
+    encode_sequence(tagged)
+}
+
+priv fn expected_tls_server_end_point_cbt(cert_hash: [u8]) -> [u8; 16] {
+    let prefix: [u8; 21] = b"tls-server-end-point:"
+    let buf = std.bytes.Bytes.with_capacity(20 + prefix.len() + cert_hash.len())
+    for _ in 0..16 {
+        buf.push_byte(0)
+    }
+    buf.push_u32_le((prefix.len() + cert_hash.len()).to_u32())
+    buf.push_bytes(prefix)
+    buf.push_bytes(cert_hash)
+    std.crypto.md5(buf)
+}
+
+priv fn find_av_pair(target_info: [u8], want_id: u16) -> Option<Vec<u8>> {
+    let offset: u64 = 0
+    while offset + 4 <= target_info.len() {
+        let av_id = read_u16_le(target_info, offset)
+        let av_len = read_u16_le(target_info, offset + 2).to_u64()
+        offset += 4
+        if av_id == AV_PAIR_EOL {
+            return .None
+        }
+        assert av_len <= target_info.len() - offset
+        if av_id == want_id {
+            return .Some(vec_from_slice(target_info[offset..offset + av_len]))
+        }
+        offset += av_len
+    }
+    assert false
+    .None
+}
+
+priv fn build_valid_challenge(target_info: [u8], ti_offset: u32) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(56 + target_info.len())
+    buf.push_bytes(NTLM_SIGNATURE)
+    buf.push_u32_le(2)
+    // TargetNameFields (8 zero bytes)
+    buf.push_u64_le(0)
+    // NegotiateFlags
+    buf.push_u32_le(FLAG_NEGOTIATE_UNICODE)
+    // ServerChallenge
+    buf.push_bytes([1, 2, 3, 4, 5, 6, 7, 8])
+    // Reserved (8 zero bytes)
+    buf.push_u64_le(0)
+    // TargetInfoFields (len, maxLen, offset)
+    buf.push_u16_le(target_info.len().to_u16())
+    buf.push_u16_le(target_info.len().to_u16())
+    buf.push_u32_le(ti_offset)
+    // Version (8 zero bytes to reach 56-byte header)
+    buf.push_u64_le(0)
+    if ti_offset.to_u64() + target_info.len() <= 56 + target_info.len() {
+        buf.push_bytes(target_info)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+test "compute_tls_server_end_point_cbt selects hash per RFC 5929" {
+    let null_params: [u8; 2] = [0x05, 0x00]
+
+    // SHA-256 family (including MD2, MD5, SHA-1, DSA, ECDSA, RSASSA-PSS)
+    let sha256_certs: [Vec<u8>; 10] = [
+        make_test_cert_der(OID_MD2_WITH_RSA, null_params),
+        make_test_cert_der(OID_MD5_WITH_RSA, null_params),
+        make_test_cert_der(OID_SHA1_WITH_RSA, null_params),
+        make_test_cert_der(OID_SHA256_WITH_RSA, null_params),
+        make_test_cert_der(OID_DSA_WITH_SHA1, b""),
+        make_test_cert_der(OID_DSA_WITH_SHA256, b""),
+        make_test_cert_der(OID_ECDSA_WITH_SHA1, b""),
+        make_test_cert_der(OID_ECDSA_WITH_SHA256, b""),
+        make_test_cert_der(OID_RSASSA_PSS, [0x30, 0x00]),
+        make_test_cert_der(OID_RSASSA_PSS, make_pss_params(OID_HASH_SHA256)),
+    ]
+    for i in 0..sha256_certs.len() {
+        let cert = sha256_certs[i].view_of()
+        let got = compute_tls_server_end_point_cbt(cert)?
+        let want = expected_tls_server_end_point_cbt(std.crypto.sha256(cert))
+        assert std.bytes.eq(got, want)
+    }
+
+    // SHA-384 family
+    let sha384_certs: [Vec<u8>; 3] = [
+        make_test_cert_der(OID_SHA384_WITH_RSA, null_params),
+        make_test_cert_der(OID_ECDSA_WITH_SHA384, b""),
+        make_test_cert_der(OID_RSASSA_PSS, make_pss_params(OID_HASH_SHA384)),
+    ]
+    for i in 0..sha384_certs.len() {
+        let cert = sha384_certs[i].view_of()
+        let got = compute_tls_server_end_point_cbt(cert)?
+        let want = expected_tls_server_end_point_cbt(std.crypto.sha384(cert))
+        assert std.bytes.eq(got, want)
+    }
+
+    // SHA-512 family
+    let sha512_certs: [Vec<u8>; 3] = [
+        make_test_cert_der(OID_SHA512_WITH_RSA, null_params),
+        make_test_cert_der(OID_ECDSA_WITH_SHA512, b""),
+        make_test_cert_der(OID_RSASSA_PSS, make_pss_params(OID_HASH_SHA512)),
+    ]
+    for i in 0..sha512_certs.len() {
+        let cert = sha512_certs[i].view_of()
+        let got = compute_tls_server_end_point_cbt(cert)?
+        let want = expected_tls_server_end_point_cbt(std.crypto.sha512(cert))
+        assert std.bytes.eq(got, want)
+    }
+
+    // Invalid DER must fail with InvalidCertificate.
+    let bad_der = try {
+        let _ = compute_tls_server_end_point_cbt(b"not-a-cert")?
+        false
+    } catch {
+        Error.InvalidCertificate { .. } => true,
+        e => fail e,
+    }
+    assert bad_der
+
+    // Trailing garbage after Certificate SEQUENCE must fail.
+    let good = make_test_cert_der(OID_SHA256_WITH_RSA, null_params)
+    good.push(0x00)
+    let trailing = try {
+        let _ = compute_tls_server_end_point_cbt(good)?
+        false
+    } catch {
+        Error.InvalidCertificate { .. } => true,
+        e => fail e,
+    }
+    assert trailing
+
+    // PureEd25519 (1.3.101.112) must fail with UnsupportedCertAlgorithm.
+    let ed25519_oid: [u8; 3] = [0x2B, 0x65, 0x70]
+    let ed_cert = make_test_cert_der(ed25519_oid, b"")
+    let ed_rejected = try {
+        let _ = compute_tls_server_end_point_cbt(ed_cert)?
+        false
+    } catch {
+        Error.UnsupportedCertAlgorithm { .. } => true,
+        e => fail e,
+    }
+    assert ed_rejected
+
+    // Unsupported PSS hash OID must fail with UnsupportedCertAlgorithm.
+    let bad_pss = make_test_cert_der(OID_RSASSA_PSS, make_pss_params([0x2B, 0x65, 0x70]))
+    let pss_rejected = try {
+        let _ = compute_tls_server_end_point_cbt(bad_pss)?
+        false
+    } catch {
+        Error.UnsupportedCertAlgorithm { .. } => true,
+        e => fail e,
+    }
+    assert pss_rejected
+}
+
+test "ntlmv2 channel bindings mic and workstation" {
+    let cert_der = make_test_cert_der(OID_SHA256_WITH_RSA, [0x05, 0x00])
+    let cbt = compute_tls_server_end_point_cbt(cert_der)?
+    let cbt_copy = copy_slice_16(cbt)
+
+    // TargetInfo with NbDomainName + EOL (no Timestamp, no Flags) so CBT alone triggers MIC.
+    let ti = std.bytes.Bytes.new()
+    let nb_dom = wire.encode_utf16_le("CORP")
+    ti.push_u16_le(AV_PAIR_NB_DOMAIN_NAME)
+    ti.push_u16_le(nb_dom.len().to_u16())
+    ti.push_bytes(nb_dom)
+    push_av_pair_eol(mut ti)
+    let challenge = build_valid_challenge(ti, 56)
+
+    let ctx = NtlmContext.new("CORP", "alice", "SecretPass1!")
+    ctx.set_workstation("CLIENT-PC")
+    ctx.set_channel_bindings(cbt)
+    // Mutating caller's CBT buffer must not affect NtlmContext state.
+    cbt[0] = cbt[0] ^ 0xFF
+
+    let neg_msg = ctx.negotiate_message()
+    let (auth_msg, sec) = provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        ctx.authenticate_message(challenge)?
+    }
+    assert !sec.is_poisoned()
+
+    let nt_len = read_u16_le(auth_msg, 20).to_u64()
+    let nt_off = read_u32_le(auth_msg, 24).to_u64()
+    let nt_resp = auth_msg.view_of()[nt_off..nt_off + nt_len]
+
+    let ws_len = read_u16_le(auth_msg, 44).to_u64()
+    let ws_off = read_u32_le(auth_msg, 48).to_u64()
+    let want_ws = wire.encode_utf16_le("CLIENT-PC")
+    assert std.bytes.eq(auth_msg.view_of()[ws_off..ws_off + ws_len], want_ws)
+
+    let key_len = read_u16_le(auth_msg, 52).to_u64()
+    let key_off = read_u32_le(auth_msg, 56).to_u64()
+    let enc_session_key = auth_msg.view_of()[key_off..key_off + key_len]
+
+    assert nt_resp.len() >= 16 + 28 + 4
+    let nt_proof = nt_resp[0..16]
+    let av_bytes = nt_resp[44..nt_resp.len() - 4]
+
+    let flags_val = find_av_pair(av_bytes, AV_PAIR_FLAGS)
+    let .Some(fv) = flags_val else { assert false; return }
+    assert fv.len() == 4
+    assert (read_u32_le(fv, 0) & AV_FLAG_MIC_PROVIDED) != 0
+
+    let got_cbt = find_av_pair(av_bytes, AV_PAIR_CHANNEL_BINDINGS)
+    let .Some(cv) = got_cbt else { assert false; return }
+    assert std.bytes.eq(cv, cbt_copy)
+
+    // Recover ExportedSessionKey and verify MIC over NEGOTIATE || CHALLENGE || AUTH_WITH_ZERO_MIC.
+    let session_base_key = hmac_md5(ctx.resp_key_nt, nt_proof)
+    let exported_key: [u8; 16] = [0; 16]
+    let rc = Rc4State.new(session_base_key)?
+    rc.xor_key_stream(enc_session_key, mut exported_key)
+
+    let auth_zero_mic = auth_msg.clone()
+    for i in 72..88 {
+        auth_zero_mic[i] = 0
+    }
+    let want_mic = hmac_md5_4(exported_key, neg_msg, challenge, auth_zero_mic, b"")
+    assert std.bytes.eq(auth_msg.view_of()[72..88], want_mic)
+
+    // Clearing channel bindings removes MIC on subsequent calls.
+    ctx.set_channel_bindings(b"")
+    let (auth_cleared, sec2) = provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        ctx.authenticate_message(challenge)?
+    }
+    let zeros: [u8; 16] = [0; 16]
+    assert std.bytes.eq(auth_cleared.view_of()[72..88], zeros)
+    sec2.wipe()
+    sec.wipe()
+    ctx.wipe()
+}
+
+test "modify_target_info replaces existing flags and cbt" {
+    let old_cbt: [u8; 16] = [0x11; 16]
+    let new_cbt: [u8; 16] = [0x22; 16]
+    let ti = std.bytes.Bytes.new()
+    push_av_pair_flags(mut ti, 0x00000001)
+    push_av_pair_cbt(mut ti, old_cbt)
+    push_av_pair_eol(mut ti)
+    let orig = vec_from_slice(ti)
+
+    let got = modify_target_info(ti, true, new_cbt)
+    assert std.bytes.eq(ti, orig)
+
+    let .Some(fv) = find_av_pair(got, AV_PAIR_FLAGS) else { assert false; return }
+    assert read_u32_le(fv, 0) == 0x00000003
+    let .Some(cv) = find_av_pair(got, AV_PAIR_CHANNEL_BINDINGS) else { assert false; return }
+    assert std.bytes.eq(cv, new_cbt)
+}
+
+test "modify_target_info handles truncated trailing bytes without eol" {
+    let cbt: [u8; 16] = [0xAB; 16]
+    let nb_dom = wire.encode_utf16_le("CORP")
+    let base = std.bytes.Bytes.new()
+    base.push_u16_le(AV_PAIR_NB_DOMAIN_NAME)
+    base.push_u16_le(nb_dom.len().to_u16())
+    base.push_bytes(nb_dom)
+
+    let extras: [Vec<u8>; 3] = [
+        vec_from_slice([0x03, 0x00, 0x08]),
+        vec_from_slice([0x03, 0x00, 0x10, 0x00, 0xAA, 0xBB]),
+        vec_from_slice([0xFF]),
+    ]
+    for i in 0..extras.len() {
+        let ti = std.bytes.Bytes.new()
+        ti.push_bytes(base)
+        ti.push_bytes(extras[i])
+        let orig = vec_from_slice(ti)
+
+        let got = modify_target_info(ti, true, cbt)
+        assert std.bytes.eq(ti, orig)
+
+        let .Some(dv) = find_av_pair(got, AV_PAIR_NB_DOMAIN_NAME) else { assert false; return }
+        assert std.bytes.eq(dv, nb_dom)
+        let .Some(fv) = find_av_pair(got, AV_PAIR_FLAGS) else { assert false; return }
+        assert read_u32_le(fv, 0) == AV_FLAG_MIC_PROVIDED
+        let .Some(cv) = find_av_pair(got, AV_PAIR_CHANNEL_BINDINGS) else { assert false; return }
+        assert std.bytes.eq(cv, cbt)
+    }
+}
+
+test "authenticate_message version field follows negotiate flag" {
+    let flags_list: [u32; 2] = [FLAG_NEGOTIATE_UNICODE, FLAG_NEGOTIATE_UNICODE | FLAG_NEGOTIATE_VERSION]
+    let wants: [[u8; 8]; 2] = [[0; 8], NTLM_VERSION_BYTES]
+
+    for i in 0..2 {
+        let challenge = build_valid_challenge(b"", 56)
+        write_u32_le(mut challenge.items.slice_mut(0, challenge.len()), 20, flags_list[i])
+        let ctx = NtlmContext.new("CORP", "alice", "SecretPass1!")
+        let _ = ctx.negotiate_message()
+        let (auth_msg, sec) = ctx.authenticate_message_with(challenge, [0x01; 8], [0; 8])?
+        assert read_u32_le(auth_msg, 16) == 88
+        assert std.bytes.eq(auth_msg.view_of()[64..72], wants[i])
+        sec.wipe()
+        ctx.wipe()
+    }
+}
+
+test "security unseal errors poison state and handle empty plaintext" {
+    let seal_key: [u8; 16] = [0x33; 16]
+    let sign_key: [u8; 16] = [0x44; 16]
+
+    // Valid empty plaintext succeeds for both unseal and gss_decrypt.
+    let sender = NtlmSecurity.new(seal_key, seal_key, sign_key, sign_key)?
+    let receiver = NtlmSecurity.new(seal_key, seal_key, sign_key, sign_key)?
+    let empty_tok = sender.gss_encrypt(b"")
+    let plain = receiver.unseal(empty_tok)?
+    assert plain.len() == 0
+    let empty_tok2 = sender.gss_encrypt(b"")
+    let plain2 = receiver.gss_decrypt(empty_tok2)?
+    assert plain2.len() == 0
+    assert !receiver.is_poisoned()
+    sender.wipe()
+    receiver.wipe()
+
+    // Short input fails AND poisons.
+    let recv_short = NtlmSecurity.new(seal_key, seal_key, sign_key, sign_key)?
+    let short_ok = try {
+        let _ = recv_short.unseal([0u8; 15])?
+        false
+    } catch {
+        Error.Truncated { .. } => true,
+        e => fail e,
+    }
+    assert short_ok && recv_short.is_poisoned()
+    let after_short = try {
+        let _ = recv_short.unseal(empty_tok)?
+        false
+    } catch {
+        Error.ContextPoisoned => true,
+        e => fail e,
+    }
+    assert after_short
+    recv_short.wipe()
+
+    // Bad version fails AND poisons.
+    let snd_ver = NtlmSecurity.new(seal_key, seal_key, sign_key, sign_key)?
+    let recv_ver = NtlmSecurity.new(seal_key, seal_key, sign_key, sign_key)?
+    let valid_ver_tok = snd_ver.gss_encrypt(b"hi")
+    let bad_ver = valid_ver_tok.clone()
+    write_u32_le(mut bad_ver.items.slice_mut(0, bad_ver.len()), 0, 2)
+    let ver_ok = try {
+        let _ = recv_ver.unseal(bad_ver)?
+        false
+    } catch {
+        Error.UnsupportedSealVersion { .. } => true,
+        e => fail e,
+    }
+    assert ver_ok && recv_ver.is_poisoned()
+    let after_ver = try {
+        let _ = recv_ver.gss_decrypt(valid_ver_tok)?
+        false
+    } catch {
+        Error.ContextPoisoned => true,
+        e => fail e,
+    }
+    assert after_ver
+    snd_ver.wipe()
+    recv_ver.wipe()
+
+    // Sequence mismatch fails AND poisons.
+    let snd_seq = NtlmSecurity.new(seal_key, seal_key, sign_key, sign_key)?
+    let recv_seq = NtlmSecurity.new(seal_key, seal_key, sign_key, sign_key)?
+    let tok0 = snd_seq.gss_encrypt(b"first")
+    let tok1 = snd_seq.gss_encrypt(b"second")
+    let seq_ok = try {
+        let _ = recv_seq.unseal(tok1)?
+        false
+    } catch {
+        Error.SequenceMismatch { got, want } => got == 1 && want == 0,
+        e => fail e,
+    }
+    assert seq_ok && recv_seq.is_poisoned() && recv_seq.recv_seq_num() == 0
+    let after_seq = try {
+        let _ = recv_seq.unseal(tok0)?
+        false
+    } catch {
+        Error.ContextPoisoned => true,
+        e => fail e,
+    }
+    assert after_seq
+    snd_seq.wipe()
+    recv_seq.wipe()
+
+    // Bad HMAC checksum fails AND poisons.
+    let snd_mac = NtlmSecurity.new(seal_key, seal_key, sign_key, sign_key)?
+    let recv_mac = NtlmSecurity.new(seal_key, seal_key, sign_key, sign_key)?
+    let valid_mac_tok = snd_mac.gss_encrypt(b"secret")
+    let bad_mac = valid_mac_tok.clone()
+    bad_mac[4] = bad_mac[4] ^ 0x80
+    let mac_ok = try {
+        let _ = recv_mac.unseal(bad_mac)?
+        false
+    } catch {
+        Error.InvalidChecksum => true,
+        e => fail e,
+    }
+    assert mac_ok && recv_mac.is_poisoned() && recv_mac.recv_seq_num() == 0
+    let after_mac = try {
+        let _ = recv_mac.unseal(valid_mac_tok)?
+        false
+    } catch {
+        Error.ContextPoisoned => true,
+        e => fail e,
+    }
+    assert after_mac
+    snd_mac.wipe()
+    recv_mac.wipe()
+}
+
+test "compute_client_pub_key_auth does not alias input" {
+    let pub_key: [u8; 4] = [0x01, 0x02, 0x03, 0x04]
+    let out = compute_client_pub_key_auth(4, pub_key, b"")
+    out[0] = out[0] ^ 0xFF
+    assert pub_key[0] == 0x01
+}

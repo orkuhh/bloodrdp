@@ -1,0 +1,216 @@
+namespace rdp
+
+/// Processes one raw RDPSND static virtual channel packet, transmitting any replies
+/// (formats, quality mode, training confirm, wave confirm) and emitting typed `Event`s.
+pub fn Client.handle_rdpsnd(mut c: Client, data: [u8])
+    needs { wire.Transport, std.Log }
+    fails { Error } {
+    let slot = std.mem.replace(mut c.audio, .None)
+    let .Some(audio_ch) = slot else {
+        return
+    }
+    let res = try audio_ch.handle_channel_data(data)
+    c.audio = .Some(audio_ch)
+    let step = match res {
+        .Ok(s) => s
+        .Err(err) => fail Error.ChannelError { msg: "rdpsnd: ${std.text.show(err)}" }
+    }
+    let ch_id = if c.rdpsnd_ch != 0 {
+        c.rdpsnd_ch
+    } else {
+        c.channel_id_map.get_cloned(audio.CHANNEL_RDPSND) ?? 0
+    }
+    if ch_id != 0 {
+        for reply in step.outgoing {
+            c.send_mcs(ch_id, reply)?
+        }
+    } else if step.outgoing.len() > 0 {
+        std.Log.warn("Audio: rdpsnd channel not found")
+    }
+
+    match step.event {
+        .ServerFormats { formats, .. } => {
+            push_event(mut c, .AudioFormats(formats))
+        }
+        .NoSupportedFormats => {
+            std.Log.warn("Audio: No supported formats offered by server; audio disabled")
+        }
+        .Volume { left, right } => {
+            push_event(mut c, .AudioVolume { left, right })
+        }
+        .WaveData { data: wave_data, format, timestamp, .. } => {
+            push_event(mut c, .AudioWave { data: wave_data, format, timestamp })
+        }
+        .Close => {
+            std.Log.info("Audio: Server closed audio channel")
+            push_event(mut c, .AudioClose)
+        }
+        _ => ()
+    }
+}
+
+/// Applies RDPSND per-channel linear gain (`0x0000` muted .. `0xFFFF` unity) to
+/// 8-bit unsigned or 16-bit signed little-endian PCM bytes.
+pub fn apply_pcm_volume(
+    data: [u8],
+    channels: i64,
+    bits_per_sample: i64,
+    volume_left: u16,
+    volume_right: u16,
+) -> Vec<u8> {
+    audio.apply_pcm_volume(data, channels, bits_per_sample, volume_left, volume_right)
+}
+
+/// Reports whether a slow-path I/O-channel PDU begins with a `SEC_AUTODETECT_REQ` header.
+pub fn is_autodetect(data: [u8]) -> bool {
+    pdu.is_autodetect(data)
+}
+
+/// Handles an `AUTODETECT_REQUEST_PDU` (bytes after the 4-byte Basic Security Header).
+/// Answers RTT and bandwidth measurements and updates `c.metrics` + emits `Event.NetMetricsUpdated`.
+pub fn Client.handle_autodetect(mut c: Client, req: [u8])
+    needs { wire.Transport, std.sys.Clock, std.Log }
+    fails { Error } {
+    if req.len() < 6 {
+        return
+    }
+    let parsed = match (try pdu.parse_autodetect_request(req)) {
+        .Ok(r) => r
+        .Err(_) => return
+    }
+    let seq = parsed.sequence_number
+    let typ = parsed.request_type
+
+    if typ == pdu.AUTODETECT_RTT_REQUEST_CONNECT || typ == pdu.AUTODETECT_RTT_REQUEST {
+        c.send_autodetect(seq, pdu.AUTODETECT_RTT_RESPONSE, b"")?
+        return
+    }
+
+    if typ == pdu.AUTODETECT_BW_START_CONNECT
+        || typ == pdu.AUTODETECT_BW_START_CONNECT_UDP
+        || typ == pdu.AUTODETECT_BW_START
+    {
+        c.ad = AutodetectState {
+            active: true,
+            start_ns: std.sys.Clock.now(),
+            start_bytes: c.bytes_consumed(),
+            payload_bytes: 0,
+        }
+        return
+    }
+
+    if typ == pdu.AUTODETECT_BW_PAYLOAD {
+        if req.len() >= 8 {
+            let pl = std.bytes.load_u16_le(req, 6).to_u64()
+            let avail = req.len() - 8
+            c.ad.payload_bytes += if pl > avail { avail } else { pl }
+        }
+        return
+    }
+
+    if typ == pdu.AUTODETECT_BW_STOP_CONNECT
+        || typ == pdu.AUTODETECT_BW_STOP
+        || typ == pdu.AUTODETECT_BW_STOP_UDP
+    {
+        if !c.ad.active {
+            return
+        }
+        if typ == pdu.AUTODETECT_BW_STOP_CONNECT && req.len() >= 8 {
+            let pl = std.bytes.load_u16_le(req, 6).to_u64()
+            let avail = req.len() - 8
+            c.ad.payload_bytes += if pl > avail { avail } else { pl }
+        }
+        let now_ns = std.sys.Clock.now()
+        let elapsed_ms = if now_ns >= c.ad.start_ns {
+            (now_ns - c.ad.start_ns) / 1_000_000
+        } else {
+            0
+        }
+        let cur_bytes = c.bytes_consumed()
+        let wire_delta = if cur_bytes >= c.ad.start_bytes {
+            cur_bytes - c.ad.start_bytes
+        } else {
+            0
+        }
+        let total_bytes = if wire_delta < c.ad.payload_bytes {
+            c.ad.payload_bytes
+        } else {
+            wire_delta
+        }
+        c.ad = AutodetectState {}
+        let ms_clamped: u32 = if elapsed_ms < 1 { 1 } else { elapsed_ms.to_u32() }
+        let body = std.bytes.Bytes.with_capacity(8)
+        body.push_u32_le(ms_clamped)
+        body.push_u32_le(total_bytes.to_u32())
+        let kind = if typ == pdu.AUTODETECT_BW_STOP_CONNECT {
+            pdu.AUTODETECT_BW_RESULTS_CONNECT
+        } else {
+            pdu.AUTODETECT_BW_RESULTS_CONTINUOUS
+        }
+        c.send_autodetect(seq, kind, body.view_of())?
+        return
+    }
+
+    let updated = false
+    if typ == pdu.AUTODETECT_NET_CHAR_RESULT {
+        if req.len() >= 14 {
+            let base_ms = std.bytes.load_u32_le(req, 6).to_u64()
+            let avg_ms = std.bytes.load_u32_le(req, 10).to_u64()
+            c.metrics.base_rtt_ns = base_ms * 1_000_000
+            c.metrics.rtt_ns = avg_ms * 1_000_000
+            c.metrics.has_base_rtt = true
+            c.metrics.has_rtt = true
+            updated = true
+        }
+    } else if typ == pdu.AUTODETECT_NET_CHAR_RESULT_BW {
+        if req.len() >= 14 {
+            let bw = std.bytes.load_u32_le(req, 6)
+            let avg_ms = std.bytes.load_u32_le(req, 10).to_u64()
+            c.metrics.bandwidth_kbps = bw
+            c.metrics.rtt_ns = avg_ms * 1_000_000
+            c.metrics.has_bandwidth = true
+            c.metrics.has_rtt = true
+            updated = true
+        }
+    } else if typ == pdu.AUTODETECT_NET_CHAR_RESULT_ALL {
+        if req.len() >= 18 {
+            let base_ms = std.bytes.load_u32_le(req, 6).to_u64()
+            let bw = std.bytes.load_u32_le(req, 10)
+            let avg_ms = std.bytes.load_u32_le(req, 14).to_u64()
+            c.metrics.base_rtt_ns = base_ms * 1_000_000
+            c.metrics.bandwidth_kbps = bw
+            c.metrics.rtt_ns = avg_ms * 1_000_000
+            c.metrics.has_base_rtt = true
+            c.metrics.has_bandwidth = true
+            c.metrics.has_rtt = true
+            updated = true
+        }
+    }
+    if updated {
+        let snap = c.metrics
+        std.Log.info("Auto-detect: base_rtt=${snap.base_rtt_ns}ns bw=${snap.bandwidth_kbps}kbps rtt=${snap.rtt_ns}ns")
+        push_event(mut c, .NetMetricsUpdated(snap))
+    }
+}
+
+priv fn Client.send_autodetect(mut c: Client, seq: u16, rsp_type: u16, body: [u8])
+    needs { wire.Transport }
+    fails { Error } {
+    if body.len() > 22 {
+        fail Error.InvalidInput { msg: "autodetect response body too large: ${body.len()} bytes" }
+    }
+    let global_ch = c.channel_id_map.get_cloned("global") ?? 0
+    if body.len() <= 8 {
+        let (fixed, n) = match (try pdu.encode_autodetect_response_fixed(seq, rsp_type, body)) {
+            .Ok(pair) => pair
+            .Err(err) => fail Error.Pdu(err)
+        }
+        c.send_mcs(global_ch, fixed[0..n])?
+        return
+    }
+    let buf = std.bytes.Bytes.with_capacity(10 + body.len())
+    if (try pdu.encode_autodetect_response_into(seq, rsp_type, body, mut buf)) is .Err(err) {
+        fail Error.Pdu(err)
+    }
+    c.send_mcs(global_ch, buf.view_of())?
+}

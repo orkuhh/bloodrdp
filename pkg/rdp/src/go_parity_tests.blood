@@ -1,0 +1,37 @@
+namespace rdp
+
+priv fn rdp_hex_sha256(data: [u8]) -> str {
+    let sum = std.crypto.sha256(data)
+    let out = std.bytes.Bytes.with_capacity(64)
+    let hex = b"0123456789abcdef"
+    for i in 0..32 {
+        let b = sum[i].to_u64()
+        out.push_byte(hex[b >> 4])
+        out.push_byte(hex[b & 0x0F])
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+test "Go vs Blood SHA-256 bit-exact parity: ZGFX, MPPC, and CredSSP" {
+    let zd = codec_zgfx.Decompressor.new()
+    let fox_raw = std.bytes.Bytes.new()
+    fox_raw.push_byte(0xE0)
+    fox_raw.push_byte(0x04)
+    fox_raw.push_str("The quick brown fox jumps over the lazy dog.")
+    let zout = zd.decompress(fox_raw)?
+    assert rdp_hex_sha256(zout) == "ef537f25c895bfa782526529a9b63d97aa631564d5d789c2b765448c8635fb6c"
+
+    let md = mppc.Decompressor.new()
+    let mout = md.decompress(b"hello world from mppc", 0)?
+    assert rdp_hex_sha256(mout) == "ead6db161853e2ac888d7f8105b7928815561c7a220e9a70400f0d9acae87158"
+
+    let pka = auth.compute_client_pub_key_auth(6, b"server-pub-key-bytes", b"0123456789abcdef0123456789abcdef")
+    assert rdp_hex_sha256(pka) == "a3cee2f2ba1b44f4cd7dfeb7d896fdb3bf2d9376df7e89813ebcb5bb660d80f0"
+    let nego: Vec<Vec<u8>> = []
+    let n1: Vec<u8> = b"nego1"
+    nego.push(move n1)
+    let tsr = auth.encode_ts_request_with_version(6, nego, b"auth2", pka, b"nonce3")
+    assert rdp_hex_sha256(tsr) == "567913fd9d0f572195ac4f45574624e72db2f75c5a09c7bd638af7d554ad9bbc"
+    let creds = auth.encode_credentials(wire.encode_utf16_le("CORP"), wire.encode_utf16_le("alice"), wire.encode_utf16_le("s3cr3t"))
+    assert rdp_hex_sha256(creds) == "1ab8d2cdbda514a3097d67187fcdfaa05ccdfa59ba397641b1c7e03fbee0cccd"
+}

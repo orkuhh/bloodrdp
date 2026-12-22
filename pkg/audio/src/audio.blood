@@ -1,0 +1,137 @@
+namespace audio
+
+/// Scales one signed 16-bit PCM sample by a 16-bit linear gain (`0x0000..=0xFFFF`),
+/// matching exact `floor(abs(s) * gain / 0xFFFF)` truncated toward zero without division.
+priv fn scale_i16_sample(sample_u16: u16, gain: u16) -> u16 {
+    if gain == 0 {
+        return 0
+    }
+    let s = sample_u16.to_i16().to_i32()
+    let mask = s >> 31
+    let abs_s = ((s ^ mask) - mask).to_u32()
+    let p = abs_s * gain.to_u32()
+    let q = ((p + 1 + (p >> 16)) >> 16).to_i32()
+    ((q ^ mask) - mask).to_i16().to_u16()
+}
+
+/// Scales one unsigned 8-bit PCM sample centered at 128 by a 16-bit linear gain.
+priv fn scale_u8_sample(sample: u8, gain: u16) -> u8 {
+    if gain == 0 {
+        return 128
+    }
+    let centered = sample.to_i32() - 128
+    let mask = centered >> 31
+    let abs_c = ((centered ^ mask) - mask).to_u32()
+    let p = abs_c * gain.to_u32()
+    let q = ((p + 1 + (p >> 16)) >> 16).to_i32()
+    (((q ^ mask) - mask) + 128).to_u8()
+}
+
+/// Applies RDPSND per-channel linear gain (`vol` packs left gain in low 16 bits and
+/// right gain in high 16 bits; `0x0000` muted .. `0xFFFF` unity) into `dst`, reusing
+/// `dst`'s capacity. Returns `true` when scaled output was written into `dst`, or `false`
+/// when no scaling is needed (empty data, unsupported `bits_per_sample`, or unity gain).
+pub fn apply_pcm_volume_into(
+    mut dst: std.bytes.Bytes,
+    data: [u8],
+    bits_per_sample: u16,
+    channels: u16,
+    vol: u32,
+) -> bool {
+    let n = data.len()
+    if n == 0 || (bits_per_sample != 8 && bits_per_sample != 16) {
+        return false
+    }
+    let vol_left = (vol & 0xFFFF).to_u16()
+    let vol_right = (vol >> 16).to_u16()
+    if channels <= 1 {
+        if vol_left == 0xFFFF {
+            return false
+        }
+    } else if vol_left == 0xFFFF && vol_right == 0xFFFF {
+        return false
+    }
+
+    dst.clear()
+    if dst.cap() < n {
+        dst.reserve(n)
+    }
+    dst.push_bytes(data)
+    let stereo = channels >= 2
+    let out = dst.slice_mut(0, n)
+
+    if bits_per_sample == 16 {
+        let even_len = n - (n & 1)
+        if stereo {
+            let idx: u64 = 0
+            while idx < even_len {
+                let gain = if (idx & 2) != 0 { vol_right } else { vol_left }
+                if gain != 0xFFFF {
+                    let s = std.bytes.load_u16_le(data, idx)
+                    let scaled = scale_i16_sample(s, gain)
+                    std.bytes.store_u16_le_slice(mut out, idx, scaled)
+                }
+                idx += 2
+            }
+        } else if vol_left == 0 {
+            let idx: u64 = 0
+            while idx < even_len {
+                out[idx] = 0
+                idx += 1
+            }
+        } else {
+            let idx: u64 = 0
+            while idx < even_len {
+                let s = std.bytes.load_u16_le(data, idx)
+                let scaled = scale_i16_sample(s, vol_left)
+                std.bytes.store_u16_le_slice(mut out, idx, scaled)
+                idx += 2
+            }
+        }
+    } else {
+        for idx in 0..n {
+            let gain = if stereo && (idx & 1) == 1 { vol_right } else { vol_left }
+            if gain != 0xFFFF {
+                out[idx] = scale_u8_sample(data[idx], gain)
+            }
+        }
+    }
+    true
+}
+
+/// Applies RDPSND per-channel linear gain (`0x0000` muted .. `0xFFFF` unity) to 8-bit
+/// unsigned or 16-bit signed little-endian PCM bytes. Out-of-range `bits_per_sample`
+/// values return `data` copied verbatim; `channels` is clamped to `0..=2`.
+pub fn apply_pcm_volume(
+    data: [u8],
+    channels: i64,
+    bits_per_sample: i64,
+    volume_left: u16,
+    volume_right: u16,
+) -> Vec<u8> {
+    if bits_per_sample != 8 && bits_per_sample != 16 {
+        let out = std.bytes.Bytes.with_capacity(data.len())
+        if data.len() > 0 {
+            out.push_bytes(data)
+        }
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let ch: u16 = if channels < 0 {
+        0
+    } else if channels > 2 {
+        2
+    } else {
+        channels.to_u16()
+    }
+    let vol = volume_left.to_u32() | (volume_right.to_u32() << 16)
+    let dst = std.bytes.Bytes.new()
+    if apply_pcm_volume_into(mut dst, data, bits_per_sample.to_u16(), ch, vol) {
+        std.bytes.Bytes.into_vec(move dst)
+    } else {
+        let out = std.bytes.Bytes.with_capacity(data.len())
+        if data.len() > 0 {
+            out.push_bytes(data)
+        }
+        std.bytes.Bytes.into_vec(move out)
+    }
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "tls_rdp"
+    caps: [.Clock, .Fs, .Random]
+    deps: [
+        Dep { name: "wire" }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

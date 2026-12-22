@@ -1,0 +1,456 @@
+namespace codec_clear
+
+@derive(Copy)
+priv struct BenchRng {
+    priv state: u64
+}
+
+@overflow(wrap)
+priv fn bench_rng_next(mut r: BenchRng) -> u64 {
+    r.state = r.state * 6364136223846793005u64 + 1442695040888963407u64
+    r.state
+}
+
+priv fn bench_rng_n(mut r: BenchRng, bound: u64) -> u64 {
+    (bench_rng_next(mut r) >> 32) % bound
+}
+
+priv fn bench_composition(flags: u8, seq: u8, residual: [u8], bands: [u8], subcodec: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(14 + residual.len() + bands.len() + subcodec.len())
+    out.push_byte(flags)
+    out.push_byte(seq)
+    out.push_u32_le(residual.len().to_u32())
+    out.push_u32_le(bands.len().to_u32())
+    out.push_u32_le(subcodec.len().to_u32())
+    out.push_bytes(residual)
+    out.push_bytes(bands)
+    out.push_bytes(subcodec)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bench_subcodec_rect(x: u16, y: u16, w: u16, h: u16, id: u8, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(13 + data.len())
+    out.push_u16_le(x)
+    out.push_u16_le(y)
+    out.push_u16_le(w)
+    out.push_u16_le(h)
+    out.push_u32_le(data.len().to_u32())
+    out.push_byte(id)
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_bench_band_miss(mut rng: BenchRng, band_w: u64, band_h: u64, n_bands: u64) -> Vec<u8> {
+    let bands = std.bytes.Bytes.new()
+    for b_idx in 0..n_bands {
+        let y0 = b_idx * band_h
+        let y1 = y0 + band_h - 1
+        bands.push_u16_le(0)
+        bands.push_u16_le((band_w - 1).to_u16())
+        bands.push_u16_le(y0.to_u16())
+        bands.push_u16_le(y1.to_u16())
+        bands.push_bytes([0x1Eu8, 0x1E, 0x1E])
+        for _ in 0..band_w {
+            let y_on = 2 + bench_rng_n(mut rng, 4)
+            let short_len = 6 + bench_rng_n(mut rng, band_h - 8)
+            let y_off = y_on + short_len
+            let hdr = y_on.to_u16() | (y_off.to_u16() << 8)
+            bands.push_u16_le(hdr)
+            for _ in 0..short_len {
+                bands.push_byte((0x80 + bench_rng_n(mut rng, 128)).to_u8())
+                bands.push_byte((0x80 + bench_rng_n(mut rng, 128)).to_u8())
+                bands.push_byte((0x80 + bench_rng_n(mut rng, 128)).to_u8())
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move bands)
+}
+
+priv fn build_bench_band_hit(mut rng: BenchRng, band_w: u64, band_h: u64, n_bands: u64, pool_size: u64) -> Vec<u8> {
+    let bands = std.bytes.Bytes.new()
+    for b_idx in 0..n_bands {
+        let y0 = b_idx * band_h
+        let y1 = y0 + band_h - 1
+        bands.push_u16_le(0)
+        bands.push_u16_le((band_w - 1).to_u16())
+        bands.push_u16_le(y0.to_u16())
+        bands.push_u16_le(y1.to_u16())
+        bands.push_bytes([0x1Eu8, 0x1E, 0x1E])
+        for _ in 0..band_w {
+            let idx = bench_rng_n(mut rng, pool_size).to_u16()
+            bands.push_u16_le(0x8000 | idx)
+        }
+    }
+    std.bytes.Bytes.into_vec(move bands)
+}
+
+priv fn build_bench_text_rlex(mut rng: BenchRng, w: u64, h: u64) -> Vec<u8> {
+    let pal_count: u64 = 32
+    let p = std.bytes.Bytes.new()
+    p.push_byte(pal_count.to_u8())
+    for i in 0..pal_count {
+        let v = (i * 8).to_u8()
+        p.push_byte(v)
+        p.push_byte(v.wrapping_add(4))
+        p.push_byte((255 - i * 6).to_u8())
+    }
+    let rem = w * h
+    while rem > 0 {
+        let suite_depth = bench_rng_n(mut rng, 6)
+        if suite_depth + 1 > rem {
+            suite_depth = rem - 1
+        }
+        let stop_index = suite_depth + bench_rng_n(mut rng, pal_count - suite_depth)
+        let packed = ((suite_depth << 5) | stop_index).to_u8()
+        let max_run = rem - (suite_depth + 1)
+        let run: u64 = 0
+        if max_run > 0 {
+            if bench_rng_n(mut rng, 6) == 0 {
+                run = min_u64(max_run, 12 + bench_rng_n(mut rng, 32))
+            } else {
+                run = min_u64(max_run, bench_rng_n(mut rng, 7))
+            }
+        }
+        p.push_byte(packed)
+        p.push_byte(run.to_u8())
+        rem -= run + suite_depth + 1
+    }
+    std.bytes.Bytes.into_vec(move p)
+}
+
+priv fn build_bench_residual(mut rng: BenchRng, w: u64, h: u64) -> Vec<u8> {
+    let res = std.bytes.Bytes.new()
+    let rem = w * h
+    while rem > 0 {
+        let run = min_u64(rem, 4 + bench_rng_n(mut rng, 96))
+        if bench_rng_n(mut rng, 8) == 0 {
+            run = min_u64(rem, 260 + bench_rng_n(mut rng, 300))
+        }
+        let c = (0x20 + bench_rng_n(mut rng, 4) * 0x10).to_u8()
+        res.push_byte(c)
+        res.push_byte(c)
+        res.push_byte(c)
+        if run < 0xFF {
+            res.push_byte(run.to_u8())
+        } else {
+            res.push_byte(0xFF)
+            res.push_u16_le(run.to_u16())
+        }
+        rem -= run
+    }
+    std.bytes.Bytes.into_vec(move res)
+}
+
+priv fn next_seq(seq: u8) -> u8 {
+    if seq == 255 { 0 } else { seq + 1 }
+}
+
+priv fn bench_decode(
+    mut dec: Decoder,
+    mut dst: [u8],
+    stride: u64,
+    src: [u8],
+    w: u64,
+    h: u64,
+) {
+    let ok = (try dec.decompress_into(mut dst, stride, src, w, h)).is_ok()
+    assert ok
+}
+
+/// Benchmarks a 256x256 4-color RLEX subcodec covering the entire bitmap.
+pub fn bench_clear_rlex(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 256
+    let h: u64 = 256
+    let rlex_payload = std.bytes.Bytes.new()
+    rlex_payload.push_byte(4)
+    rlex_payload.push_bytes([0x10u8, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0])
+    let rem = w * h
+    while rem > 0 {
+        if rem >= 251 {
+            rlex_payload.push_byte(0x00)
+            rlex_payload.push_byte(250)
+            rem -= 251
+        } else {
+            rlex_payload.push_byte(0x00)
+            rlex_payload.push_byte((rem - 1).to_u8())
+            rem = 0
+        }
+    }
+    let sub = bench_subcodec_rect(0, 0, w.to_u16(), h.to_u16(), SUBCODEC_RLEX, rlex_payload)
+    let pkt = bench_composition(0, 0, [], [], sub)
+    let dst = std.Vec.zeroed_u8(w * h * 4)
+    let dec = Decoder.new()
+    let stride = w * 4
+    let seq: u8 = 0
+    let acc: u64 = 0
+    b.set_bytes_per_iter(w * h * 4)
+    while b.step() {
+        pkt[1] = seq
+        seq = next_seq(seq)
+        bench_decode(mut dec, mut dst.slice_mut(0, dst.len()), stride, pkt, w, h)
+        acc = acc.wrapping_add(dst[0].to_u64())
+    }
+    acc
+}
+
+/// Benchmarks a 128x128 glyph cache hit blit.
+pub fn bench_clear_glyph_hit(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 128
+    let h: u64 = 128
+    let dec = Decoder.new()
+    let fill = std.bytes.Bytes.new()
+    fill.push_byte(FLAG_GLYPH_INDEX)
+    fill.push_byte(0)
+    fill.push_u16_le(7)
+    fill.push_u32_le(6)
+    fill.push_u32_le(0)
+    fill.push_u32_le(0)
+    fill.push_bytes([0x10u8, 0x20, 0x30, 0xFF])
+    fill.push_u16_le((w * h).to_u16())
+    let dst = std.Vec.zeroed_u8(w * h * 4)
+    let stride = w * 4
+    bench_decode(mut dec, mut dst.slice_mut(0, dst.len()), stride, fill, w, h)
+    let hit = std.Vec.zeroed_u8(4)
+    hit[0] = FLAG_GLYPH_INDEX | FLAG_GLYPH_HIT
+    hit[1] = 1
+    hit[2] = 7
+    hit[3] = 0
+    let seq: u8 = 1
+    let acc: u64 = 0
+    b.set_bytes_per_iter(w * h * 4)
+    while b.step() {
+        hit[1] = seq
+        seq = next_seq(seq)
+        bench_decode(mut dec, mut dst.slice_mut(0, dst.len()), stride, hit, w, h)
+        acc = acc.wrapping_add(dst[0].to_u64())
+    }
+    acc
+}
+
+/// Benchmarks V-bar cache hits across a 1080p destination stride.
+pub fn bench_clear_bands_vbar_hit_1080p_stride(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 640
+    let h: u64 = 160
+    let band_h: u64 = 20
+    let n_bands = h / band_h
+    let dst_stride: u64 = 1920 * 4
+    let rng = BenchRng { state: 101 }
+    let dec = Decoder.new()
+    let dst = std.Vec.zeroed_u8(h * dst_stride)
+
+    let warm_bands = build_bench_band_miss(mut rng, 512, band_h, 1)
+    let warm_pkt = bench_composition(0, 0, [], warm_bands, [])
+    bench_decode(mut dec, mut dst.slice_mut(0, dst.len()), dst_stride, warm_pkt, w, h)
+
+    let hit_bands = build_bench_band_hit(mut rng, w, band_h, n_bands, 512)
+    let pkt = bench_composition(0, 1, [], hit_bands, [])
+    let seq: u8 = 1
+    let acc: u64 = 0
+    b.set_bytes_per_iter(w * h * 4)
+    while b.step() {
+        pkt[1] = seq
+        seq = next_seq(seq)
+        bench_decode(mut dec, mut dst.slice_mut(0, dst.len()), dst_stride, pkt, w, h)
+        acc = acc.wrapping_add(dst[0].to_u64())
+    }
+    acc
+}
+
+/// Benchmarks short V-bar cache misses populating the ring buffer across a 1080p stride.
+pub fn bench_clear_bands_vbar_miss_1080p_stride(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 256
+    let h: u64 = 80
+    let band_h: u64 = 20
+    let n_bands = h / band_h
+    let dst_stride: u64 = 1920 * 4
+    let rng = BenchRng { state: 102 }
+    let miss_bands = build_bench_band_miss(mut rng, w, band_h, n_bands)
+    let pkt = bench_composition(FLAG_CACHE_RESET, 0, [], miss_bands, [])
+    let dst = std.Vec.zeroed_u8(h * dst_stride)
+    let dec = Decoder.new()
+    let seq: u8 = 0
+    let acc: u64 = 0
+    b.set_bytes_per_iter(w * h * 4)
+    while b.step() {
+        pkt[1] = seq
+        seq = next_seq(seq)
+        bench_decode(mut dec, mut dst.slice_mut(0, dst.len()), dst_stride, pkt, w, h)
+        acc = acc.wrapping_add(dst[0].to_u64())
+    }
+    acc
+}
+
+/// Benchmarks antialiased text RLEX with short runs on a 1080p stride.
+pub fn bench_clear_rlex_text_short_runs_1080p_stride(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 256
+    let h: u64 = 128
+    let dst_stride: u64 = 1920 * 4
+    let rng = BenchRng { state: 103 }
+    let rlex_payload = build_bench_text_rlex(mut rng, w, h)
+    let sub = bench_subcodec_rect(0, 0, w.to_u16(), h.to_u16(), SUBCODEC_RLEX, rlex_payload)
+    let pkt = bench_composition(0, 0, [], [], sub)
+    let dst = std.Vec.zeroed_u8(h * dst_stride)
+    let dec = Decoder.new()
+    let seq: u8 = 0
+    let acc: u64 = 0
+    b.set_bytes_per_iter(w * h * 4)
+    while b.step() {
+        pkt[1] = seq
+        seq = next_seq(seq)
+        bench_decode(mut dec, mut dst.slice_mut(0, dst.len()), dst_stride, pkt, w, h)
+        acc = acc.wrapping_add(dst[0].to_u64())
+    }
+    acc
+}
+
+/// Benchmarks the residual layer with mixed run lengths on a 1080p stride.
+pub fn bench_clear_residual_1080p_stride(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 512
+    let h: u64 = 128
+    let dst_stride: u64 = 1920 * 4
+    let rng = BenchRng { state: 104 }
+    let res = build_bench_residual(mut rng, w, h)
+    let pkt = bench_composition(0, 0, res, [], [])
+    let dst = std.Vec.zeroed_u8(h * dst_stride)
+    let dec = Decoder.new()
+    let seq: u8 = 0
+    let acc: u64 = 0
+    b.set_bytes_per_iter(w * h * 4)
+    while b.step() {
+        pkt[1] = seq
+        seq = next_seq(seq)
+        bench_decode(mut dec, mut dst.slice_mut(0, dst.len()), dst_stride, pkt, w, h)
+        acc = acc.wrapping_add(dst[0].to_u64())
+    }
+    acc
+}
+
+/// Benchmarks glyph cache miss decoding and writeback on a 1080p stride.
+pub fn bench_clear_glyph_store_1080p_stride(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 64
+    let h: u64 = 32
+    let dst_stride: u64 = 1920 * 4
+    let rng = BenchRng { state: 105 }
+    let res = build_bench_residual(mut rng, w, h)
+    let pkt = std.bytes.Bytes.new()
+    pkt.push_byte(FLAG_GLYPH_INDEX)
+    pkt.push_byte(0)
+    pkt.push_u16_le(42)
+    pkt.push_u32_le(res.len().to_u32())
+    pkt.push_u32_le(0)
+    pkt.push_u32_le(0)
+    pkt.push_bytes(res)
+    let pkt_vec = std.bytes.Bytes.into_vec(move pkt)
+    let dst = std.Vec.zeroed_u8(h * dst_stride)
+    let dec = Decoder.new()
+    let seq: u8 = 0
+    let acc: u64 = 0
+    b.set_bytes_per_iter(w * h * 4)
+    while b.step() {
+        pkt_vec[1] = seq
+        seq = next_seq(seq)
+        bench_decode(mut dec, mut dst.slice_mut(0, dst.len()), dst_stride, pkt_vec, w, h)
+        acc = acc.wrapping_add(dst[0].to_u64())
+    }
+    acc
+}
+
+/// Benchmarks an NSCodec subcodec rectangle on a 1080p stride.
+pub fn bench_clear_subcodec_nscodec_1080p_stride(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 256
+    let h: u64 = 128
+    let dst_stride: u64 = 1920 * 4
+    let rng = BenchRng { state: 106 }
+    let y_len = w * h
+    let c_len = (w / 2) * (h / 2)
+    let y_plane = std.Vec.zeroed_u8(y_len)
+    let co_plane = std.Vec.zeroed_u8(c_len)
+    let cg_plane = std.Vec.zeroed_u8(c_len)
+    for i in 0..y_len {
+        y_plane[i] = (64 + bench_rng_n(mut rng, 128)).to_u8()
+    }
+    for i in 0..c_len {
+        co_plane[i] = bench_rng_n(mut rng, 16).to_u8().wrapping_sub(8)
+        cg_plane[i] = bench_rng_n(mut rng, 16).to_u8().wrapping_sub(8)
+    }
+    let ns = std.bytes.Bytes.with_capacity(20 + y_len + c_len * 2)
+    ns.push_u32_le(y_len.to_u32())
+    ns.push_u32_le(c_len.to_u32())
+    ns.push_u32_le(c_len.to_u32())
+    ns.push_u32_le(0)
+    ns.push_bytes([1u8, 1, 0, 0])
+    ns.push_bytes(y_plane)
+    ns.push_bytes(co_plane)
+    ns.push_bytes(cg_plane)
+    let sub = bench_subcodec_rect(0, 0, w.to_u16(), h.to_u16(), SUBCODEC_NSCODEC, ns)
+    let pkt = bench_composition(0, 0, [], [], sub)
+    let dst = std.Vec.zeroed_u8(h * dst_stride)
+    let dec = Decoder.new()
+    let seq: u8 = 0
+    let acc: u64 = 0
+    b.set_bytes_per_iter(w * h * 4)
+    while b.step() {
+        pkt[1] = seq
+        seq = next_seq(seq)
+        bench_decode(mut dec, mut dst.slice_mut(0, dst.len()), dst_stride, pkt, w, h)
+        acc = acc.wrapping_add(dst[0].to_u64())
+    }
+    acc
+}
+
+/// Benchmarks an uncompressed BGR24 subcodec rectangle on a 1080p stride.
+pub fn bench_clear_subcodec_uncompressed_1080p_stride(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 256
+    let h: u64 = 128
+    let dst_stride: u64 = 1920 * 4
+    let raw_len = w * h * 3
+    let raw = std.Vec.zeroed_u8(raw_len)
+    for i in 0..raw_len {
+        raw[i] = (i * 37).to_u8()
+    }
+    let sub = bench_subcodec_rect(0, 0, w.to_u16(), h.to_u16(), SUBCODEC_RAW, raw)
+    let pkt = bench_composition(0, 0, [], [], sub)
+    let dst = std.Vec.zeroed_u8(h * dst_stride)
+    let dec = Decoder.new()
+    let seq: u8 = 0
+    let acc: u64 = 0
+    b.set_bytes_per_iter(w * h * 4)
+    while b.step() {
+        pkt[1] = seq
+        seq = next_seq(seq)
+        bench_decode(mut dec, mut dst.slice_mut(0, dst.len()), dst_stride, pkt, w, h)
+        acc = acc.wrapping_add(dst[0].to_u64())
+    }
+    acc
+}
+
+/// Benchmarks a composite 3-layer IDE update: residual + V-bar hits + short-run RLEX.
+pub fn bench_clear_composite_ide_1080p_stride(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 512
+    let h: u64 = 160
+    let band_h: u64 = 20
+    let dst_stride: u64 = 1920 * 4
+    let rng = BenchRng { state: 107 }
+    let dec = Decoder.new()
+    let dst = std.Vec.zeroed_u8(h * dst_stride)
+
+    let warm_bands = build_bench_band_miss(mut rng, 512, band_h, 1)
+    let warm_pkt = bench_composition(0, 0, [], warm_bands, [])
+    bench_decode(mut dec, mut dst.slice_mut(0, dst.len()), dst_stride, warm_pkt, w, h)
+
+    let res = build_bench_residual(mut rng, w, h)
+    let bands = build_bench_band_hit(mut rng, w, band_h, 4, 512)
+    let rlex_payload = build_bench_text_rlex(mut rng, 192, 64)
+    let sub = bench_subcodec_rect(32, 96, 192, 64, SUBCODEC_RLEX, rlex_payload)
+    let pkt = bench_composition(0, 1, res, bands, sub)
+    let seq: u8 = 1
+    let acc: u64 = 0
+    b.set_bytes_per_iter(w * h * 4)
+    while b.step() {
+        pkt[1] = seq
+        seq = next_seq(seq)
+        bench_decode(mut dec, mut dst.slice_mut(0, dst.len()), dst_stride, pkt, w, h)
+        acc = acc.wrapping_add(dst[0].to_u64())
+    }
+    acc
+}

@@ -1,0 +1,141 @@
+namespace rdpedisp
+
+priv fn build_caps(
+    pdu_type: u32,
+    length: u32,
+    monitors: u32,
+    factor_a: u32,
+    factor_b: u32,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(20)
+    out.push_u32_le(pdu_type)
+    out.push_u32_le(length)
+    out.push_u32_le(monitors)
+    out.push_u32_le(factor_a)
+    out.push_u32_le(factor_b)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "caps pdu parse saturates overflow and validates type and length" {
+    let raw = build_caps(PDU_TYPE_CAPS, 20, 2, 1920, 1080)
+    let c = parse_caps(raw)?
+    assert c.max_num_monitors == 2
+    assert c.max_monitor_area_factor_a == 1920
+    assert c.max_monitor_area_factor_b == 1080
+    assert c.max_monitor_area_size == 2 * 1920 * 1080
+
+    let roundtrip = parse_caps(c.encode())?
+    assert roundtrip == c
+
+    let max_u32 = std.u32.MAX
+    let ovf = parse_caps(build_caps(PDU_TYPE_CAPS, 20, max_u32, max_u32, max_u32))?
+    assert ovf.max_monitor_area_size == max_u32
+
+    let short_len_err: Option<DispError> = try {
+        let _ = parse_caps(build_caps(PDU_TYPE_CAPS, 19, 1, 100, 100))?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert short_len_err == .Some(.InvalidLength { length: 19 })
+
+    let bad_type_err: Option<DispError> = try {
+        let _ = parse_caps(build_caps(PDU_TYPE_MONITOR_LAYOUT, 20, 1, 100, 100))?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_type_err == .Some(.UnexpectedPduType { expected: PDU_TYPE_CAPS, got: PDU_TYPE_MONITOR_LAYOUT })
+
+    let trunc_err: Option<DispError> = try {
+        let _ = parse_caps([0u8; 19])?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert trunc_err is .Some(.TooShort { .. })
+}
+
+test "monitor layout clamping and parse pdu type" {
+    let raw = MonitorLayoutPdu.single(101, 9000).encode()
+    let typ = parse_pdu_type(raw)?
+    assert typ == PDU_TYPE_MONITOR_LAYOUT
+    assert std.bytes.load_u32_le(raw, 28) == 200
+    assert std.bytes.load_u32_le(raw, 32) == 8192
+
+    let parsed = parse_monitor_layout(raw)?
+    assert parsed.monitors.len() == 1
+    assert parsed.monitors[0].width == 200
+    assert parsed.monitors[0].height == 8192
+    assert parsed.monitors[0].flags == MONITOR_FLAG_PRIMARY
+    assert parsed.monitors[0].desktop_scale_factor == 100
+    assert parsed.monitors[0].device_scale_factor == 100
+
+    let short_err: Option<DispError> = try {
+        let _ = parse_pdu_type([1, 2, 3])?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert short_err is .Some(.TooShort { .. })
+}
+
+test "multi monitor layout encodes negative coords and validates bounds" {
+    let m1 = MonitorDef {
+        flags: MONITOR_FLAG_PRIMARY,
+        left: 0,
+        top: 0,
+        width: 1921,
+        height: 1080,
+        physical_width: 0,
+        physical_height: 0,
+        orientation: ORIENTATION_LANDSCAPE,
+        desktop_scale_factor: 100,
+        device_scale_factor: 100,
+    }
+    let m2 = MonitorDef {
+        flags: 0,
+        left: -1920,
+        top: -10,
+        width: 1920,
+        height: 1080,
+        physical_width: 520,
+        physical_height: 290,
+        orientation: ORIENTATION_PORTRAIT,
+        desktop_scale_factor: 150,
+        device_scale_factor: 140,
+    }
+    let raw = MonitorLayoutPdu.new([m1, m2]).encode()
+    let want_len = 16 + 2 * MONITOR_LAYOUT_SIZE
+    assert raw.len() == want_len
+    assert std.bytes.load_u32_le(raw, 4).to_u64() == want_len
+    assert std.bytes.load_u32_le(raw, 8).to_u64() == MONITOR_LAYOUT_SIZE
+    assert std.bytes.load_u32_le(raw, 12) == 2
+    assert std.bytes.load_u32_le(raw, 16 + 12) == 1920
+    assert std.bytes.load_u32_le(raw, 16 + 40 + 4).to_i32() == -1920
+    assert std.bytes.load_u32_le(raw, 16 + 40 + 8).to_i32() == -10
+    assert std.bytes.load_u32_le(raw, 16 + 40 + 28) == ORIENTATION_PORTRAIT
+
+    let m2_raw = m2.encode()
+    assert m2_raw.len() == MONITOR_LAYOUT_SIZE
+    assert m2_raw.view_of().eq(raw.view_of()[16 + 40..raw.len()])
+
+    let parsed = parse_monitor_layout(raw)?
+    assert parsed.monitors.len() == 2
+    assert parsed.monitors[0].width == 1920
+    assert parsed.monitors[1] == m2
+
+    // Excessive monitor count must fail cleanly.
+    let bad = std.bytes.Bytes.new()
+    bad.push_u32_le(PDU_TYPE_MONITOR_LAYOUT)
+    bad.push_u32_le(16)
+    bad.push_u32_le(MONITOR_LAYOUT_SIZE.to_u32())
+    bad.push_u32_le(10)
+    let bad_err: Option<DispError> = try {
+        let _ = parse_monitor_layout(bad)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_err == .Some(.ExcessiveMonitorCount { count: 10, remaining: 0 })
+}

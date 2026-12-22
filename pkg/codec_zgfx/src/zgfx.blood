@@ -1,0 +1,643 @@
+namespace codec_zgfx
+
+// RDP 8.0 ZGFX bulk compression constants (MS-RDPEGFX 2.2.5, 3.1.9.1).
+pub const SEGMENTED_SINGLE: u8 = 0xE0
+pub const SEGMENTED_MULTIPART: u8 = 0xE1
+pub const PACKET_COMPRESSED: u8 = 0x20
+
+pub const HISTORY_SIZE: u64 = 2_500_000
+pub const MAX_SEGMENT: u64 = 65_535
+pub const MAX_MULTIPART_OUTPUT: u64 = 64 * 1024 * 1024
+
+/// Failure returned when ZGFX segmented data cannot be decoded.
+@derive(Copy, Eq, Show)
+pub enum ZgfxError {
+    Corrupt
+}
+
+/// Maps the 8 bits after a leading `1` bit to a packed token descriptor:
+/// - bits 0..31:  valueBase (literal byte or match distance base)
+/// - bits 32..39: prefixLen (0 = invalid, 5..9)
+/// - bits 40..47: valueBits (0 for fixed literal, 5..24 for match)
+/// - bit 48:      1 if match, 0 if fixed literal
+priv const TOK_TABLE: [u64; 256] = [
+    0x0000000000000, 0x0000000000000, 0x0000000000000, 0x0000000000000,
+    0x0000000000000, 0x0000000000000, 0x0000000000000, 0x0000000000000,
+    0x0000000000000, 0x0000000000000, 0x0000000000000, 0x0000000000000,
+    0x0000000000000, 0x0000000000000, 0x0000000000000, 0x0000000000000,
+    0x1050500000000, 0x1050500000000, 0x1050500000000, 0x1050500000000,
+    0x1050500000000, 0x1050500000000, 0x1050500000000, 0x1050500000000,
+    0x1050500000000, 0x1050500000000, 0x1050500000000, 0x1050500000000,
+    0x1050500000000, 0x1050500000000, 0x1050500000000, 0x1050500000000,
+    0x1070500000020, 0x1070500000020, 0x1070500000020, 0x1070500000020,
+    0x1070500000020, 0x1070500000020, 0x1070500000020, 0x1070500000020,
+    0x1070500000020, 0x1070500000020, 0x1070500000020, 0x1070500000020,
+    0x1070500000020, 0x1070500000020, 0x1070500000020, 0x1070500000020,
+    0x10905000000A0, 0x10905000000A0, 0x10905000000A0, 0x10905000000A0,
+    0x10905000000A0, 0x10905000000A0, 0x10905000000A0, 0x10905000000A0,
+    0x10905000000A0, 0x10905000000A0, 0x10905000000A0, 0x10905000000A0,
+    0x10905000000A0, 0x10905000000A0, 0x10905000000A0, 0x10905000000A0,
+    0x10A05000002A0, 0x10A05000002A0, 0x10A05000002A0, 0x10A05000002A0,
+    0x10A05000002A0, 0x10A05000002A0, 0x10A05000002A0, 0x10A05000002A0,
+    0x10A05000002A0, 0x10A05000002A0, 0x10A05000002A0, 0x10A05000002A0,
+    0x10A05000002A0, 0x10A05000002A0, 0x10A05000002A0, 0x10A05000002A0,
+    0x10C05000006A0, 0x10C05000006A0, 0x10C05000006A0, 0x10C05000006A0,
+    0x10C05000006A0, 0x10C05000006A0, 0x10C05000006A0, 0x10C05000006A0,
+    0x10C05000006A0, 0x10C05000006A0, 0x10C05000006A0, 0x10C05000006A0,
+    0x10C05000006A0, 0x10C05000006A0, 0x10C05000006A0, 0x10C05000006A0,
+    0x10E06000016A0, 0x10E06000016A0, 0x10E06000016A0, 0x10E06000016A0,
+    0x10E06000016A0, 0x10E06000016A0, 0x10E06000016A0, 0x10E06000016A0,
+    0x10F06000056A0, 0x10F06000056A0, 0x10F06000056A0, 0x10F06000056A0,
+    0x10F06000056A0, 0x10F06000056A0, 0x10F06000056A0, 0x10F06000056A0,
+    0x112070000D6A0, 0x112070000D6A0, 0x112070000D6A0, 0x112070000D6A0,
+    0x114070004D6A0, 0x114070004D6A0, 0x114070004D6A0, 0x114070004D6A0,
+    0x114080014D6A0, 0x114080014D6A0, 0x115080024D6A0, 0x115080024D6A0,
+    0x116090044D6A0, 0x117090084D6A0, 0x118090104D6A0, 0x0000000000000,
+    0x0000500000000, 0x0000500000000, 0x0000500000000, 0x0000500000000,
+    0x0000500000000, 0x0000500000000, 0x0000500000000, 0x0000500000000,
+    0x0000500000000, 0x0000500000000, 0x0000500000000, 0x0000500000000,
+    0x0000500000000, 0x0000500000000, 0x0000500000000, 0x0000500000000,
+    0x0000500000001, 0x0000500000001, 0x0000500000001, 0x0000500000001,
+    0x0000500000001, 0x0000500000001, 0x0000500000001, 0x0000500000001,
+    0x0000500000001, 0x0000500000001, 0x0000500000001, 0x0000500000001,
+    0x0000500000001, 0x0000500000001, 0x0000500000001, 0x0000500000001,
+    0x0000600000002, 0x0000600000002, 0x0000600000002, 0x0000600000002,
+    0x0000600000002, 0x0000600000002, 0x0000600000002, 0x0000600000002,
+    0x0000600000003, 0x0000600000003, 0x0000600000003, 0x0000600000003,
+    0x0000600000003, 0x0000600000003, 0x0000600000003, 0x0000600000003,
+    0x00006000000FF, 0x00006000000FF, 0x00006000000FF, 0x00006000000FF,
+    0x00006000000FF, 0x00006000000FF, 0x00006000000FF, 0x00006000000FF,
+    0x0000700000004, 0x0000700000004, 0x0000700000004, 0x0000700000004,
+    0x0000700000005, 0x0000700000005, 0x0000700000005, 0x0000700000005,
+    0x0000700000006, 0x0000700000006, 0x0000700000006, 0x0000700000006,
+    0x0000700000007, 0x0000700000007, 0x0000700000007, 0x0000700000007,
+    0x0000700000008, 0x0000700000008, 0x0000700000008, 0x0000700000008,
+    0x0000700000009, 0x0000700000009, 0x0000700000009, 0x0000700000009,
+    0x000070000000A, 0x000070000000A, 0x000070000000A, 0x000070000000A,
+    0x000070000000B, 0x000070000000B, 0x000070000000B, 0x000070000000B,
+    0x000070000003A, 0x000070000003A, 0x000070000003A, 0x000070000003A,
+    0x000070000003B, 0x000070000003B, 0x000070000003B, 0x000070000003B,
+    0x000070000003C, 0x000070000003C, 0x000070000003C, 0x000070000003C,
+    0x000070000003D, 0x000070000003D, 0x000070000003D, 0x000070000003D,
+    0x000070000003E, 0x000070000003E, 0x000070000003E, 0x000070000003E,
+    0x000070000003F, 0x000070000003F, 0x000070000003F, 0x000070000003F,
+    0x0000700000040, 0x0000700000040, 0x0000700000040, 0x0000700000040,
+    0x0000700000080, 0x0000700000080, 0x0000700000080, 0x0000700000080,
+    0x000080000000C, 0x000080000000C, 0x0000800000038, 0x0000800000038,
+    0x0000800000039, 0x0000800000039, 0x0000800000066, 0x0000800000066,
+]
+
+/// RDP 8.0 ZGFX segmented bulk decompressor with a 2.5 MiB ring history buffer.
+/// Not safe for concurrent use.
+pub struct Decompressor {
+    priv history: std.bytes.Bytes
+    priv pos: u64
+}
+
+/// Allocates a new ZGFX decompressor with a zeroed 2.5 MiB history buffer.
+pub fn Decompressor.new() -> Decompressor {
+    Decompressor {
+        history: std.bytes.Bytes.zeroed(HISTORY_SIZE),
+        pos: 0,
+    }
+}
+
+/// Creates a lazy ZGFX decompressor with no allocated history until first decompression.
+pub fn Decompressor.empty() -> Decompressor {
+    Decompressor {
+        history: std.bytes.Bytes.new(),
+        pos: 0,
+    }
+}
+
+/// Returns the current ring-buffer write position.
+pub fn Decompressor.pos(z: Decompressor) -> u64 {
+    z.pos
+}
+
+/// Returns the allocated history buffer length (0 before initialization, `HISTORY_SIZE` after).
+pub fn Decompressor.history_len(z: Decompressor) -> u64 {
+    z.history.len()
+}
+
+/// Reads byte `i` from the history buffer.
+pub fn Decompressor.history_byte(z: Decompressor, i: u64) -> u8 {
+    z.history.byte(i)
+}
+
+/// Clears the sliding history buffer and resets `pos` to 0 without reallocating.
+/// Safe to call on an uninitialized (`empty()`) decompressor without allocating.
+pub fn Decompressor.reset(mut z: Decompressor) {
+    let n = z.history.len()
+    if n >= HISTORY_SIZE {
+        let dst = z.history.slice_mut(0, HISTORY_SIZE)
+        let i: u64 = 0
+        while i + 8 <= HISTORY_SIZE {
+            std.bytes.store_u64_le_slice(mut dst, i, 0)
+            i += 8
+        }
+        while i < HISTORY_SIZE {
+            dst[i] = 0
+            i += 1
+        }
+    }
+    z.pos = 0
+}
+
+priv fn ensure_history(mut z: Decompressor) {
+    if z.history.len() < HISTORY_SIZE {
+        z.history = std.bytes.Bytes.zeroed(HISTORY_SIZE)
+        z.pos = 0
+    }
+}
+
+/// Decompresses an `RDP_SEGMENTED_DATA` message and returns the decoded bytes.
+pub fn Decompressor.decompress(mut z: Decompressor, data: [u8]) -> Vec<u8> fails { ZgfxError } {
+    let out = std.bytes.Bytes.new()
+    let _ = z.decompress_into(data, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Appends the decompressed bytes of an `RDP_SEGMENTED_DATA` message to `out` and
+/// returns the number of bytes appended. Reusing `out` after `out.clear()` performs
+/// zero steady-state heap allocations once `out` has sufficient capacity.
+pub fn Decompressor.decompress_into(
+    mut z: Decompressor,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { ZgfxError } {
+    ensure_history(mut z)
+    if data.len() < 1 {
+        fail .Corrupt
+    }
+    let descriptor = data[0]
+    if descriptor == SEGMENTED_SINGLE {
+        return decode_segment(mut z, data[1..data.len()], mut out, true)?
+    }
+    if descriptor == SEGMENTED_MULTIPART {
+        return decompress_multipart_inner(mut z, data[1..data.len()], mut out, data.len())?
+    }
+    fail .Corrupt
+}
+
+/// Decodes a single `RDP8_BULK_ENCODED_DATA` segment (without the `0xE0` descriptor byte)
+/// and appends its bytes to `out`.
+pub fn Decompressor.decompress_single(
+    mut z: Decompressor,
+    seg: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { ZgfxError } {
+    ensure_history(mut z)
+    decode_segment(mut z, seg, mut out, true)?
+}
+
+/// Decodes an `RDP_SEGMENTED_DATA` multipart payload (without the `0xE1` descriptor byte)
+/// and appends its bytes to `out`.
+pub fn Decompressor.decompress_multipart(
+    mut z: Decompressor,
+    body: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 fails { ZgfxError } {
+    ensure_history(mut z)
+    decompress_multipart_inner(mut z, body, mut out, body.len() + 1)?
+}
+
+priv fn decompress_multipart_inner(
+    mut z: Decompressor,
+    body: [u8],
+    mut out: std.bytes.Bytes,
+    raw_len: u64,
+) -> u64 fails { ZgfxError } {
+    if body.len() < 6 {
+        fail .Corrupt
+    }
+    let count = std.bytes.load_u16_le(body, 0).to_u64()
+    let size = std.bytes.load_u32_le(body, 2).to_u64()
+    if size > count * MAX_SEGMENT || size > MAX_MULTIPART_OUTPUT {
+        fail .Corrupt
+    }
+    let clamped_raw = if raw_len < MAX_MULTIPART_OUTPUT / 64 { raw_len } else { MAX_MULTIPART_OUTPUT / 64 }
+    let scaled_raw = clamped_raw * 64
+    let floor_cap = if scaled_raw > 4096 { scaled_raw } else { 4096 }
+    let init_cap = if size < floor_cap { size } else { floor_cap }
+    let avail = out.cap() - out.len()
+    if avail < init_cap {
+        out.reserve(init_cap)
+    }
+
+    let base_len = out.len()
+    let rest = body[6..body.len()]
+    for _ in 0..count {
+        if rest.len() < 4 {
+            fail .Corrupt
+        }
+        let seg_len = std.bytes.load_u32_le(rest, 0).to_u64()
+        if seg_len > rest.len() - 4 {
+            fail .Corrupt
+        }
+        let _ = decode_segment(mut z, rest[4..4 + seg_len], mut out, false)?
+        let produced = out.len() - base_len
+        if produced > size {
+            fail .Corrupt
+        }
+        rest = rest[4 + seg_len..rest.len()]
+    }
+    let total_produced = out.len() - base_len
+    if total_produced != size {
+        fail .Corrupt
+    }
+    total_produced
+}
+
+priv fn append_history(
+    mut out: std.bytes.Bytes,
+    history: std.bytes.Bytes,
+    seg_start: u64,
+    end_pos: u64,
+    seg_len: u64,
+    exact_alloc: bool,
+) -> u64 {
+    if seg_len == 0 {
+        return 0
+    }
+    if exact_alloc {
+        let avail = out.cap() - out.len()
+        if avail < seg_len {
+            out.reserve(seg_len)
+        }
+    }
+    if seg_start + seg_len <= HISTORY_SIZE {
+        out.push_bytes(history.view_range(seg_start, seg_start + seg_len))
+    } else {
+        out.push_bytes(history.view_range(seg_start, HISTORY_SIZE))
+        out.push_bytes(history.view_range(0, end_pos))
+    }
+    seg_len
+}
+
+priv fn write_history(mut history: std.bytes.Bytes, pos: u64, data: [u8]) -> u64 {
+    let p = data
+    if p.len() >= HISTORY_SIZE {
+        p = p[p.len() - HISTORY_SIZE..p.len()]
+    }
+    let cur_pos = pos
+    let off: u64 = 0
+    while off < p.len() {
+        let rem = p.len() - off
+        let space = HISTORY_SIZE - cur_pos
+        let n = if rem < space { rem } else { space }
+        history.copy_from_slice(cur_pos, p, off, n)
+        off += n
+        cur_pos += n
+        if cur_pos == HISTORY_SIZE {
+            cur_pos = 0
+        }
+    }
+    cur_pos
+}
+
+@inline
+priv fn refill_bits(
+    body: [u8],
+    body_len: u64,
+    mut bi: u64,
+    mut buf: u64,
+    mut nbits: u64,
+) {
+    if bi + 8 <= body_len {
+        if nbits <= 56 {
+            let nbytes = (64 - nbits) >> 3
+            let word = std.bytes.load_u64_be(body, bi)
+            buf |= (word >> (64 - nbytes * 8)) << (64 - nbits - nbytes * 8)
+            bi += nbytes
+            nbits += nbytes * 8
+        }
+        return
+    }
+    refill_bits_tail(body, body_len, mut bi, mut buf, mut nbits)
+}
+
+@inline(never)
+priv fn refill_bits_tail(
+    body: [u8],
+    body_len: u64,
+    mut bi: u64,
+    mut buf: u64,
+    mut nbits: u64,
+) {
+    while nbits <= 56 && bi < body_len {
+        buf |= body[bi].to_u64() << (56 - nbits)
+        bi += 1
+        nbits += 8
+    }
+}
+
+priv fn copy_match_in_history(
+    mut history: std.bytes.Bytes,
+    pos: u64,
+    distance: u64,
+    n: u64,
+) -> u64 {
+    let src = if pos >= distance { pos - distance } else { pos + HISTORY_SIZE - distance }
+    if src < pos && pos + n <= HISTORY_SIZE {
+        if distance >= n {
+            if n <= 16 {
+                if n >= 8 {
+                    let lo = std.bytes.load_u64_le(history.view_of(), src)
+                    let hi = std.bytes.load_u64_le(history.view_of(), src + n - 8)
+                    let d = history.slice_mut(pos, pos + n)
+                    std.bytes.store_u64_le_slice(mut d, 0, lo)
+                    std.bytes.store_u64_le_slice(mut d, n - 8, hi)
+                } else if n >= 4 {
+                    let lo = std.bytes.load_u32_le(history.view_of(), src)
+                    let hi = std.bytes.load_u32_le(history.view_of(), src + n - 4)
+                    let d = history.slice_mut(pos, pos + n)
+                    std.bytes.store_u32_le_slice(mut d, 0, lo)
+                    std.bytes.store_u32_le_slice(mut d, n - 4, hi)
+                } else {
+                    let b0 = history.byte(src)
+                    let b1 = history.byte(src + 1)
+                    let b2 = history.byte(src + 2)
+                    let dst = history.slice_mut(pos, pos + n)
+                    dst[0] = b0
+                    dst[1] = b1
+                    dst[2] = b2
+                }
+            } else {
+                history.copy_within(pos, src, n)
+            }
+        } else if distance == 1 {
+            let b = history.byte(src)
+            let v64 = b.to_u64().wrapping_mul(0x0101010101010101u64)
+            let d = history.slice_mut(pos, pos + n)
+            let k: u64 = 0
+            while k + 8 <= n {
+                std.bytes.store_u64_le_slice(mut d, k, v64)
+                k += 8
+            }
+            while k < n {
+                d[k] = b
+                k += 1
+            }
+        } else if distance == 2 {
+            let v16 = std.bytes.load_u16_le(history.view_of(), src).to_u64()
+            let v64 = v16 | (v16 << 16) | (v16 << 32) | (v16 << 48)
+            let d = history.slice_mut(pos, pos + n)
+            let k: u64 = 0
+            while k + 8 <= n {
+                std.bytes.store_u64_le_slice(mut d, k, v64)
+                k += 8
+            }
+            while k < n {
+                d[k] = (v16 >> ((k & 1) * 8)).to_u8()
+                k += 1
+            }
+        } else if distance == 4 {
+            let v32 = std.bytes.load_u32_le(history.view_of(), src).to_u64()
+            let v64 = v32 | (v32 << 32)
+            let d = history.slice_mut(pos, pos + n)
+            let k: u64 = 0
+            while k + 8 <= n {
+                std.bytes.store_u64_le_slice(mut d, k, v64)
+                k += 8
+            }
+            while k < n {
+                d[k] = (v32 >> ((k & 3) * 8)).to_u8()
+                k += 1
+            }
+        } else {
+            history.copy_within(pos, src, distance)
+            let copied = distance
+            while copied < n {
+                let rem = n - copied
+                let step = if copied < rem { copied } else { rem }
+                history.copy_within(pos + copied, pos, step)
+                copied += step
+            }
+        }
+        let next_pos = pos + n
+        if next_pos == HISTORY_SIZE { 0 } else { next_pos }
+    } else {
+        let cur_src = src
+        let cur_pos = pos
+        let rem = n
+        while rem > 0 {
+            let a = if rem < distance { rem } else { distance }
+            let b = HISTORY_SIZE - cur_src
+            let c = HISTORY_SIZE - cur_pos
+            let k = if a < b { a } else { b }
+            let step = if k < c { k } else { c }
+            history.copy_within(cur_pos, cur_src, step)
+            rem -= step
+            cur_src += step
+            if cur_src == HISTORY_SIZE {
+                cur_src = 0
+            }
+            cur_pos += step
+            if cur_pos == HISTORY_SIZE {
+                cur_pos = 0
+            }
+        }
+        cur_pos
+    }
+}
+
+priv fn decode_segment(
+    mut z: Decompressor,
+    seg: [u8],
+    mut out: std.bytes.Bytes,
+    exact_alloc: bool,
+) -> u64 fails { ZgfxError } {
+    if seg.len() < 1 {
+        fail .Corrupt
+    }
+    let flags = seg[0]
+    let full_body = seg[1..seg.len()]
+    if (flags & PACKET_COMPRESSED) == 0 {
+        if full_body.len() > MAX_SEGMENT {
+            fail .Corrupt
+        }
+        z.pos = write_history(mut z.history, z.pos, full_body)
+        if exact_alloc {
+            let avail = out.cap() - out.len()
+            if avail < full_body.len() {
+                out.reserve(full_body.len())
+            }
+        }
+        out.push_bytes(full_body)
+        return full_body.len()
+    }
+    if full_body.len() < 1 {
+        fail .Corrupt
+    }
+    let pad = full_body[full_body.len() - 1].to_u64()
+    let body = full_body[0..full_body.len() - 1]
+    let body_len = body.len()
+    if pad > 7 || (body_len == 0 && pad > 0) || body_len > std.u64.MAX / 8 {
+        fail .Corrupt
+    }
+    let total_bits_raw = body_len * 8
+    if pad > total_bits_raw {
+        fail .Corrupt
+    }
+
+    let pos = if z.pos < HISTORY_SIZE { z.pos } else { 0 }
+    let seg_start = pos
+    let seg_len: u64 = 0
+    let buf: u64 = 0
+    let nbits: u64 = 0
+    let bi: u64 = 0
+    let left = total_bits_raw - pad
+
+    while left > 0 {
+        if nbits < 33 {
+            refill_bits(body, body_len, mut bi, mut buf, mut nbits)
+        }
+        if (buf >> 63) == 0 {
+            if left < 9 {
+                // Match reference behavior on truncated literal at segment end.
+                if seg_len < MAX_SEGMENT {
+                    z.history.set(pos, 0)
+                    pos += 1
+                    if pos == HISTORY_SIZE {
+                        pos = 0
+                    }
+                }
+                z.pos = pos
+                fail .Corrupt
+            }
+            if seg_len >= MAX_SEGMENT {
+                z.pos = pos
+                fail .Corrupt
+            }
+            z.history.set(pos, (buf >> 55).to_u8())
+            pos += 1
+            if pos == HISTORY_SIZE {
+                pos = 0
+            }
+            seg_len += 1
+            buf <<= 9
+            nbits -= 9
+            left -= 9
+            continue
+        }
+
+        let entry = TOK_TABLE[(buf >> 55) & 0xFF]
+        let plen = (entry >> 32) & 0xFF
+        if plen == 0 || plen > left {
+            z.pos = pos
+            fail .Corrupt
+        }
+        buf <<= plen
+        nbits -= plen
+        left -= plen
+
+        if (entry & (1u64 << 48)) == 0 {
+            if seg_len >= MAX_SEGMENT {
+                z.pos = pos
+                fail .Corrupt
+            }
+            z.history.set(pos, (entry & 0xFF).to_u8())
+            pos += 1
+            if pos == HISTORY_SIZE {
+                pos = 0
+            }
+            seg_len += 1
+            continue
+        }
+
+        let vbits = (entry >> 40) & 0xFF
+        if vbits > left {
+            z.pos = pos
+            fail .Corrupt
+        }
+        if nbits < vbits {
+            refill_bits(body, body_len, mut bi, mut buf, mut nbits)
+        }
+        let distance = (entry & 0xFFFFFFFF) + (buf >> (64 - vbits))
+        buf <<= vbits
+        nbits -= vbits
+        left -= vbits
+
+        if distance == 0 {
+            if left < 15 {
+                z.pos = pos
+                fail .Corrupt
+            }
+            if nbits < 15 {
+                refill_bits(body, body_len, mut bi, mut buf, mut nbits)
+            }
+            let n = buf >> (64 - 15)
+            buf <<= 15
+            nbits -= 15
+            left -= 15
+
+            let bit_pos = bi * 8 - nbits
+            let skip = (8 - (bit_pos & 7)) & 7
+            if skip > left {
+                z.pos = pos
+                fail .Corrupt
+            }
+            let aligned_pos = bit_pos + skip
+            left -= skip
+            if 8 * n > left || n > MAX_SEGMENT - seg_len {
+                z.pos = pos
+                fail .Corrupt
+            }
+            let byte_pos = aligned_pos >> 3
+            let raw = body[byte_pos..byte_pos + n]
+            bi = byte_pos + n
+            buf = 0
+            nbits = 0
+            left -= 8 * n
+            pos = write_history(mut z.history, pos, raw)
+            seg_len += n
+            continue
+        }
+
+        if distance > HISTORY_SIZE {
+            z.pos = pos
+            fail .Corrupt
+        }
+        if nbits < 32 {
+            refill_bits(body, body_len, mut bi, mut buf, mut nbits)
+        }
+        if left < 1 {
+            z.pos = pos
+            fail .Corrupt
+        }
+        let n: u64 = if (buf >> 63) == 0 {
+            buf <<= 1
+            nbits -= 1
+            left -= 1
+            3
+        } else {
+            let ones = std.u64.leading_zeros(~buf)
+            if ones > 15 {
+                z.pos = pos
+                fail .Corrupt
+            }
+            let extra = ones + 1
+            let total_bits = extra + extra
+            if total_bits > left {
+                z.pos = pos
+                fail .Corrupt
+            }
+            buf <<= ones + 1
+            let mlen = (4u64 << (ones - 1)) + (buf >> (64 - extra))
+            buf <<= extra
+            nbits -= total_bits
+            left -= total_bits
+            mlen
+        }
+        if n > MAX_SEGMENT - seg_len {
+            z.pos = pos
+            fail .Corrupt
+        }
+        pos = copy_match_in_history(mut z.history, pos, distance, n)
+        seg_len += n
+    }
+
+    z.pos = pos
+    append_history(mut out, z.history, seg_start, pos, seg_len, exact_alloc)
+}

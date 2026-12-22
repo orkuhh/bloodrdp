@@ -1,0 +1,341 @@
+namespace rdp
+
+/// Default RDP TCP port.
+pub const DEFAULT_RDP_PORT: str = "3389"
+
+/// Default Windows keyboard layout (US English).
+pub const DEFAULT_KEYBOARD_LAYOUT: u32 = 0x0409
+
+/// Round-trip latency threshold separating LAN from auto-detected links (20 ms).
+pub const LAN_RTT_NS: u64 = 20_000_000
+
+/// Configuration for an `rdp.Client` session. Construct with `ClientConfig.new`
+/// and customize using fluent `with_*` methods.
+pub struct ClientConfig {
+    pub addr: str
+    pub user: str
+    pub password: str
+    pub width: u64
+    pub height: u64
+    pub color_depth: u64
+    pub domain: str = ""
+    pub workstation: str = ""
+    pub use_nla: bool = false
+    pub use_channel_binding: bool = false
+    pub skip_tls_validation: bool = false
+    pub tls_server_name: str = ""
+    pub verify_mode: tls_rdp.VerifyMode = .SystemCa
+    pub verify_mode_explicit: bool = false
+    pub prefer_tls13: bool = false
+    pub desktop_scale: u32 = 0
+    pub device_scale: u32 = 0
+    pub keyboard_layout: u32 = 0
+    pub performance_flags: u32 = 0
+    pub console_session: bool = false
+    pub enable_rfx: bool = false
+    pub enable_display_control: bool = false
+    pub enable_graphics: bool = false
+    pub enable_audio: bool = false
+    pub audio_prefer_pcm: bool = false
+    pub static_channels: Vec<str> = []
+    pub dynamic_channels: Vec<str> = []
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, name: str) {
+    for existing in xs {
+        if existing == name {
+            return
+        }
+    }
+    xs.push(name.clone())
+}
+
+/// Creates a new `ClientConfig` with safe defaults (CA TLS verification, TLS 1.2+,
+/// no NLA unless enabled via `with_use_nla`).
+pub fn ClientConfig.new(
+    addr: str,
+    user: str,
+    password: str,
+    width: u64,
+    height: u64,
+    color_depth: u64,
+) -> ClientConfig {
+    ClientConfig {
+        addr: addr.clone(),
+        user: user.clone(),
+        password: password.clone(),
+        width,
+        height,
+        color_depth,
+    }
+}
+
+pub fn ClientConfig.with_use_nla(move c: ClientConfig, enable: bool) -> ClientConfig {
+    ClientConfig { use_nla: enable, ..c }
+}
+
+pub fn ClientConfig.with_channel_binding(move c: ClientConfig, enable: bool) -> ClientConfig {
+    ClientConfig { use_channel_binding: enable, ..c }
+}
+
+pub fn ClientConfig.with_tls_config(
+    move c: ClientConfig,
+    skip_validation: bool,
+    server_name: str,
+) -> ClientConfig {
+    let verify_mode = if !c.verify_mode_explicit {
+        if skip_validation {
+            tls_rdp.VerifyMode.InsecureSkipVerify
+        } else {
+            tls_rdp.VerifyMode.SystemCa
+        }
+    } else {
+        c.verify_mode
+    }
+    ClientConfig {
+        skip_tls_validation: skip_validation,
+        tls_server_name: server_name.clone(),
+        verify_mode,
+        ..c
+    }
+}
+
+pub fn ClientConfig.with_tls_verify_mode(
+    move c: ClientConfig,
+    move mode: tls_rdp.VerifyMode,
+) -> ClientConfig {
+    let skip = if mode is .InsecureSkipVerify { true } else { false }
+    ClientConfig {
+        verify_mode: mode,
+        verify_mode_explicit: true,
+        skip_tls_validation: skip,
+        ..c
+    }
+}
+
+pub fn ClientConfig.with_prefer_tls13(move c: ClientConfig, prefer: bool) -> ClientConfig {
+    ClientConfig { prefer_tls13: prefer, ..c }
+}
+
+pub fn ClientConfig.with_domain(move c: ClientConfig, domain: str) -> ClientConfig {
+    ClientConfig { domain: domain.clone(), ..c }
+}
+
+pub fn ClientConfig.with_workstation(move c: ClientConfig, workstation: str) -> ClientConfig {
+    ClientConfig { workstation: workstation.clone(), ..c }
+}
+
+pub fn ClientConfig.with_scale(
+    move c: ClientConfig,
+    desktop_scale: u32,
+    device_scale: u32,
+) -> ClientConfig {
+    ClientConfig { desktop_scale, device_scale, ..c }
+}
+
+pub fn ClientConfig.with_keyboard_layout(move c: ClientConfig, layout: u32) -> ClientConfig {
+    ClientConfig { keyboard_layout: layout, ..c }
+}
+
+pub fn ClientConfig.with_performance_flags(move c: ClientConfig, flags: u32) -> ClientConfig {
+    ClientConfig { performance_flags: flags, ..c }
+}
+
+pub fn ClientConfig.with_console_session(move c: ClientConfig, enable: bool) -> ClientConfig {
+    ClientConfig { console_session: enable, ..c }
+}
+
+pub fn ClientConfig.with_enable_rfx(move c: ClientConfig, enable: bool) -> ClientConfig {
+    ClientConfig { enable_rfx: enable, ..c }
+}
+
+pub fn ClientConfig.with_display_control(move c: ClientConfig, enable: bool) -> ClientConfig {
+    if enable {
+        push_unique_str(mut c.static_channels, drdynvc.CHANNEL_NAME)
+    }
+    ClientConfig { enable_display_control: enable, ..c }
+}
+
+/// Enables the MS-RDPEGFX graphics pipeline and automatically enables DRDYNVC.
+pub fn ClientConfig.with_graphics(move c: ClientConfig, enable: bool) -> ClientConfig {
+    if enable {
+        push_unique_str(mut c.static_channels, drdynvc.CHANNEL_NAME)
+    }
+    ClientConfig { enable_graphics: enable, ..c }
+}
+
+pub fn ClientConfig.with_audio(move c: ClientConfig, enable: bool) -> ClientConfig {
+    if enable {
+        push_unique_str(mut c.static_channels, audio.CHANNEL_RDPSND)
+    }
+    ClientConfig { enable_audio: enable, ..c }
+}
+
+pub fn ClientConfig.with_audio_prefer_pcm(move c: ClientConfig, prefer: bool) -> ClientConfig {
+    ClientConfig { audio_prefer_pcm: prefer, ..c }
+}
+
+pub fn ClientConfig.with_static_channel(move c: ClientConfig, name: str) -> ClientConfig {
+    push_unique_str(mut c.static_channels, name)
+    c
+}
+
+/// Registers a custom DRDYNVC dynamic virtual channel and automatically enables DRDYNVC.
+pub fn ClientConfig.with_dynamic_channel(move c: ClientConfig, name: str) -> ClientConfig {
+    push_unique_str(mut c.dynamic_channels, name)
+    push_unique_str(mut c.static_channels, drdynvc.CHANNEL_NAME)
+    c
+}
+
+/// Returns the effective Windows input locale identifier (defaulting `0` to `0x0409`).
+pub fn resolve_keyboard_layout(layout: u32) -> u32 {
+    if layout == 0 { DEFAULT_KEYBOARD_LAYOUT } else { layout }
+}
+
+/// Clamps desktop and device scale factors per MS-RDPEDISP (`100..=500` and `100|140|180`).
+pub fn resolve_scale(desktop_scale: u32, device_scale: u32) -> (u32, u32) {
+    if desktop_scale < 100 || desktop_scale > 500 {
+        return (100, 100)
+    }
+    let dev = if device_scale == 100 || device_scale == 140 || device_scale == 180 {
+        device_scale
+    } else {
+        100
+    }
+    (desktop_scale, dev)
+}
+
+/// Clamps a server-advertised static virtual channel chunk size to `1600..=MAX_VC_CHUNK_SIZE`.
+pub fn clamp_vc_chunk_size(size: u32) -> u64 {
+    if size.to_u64() < CHANNEL_CHUNK_LENGTH {
+        CHANNEL_CHUNK_LENGTH
+    } else if size > pdu.MAX_VC_CHUNK_SIZE {
+        pdu.MAX_VC_CHUNK_SIZE.to_u64()
+    } else {
+        size.to_u64()
+    }
+}
+
+/// Splits `username` into `(domain, user)` handling `DOMAIN\user`, `user@domain` (UPN),
+/// and bare usernames falling back to `default_domain`.
+pub fn parse_domain_user(default_domain: str, username: str) -> (str, str) {
+    if (try username.find("\\")) is .Ok(idx) {
+        let d: view str = username[0..idx]
+        let u: view str = username[(idx + 1)..username.len()]
+        return (d.to_owned(), u.to_owned())
+    }
+    if username.contains("@") {
+        return ("", username.clone())
+    }
+    (default_domain.clone(), username.clone())
+}
+
+/// Validates desktop dimensions against non-zero, `8192x8192` side caps, and 256 MiB RGBA32 budget.
+pub fn validate_framebuffer_dimensions(width: u64, height: u64) -> u64 fails { wire.DimensionError } {
+    wire.validate_framebuffer_dimensions(width, height)?
+}
+
+priv fn count_char(s: str, ch: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == ch {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn last_colon_index(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == ':' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn format_join_host_port(host: str, port: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(host.len() + port.len() + 3)
+    if host.contains(":") {
+        out.push_byte('[')
+        out.push_str(host)
+        out.push_byte(']')
+    } else {
+        out.push_str(host)
+    }
+    out.push_byte(':')
+    out.push_str(port)
+    out.into_str() ?? "$host:$port"
+}
+
+/// Normalizes an RDP endpoint into `(dial_addr, bare_host)`.
+/// Handles bare hostnames, IPv4, `host:port`, `host:`, bare IPv6 (`::1`, `fe80::1%en0`),
+/// bracketed IPv6 (`[::1]`), and bracketed host:port (`[::1]:3389`).
+pub fn normalize_rdp_addr(hostname: str) -> (str, str) {
+    if hostname.starts_with("[") {
+        if (try hostname.find("]")) is .Ok(rb) {
+            let bare: view str = hostname[1..rb]
+            let rest: view str = hostname[(rb + 1)..hostname.len()]
+            let port: str = if rest.starts_with(":") {
+                let p: view str = rest[1..rest.len()]
+                if p.is_empty() { DEFAULT_RDP_PORT } else { p.to_owned() }
+            } else {
+                DEFAULT_RDP_PORT
+            }
+            let h = bare.to_owned()
+            return (format_join_host_port(h, port), h)
+        }
+    }
+    let colons = count_char(hostname, ':')
+    if colons == 1 {
+        if last_colon_index(hostname) is .Some(idx) {
+            let h: view str = hostname[0..idx]
+            let p: view str = hostname[(idx + 1)..hostname.len()]
+            let port: str = if p.is_empty() { DEFAULT_RDP_PORT } else { p.to_owned() }
+            let host = h.to_owned()
+            return (format_join_host_port(host, port), host)
+        }
+    }
+    let host = hostname.trim()
+    (format_join_host_port(host, DEFAULT_RDP_PORT), host)
+}
+
+/// Enforces INV-RDP-1: the server-selected X.224 protocol must be a subset of the
+/// requested protocols, must never downgrade to unencrypted standard RDP (`0`), and
+/// must select a supported TLS or NLA/CredSSP protocol.
+pub fn validate_selected_protocol(
+    requested: pdu.NegotiationProtocol,
+    selected: pdu.NegotiationProtocol,
+) fails { Error } {
+    if requested.bits == pdu.PROTOCOL_RDP {
+        fail Error.ProtocolDowngrade {
+            msg: "protocol downgrade rejected: unencrypted standard RDP security is disabled",
+        }
+    }
+    if (selected.bits & ~requested.bits) != 0 {
+        fail Error.ProtocolDowngrade {
+            msg: "protocol downgrade rejected: server selected unrequested protocol ${format_hex_u32(selected.bits)} (requested ${format_hex_u32(requested.bits)})",
+        }
+    }
+    if selected.bits == pdu.PROTOCOL_RDP {
+        fail Error.ProtocolDowngrade {
+            msg: "protocol downgrade rejected: server attempted downgrade to unencrypted standard RDP",
+        }
+    }
+    if selected.bits == pdu.PROTOCOL_SSL || selected.bits == pdu.PROTOCOL_HYBRID {
+        return
+    }
+    if selected.bits == pdu.PROTOCOL_HYBRID_EX
+        || selected.bits == (pdu.PROTOCOL_HYBRID | pdu.PROTOCOL_HYBRID_EX)
+    {
+        fail Error.UnsupportedProtocol {
+            code: selected.bits,
+            msg: "unsupported security protocol ${format_hex_u32(selected.bits)}: HYBRID_EX (Early User Authorization Result PDU) is not implemented",
+        }
+    }
+    fail Error.ProtocolDowngrade {
+        msg: "protocol downgrade rejected: unsupported security protocol ${format_hex_u32(selected.bits)}",
+    }
+}

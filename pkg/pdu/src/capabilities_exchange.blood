@@ -1,0 +1,343 @@
+namespace pdu
+
+/// Identifies the type of a capability set (MS-RDPBCGR 2.2.7).
+@derive(Copy, Eq, Show)
+pub enum CapabilitySetType {
+    General
+    Bitmap
+    Order
+    BitmapCache
+    Control
+    Activation
+    Pointer
+    Share
+    ColorCache
+    Sound
+    Input
+    Font
+    Brush
+    GlyphCache
+    OffscreenBitmapCache
+    BitmapCacheHostSupport
+    BitmapCacheRev2
+    VirtualChannel
+    DrawNineGridCache
+    DrawGdiPlus
+    Rail
+    Window
+    CompDesk
+    MultifragmentUpdate
+    LargePointer
+    SurfaceCommands
+    BitmapCodecs
+    FrameAcknowledge
+    Unknown(u16)
+}
+
+pub fn CapabilitySetType.to_u16(t: CapabilitySetType) -> u16 {
+    match t {
+        .General => 0x0001,
+        .Bitmap => 0x0002,
+        .Order => 0x0003,
+        .BitmapCache => 0x0004,
+        .Control => 0x0005,
+        .Activation => 0x0007,
+        .Pointer => 0x0008,
+        .Share => 0x0009,
+        .ColorCache => 0x000A,
+        .Sound => 0x000C,
+        .Input => 0x000D,
+        .Font => 0x000E,
+        .Brush => 0x000F,
+        .GlyphCache => 0x0010,
+        .OffscreenBitmapCache => 0x0011,
+        .BitmapCacheHostSupport => 0x0012,
+        .BitmapCacheRev2 => 0x0013,
+        .VirtualChannel => 0x0014,
+        .DrawNineGridCache => 0x0015,
+        .DrawGdiPlus => 0x0016,
+        .Rail => 0x0017,
+        .Window => 0x0018,
+        .CompDesk => 0x0019,
+        .MultifragmentUpdate => 0x001A,
+        .LargePointer => 0x001B,
+        .SurfaceCommands => 0x001C,
+        .BitmapCodecs => 0x001D,
+        .FrameAcknowledge => 0x001E,
+        .Unknown(v) => v,
+    }
+}
+
+pub fn CapabilitySetType.from_u16(v: u16) -> CapabilitySetType {
+    match v {
+        0x0001 => .General,
+        0x0002 => .Bitmap,
+        0x0003 => .Order,
+        0x0004 => .BitmapCache,
+        0x0005 => .Control,
+        0x0007 => .Activation,
+        0x0008 => .Pointer,
+        0x0009 => .Share,
+        0x000A => .ColorCache,
+        0x000C => .Sound,
+        0x000D => .Input,
+        0x000E => .Font,
+        0x000F => .Brush,
+        0x0010 => .GlyphCache,
+        0x0011 => .OffscreenBitmapCache,
+        0x0012 => .BitmapCacheHostSupport,
+        0x0013 => .BitmapCacheRev2,
+        0x0014 => .VirtualChannel,
+        0x0015 => .DrawNineGridCache,
+        0x0016 => .DrawGdiPlus,
+        0x0017 => .Rail,
+        0x0018 => .Window,
+        0x0019 => .CompDesk,
+        0x001A => .MultifragmentUpdate,
+        0x001B => .LargePointer,
+        0x001C => .SurfaceCommands,
+        0x001D => .BitmapCodecs,
+        0x001E => .FrameAcknowledge,
+        _ => .Unknown(v),
+    }
+}
+
+/// Tagged union of RDP capability sets (MS-RDPBCGR 2.2.7.1).
+@derive(Eq, Show)
+pub enum CapabilitySet {
+    General(GeneralCapabilitySet)
+    Bitmap(BitmapCapabilitySet)
+    Order(OrderCapabilitySet)
+    BitmapCache(BitmapCacheCapabilitySetRev1)
+    Pointer(PointerCapabilitySet)
+    Input(InputCapabilitySet)
+    Brush(BrushCapabilitySet)
+    GlyphCache(GlyphCacheCapabilitySet)
+    OffscreenBitmapCache(OffscreenBitmapCacheCapabilitySet)
+    VirtualChannel(VirtualChannelCapabilitySet)
+    Sound(SoundCapabilitySet)
+    MultifragmentUpdate(MultifragmentUpdateCapabilitySet)
+    LargePointer(LargePointerCapabilitySet)
+    SurfaceCommands(SurfaceCommandsCapabilitySet)
+    BitmapCodecs(BitmapCodecsCapabilitySet)
+    Raw { cap_type: u16, data: Vec<u8> }
+}
+
+pub fn CapabilitySet.cap_type(set: CapabilitySet) -> CapabilitySetType {
+    match set {
+        .General(_) => .General,
+        .Bitmap(_) => .Bitmap,
+        .Order(_) => .Order,
+        .BitmapCache(_) => .BitmapCache,
+        .Pointer(_) => .Pointer,
+        .Input(_) => .Input,
+        .Brush(_) => .Brush,
+        .GlyphCache(_) => .GlyphCache,
+        .OffscreenBitmapCache(_) => .OffscreenBitmapCache,
+        .VirtualChannel(_) => .VirtualChannel,
+        .Sound(_) => .Sound,
+        .MultifragmentUpdate(_) => .MultifragmentUpdate,
+        .LargePointer(_) => .LargePointer,
+        .SurfaceCommands(_) => .SurfaceCommands,
+        .BitmapCodecs(_) => .BitmapCodecs,
+        .Raw { cap_type, .. } => CapabilitySetType.from_u16(cap_type),
+    }
+}
+
+pub fn CapabilitySet.serialize_into(set: CapabilitySet, mut out: std.bytes.Bytes) fails { Error } {
+    let payload = std.bytes.Bytes.new()
+    match set {
+        .General(s) => s.serialize_into(mut payload),
+        .Bitmap(s) => s.serialize_into(mut payload),
+        .Order(s) => s.serialize_into(mut payload),
+        .BitmapCache(s) => s.serialize_into(mut payload),
+        .Pointer(s) => s.serialize_into(mut payload),
+        .Input(s) => s.serialize_into(mut payload),
+        .Brush(s) => s.serialize_into(mut payload),
+        .GlyphCache(s) => s.serialize_into(mut payload),
+        .OffscreenBitmapCache(s) => s.serialize_into(mut payload),
+        .VirtualChannel(s) => s.serialize_into(mut payload),
+        .Sound(s) => s.serialize_into(mut payload),
+        .MultifragmentUpdate(s) => s.serialize_into(mut payload),
+        .LargePointer(s) => s.serialize_into(mut payload),
+        .SurfaceCommands(s) => s.serialize_into(mut payload),
+        .BitmapCodecs(s) => s.serialize_into(mut payload)?,
+        .Raw { data, .. } => payload.push_bytes(data),
+    }
+    let total = 4 + payload.len()
+    if total > std.u16.MAX.to_u64() {
+        fail Error.Overflow { msg: "capability set length $total exceeds 65535" }
+    }
+    out.push_u16_le(set.cap_type().to_u16())
+    out.push_u16_le(total.to_u16())
+    out.push_bytes(payload.view_of())
+}
+
+pub fn CapabilitySet.serialize(set: CapabilitySet) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(32)
+    set.serialize_into(mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes one `CapabilitySet` from `data`, returning `(set, bytes_consumed)`.
+pub fn CapabilitySet.deserialize(data: [u8]) -> (CapabilitySet, u64) fails { Error } {
+    let raw_type = read_u16_le_at(data, 0, "CapabilitySet type")?
+    let raw_len = read_u16_le_at(data, 2, "CapabilitySet length")?
+    if raw_len < 4 {
+        fail Error.Malformed { msg: "invalid capability length $raw_len" }
+    }
+    let payload_len = (raw_len - 4).to_u64()
+    check_remaining(data, 4, payload_len, "CapabilitySet payload")?
+    let payload = data[4..(4 + payload_len)]
+    let set = match CapabilitySetType.from_u16(raw_type) {
+        .General => CapabilitySet.General(GeneralCapabilitySet.deserialize(payload)?),
+        .Bitmap => CapabilitySet.Bitmap(BitmapCapabilitySet.deserialize(payload)?),
+        .VirtualChannel => CapabilitySet.VirtualChannel(VirtualChannelCapabilitySet.deserialize(payload)?),
+        _ => CapabilitySet.Raw {
+            cap_type: raw_type,
+            data: copy_slice_to_vec(data, 4, 4 + payload_len),
+        },
+    }
+    (set, raw_len.to_u64())
+}
+
+/// Server Demand Active PDU (MS-RDPBCGR 2.2.1.13.1).
+@derive(Eq, Show)
+pub struct DemandActivePDU {
+    pub share_control_header: ShareControlHeader = ShareControlHeader {}
+    pub share_id: u32 = 0
+    pub length_source_descriptor: u16 = 0
+    pub length_combined_capabilities: u16 = 0
+    pub source_descriptor: Vec<u8> = []
+    pub number_capabilities: u16 = 0
+    pub capability_sets: Vec<CapabilitySet> = []
+    pub session_id: u32 = 0
+}
+
+/// Decodes a `DemandActivePDU` from `data`, returning `(pdu, bytes_consumed)`.
+pub fn DemandActivePDU.deserialize(data: [u8]) -> (DemandActivePDU, u64) fails { Error } {
+    let (sch, off) = ShareControlHeader.deserialize(data)?
+    let share_id = read_u32_le_at(data, off, "DemandActivePDU shareID")?
+    off += 4
+    let len_src = read_u16_le_at(data, off, "DemandActivePDU lengthSourceDescriptor")?
+    off += 2
+    let len_combined = read_u16_le_at(data, off, "DemandActivePDU lengthCombinedCapabilities")?
+    off += 2
+    if len_combined < 4 {
+        fail Error.Malformed { msg: "invalid lengthCombinedCapabilities $len_combined" }
+    }
+    check_remaining(data, off, len_src.to_u64(), "DemandActivePDU sourceDescriptor")?
+    let src_desc = copy_slice_to_vec(data, off, off + len_src.to_u64())
+    off += len_src.to_u64()
+
+    let num_caps = read_u16_le_at(data, off, "DemandActivePDU numberCapabilities")?
+    off += 2
+    let _pad = read_u16_le_at(data, off, "DemandActivePDU pad2Octets")?
+    off += 2
+
+    let cap_payload_len = (len_combined - 4).to_u64()
+    let max_caps = cap_payload_len / 4
+    if num_caps.to_u64() > max_caps {
+        fail Error.Malformed {
+            msg: "numberCapabilities $num_caps exceeds lengthCombinedCapabilities $len_combined",
+        }
+    }
+    check_remaining(data, off, cap_payload_len, "DemandActivePDU capabilities")?
+    let cap_end = off + cap_payload_len
+    let cap_off = off
+    let caps: Vec<CapabilitySet> = Vec.with_capacity(num_caps.to_u64())
+    for _ in 0..num_caps.to_u64() {
+        let (cap, used) = CapabilitySet.deserialize(data[cap_off..cap_end])?
+        caps.push(cap)
+        cap_off += used
+    }
+    off = cap_end
+
+    let session_id = read_u32_le_at(data, off, "DemandActivePDU sessionId")?
+    off += 4
+
+    let pdu = DemandActivePDU {
+        share_control_header: sch,
+        share_id,
+        length_source_descriptor: len_src,
+        length_combined_capabilities: len_combined,
+        source_descriptor: src_desc,
+        number_capabilities: num_caps,
+        capability_sets: caps,
+        session_id,
+    }
+    (pdu, off)
+}
+
+/// Client Confirm Active PDU (MS-RDPBCGR 2.2.1.13.2).
+@derive(Eq, Show)
+pub struct ConfirmActivePDU {
+    pub share_control_header: ShareControlHeader = ShareControlHeader {}
+    pub share_id: u32 = 0
+    pub source_descriptor: Vec<u8> = []
+    pub capability_sets: Vec<CapabilitySet> = []
+}
+
+/// Builds a default `ConfirmActivePDU` with standard client capabilities.
+pub fn ConfirmActivePDU.new(share_id: u32, user_id: u16, desktop_width: u16, desktop_height: u16) -> ConfirmActivePDU {
+    let caps: Vec<CapabilitySet> = [
+        .General(GeneralCapabilitySet.default_client()),
+        .Bitmap(BitmapCapabilitySet.new(desktop_width, desktop_height)),
+        .Order(OrderCapabilitySet.default_client()),
+        .BitmapCache(BitmapCacheCapabilitySetRev1.default_client()),
+        .Pointer(PointerCapabilitySet.default_client()),
+        .Input(InputCapabilitySet.default_client()),
+        .Brush(BrushCapabilitySet.default_client()),
+        .GlyphCache(GlyphCacheCapabilitySet.default_client()),
+        .OffscreenBitmapCache(OffscreenBitmapCacheCapabilitySet.default_client()),
+        .VirtualChannel(VirtualChannelCapabilitySet.default_client()),
+        .Sound(SoundCapabilitySet.default_client()),
+        .MultifragmentUpdate(MultifragmentUpdateCapabilitySet.default_client()),
+        .LargePointer(LargePointerCapabilitySet.default_client()),
+    ]
+    let src = std.bytes.of_str(PROJECT_NAME)
+    ConfirmActivePDU {
+        share_control_header: ShareControlHeader {
+            total_length: 0,
+            pdu_type: .ConfirmActive,
+            pdu_source: user_id,
+        },
+        share_id,
+        source_descriptor: src,
+        capability_sets: caps,
+    }
+}
+
+pub fn ConfirmActivePDU.serialize(pdu: ConfirmActivePDU) -> Vec<u8> fails { Error } {
+    let cap_buf = std.bytes.Bytes.with_capacity(512)
+    for set in pdu.capability_sets {
+        set.serialize_into(mut cap_buf)?
+    }
+    let src_len = pdu.source_descriptor.len()
+    let combined_len = 4 + cap_buf.len()
+    let total_len = 6 + 4 + 2 + 2 + 2 + src_len + combined_len
+    if src_len > std.u16.MAX.to_u64()
+        || combined_len > std.u16.MAX.to_u64()
+        || total_len > std.u16.MAX.to_u64()
+        || pdu.capability_sets.len() > std.u16.MAX.to_u64()
+    {
+        fail Error.Overflow { msg: "ConfirmActivePDU length $total_len exceeds 65535" }
+    }
+
+    let hdr = ShareControlHeader {
+        total_length: total_len.to_u16(),
+        pdu_type: .ConfirmActive,
+        pdu_source: pdu.share_control_header.pdu_source,
+    }
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    hdr.serialize_into(mut out)
+    out.push_u32_le(pdu.share_id)
+    out.push_u16_le(0x03EA) // originatorID
+    out.push_u16_le(src_len.to_u16())
+    out.push_u16_le(combined_len.to_u16())
+    out.push_bytes(pdu.source_descriptor)
+    out.push_u16_le(pdu.capability_sets.len().to_u16())
+    out.push_u16_le(0) // padding
+    out.push_bytes(cap_buf.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}

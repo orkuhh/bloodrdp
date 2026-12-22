@@ -1,0 +1,538 @@
+namespace tls_rdp
+
+/// Active TLS 1.2 or TLS 1.3 session with a 64 KiB read-coalesced ciphertext buffer.
+/// Structurally linear via `tls.Session`; callers must end every session with
+/// `close_notify(move s)` or `abort(move s)`.
+pub struct TlsSession {
+    priv v12: Tls12Session
+    priv v13: Option<tls.Session>
+    priv is_tls13: bool
+    priv info: ConnectionInfo
+    priv rx_cipher: std.bytes.Bytes
+    priv tx_cipher: std.bytes.Bytes
+    priv rx_plain: std.bytes.Bytes
+    priv plain_pos: u64
+    priv peer_closed: bool
+}
+
+pub fn TlsSession.info(s: TlsSession) -> view ConnectionInfo {
+    s.info
+}
+
+pub fn TlsSession.version(s: TlsSession) -> Version {
+    s.info.version
+}
+
+pub fn TlsSession.cipher_suite(s: TlsSession) -> u16 {
+    s.info.cipher_suite
+}
+
+pub fn TlsSession.cipher_name(s: TlsSession) -> str {
+    s.info.cipher_name.clone()
+}
+
+pub fn TlsSession.server_name(s: TlsSession) -> str {
+    s.info.server_name.clone()
+}
+
+pub fn TlsSession.peer_cert_der(s: TlsSession) -> [u8] {
+    s.info.peer_cert_der.view_of()
+}
+
+pub fn TlsSession.peer_public_key(s: TlsSession) -> [u8] {
+    s.info.peer_public_key.view_of()
+}
+
+priv fn draw_random_array32() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let v = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        err => fail Error.RandomFailed { msg: "failed to draw 32 random bytes: ${std.text.show(err)}" }
+    }
+    if v.len() != 32 {
+        fail Error.RandomFailed { msg: "random source returned ${v.len()} bytes, expected 32" }
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = v[i] }
+    std.crypto.Wipe.wipe_in_place(mut v)
+    out
+}
+
+priv fn draw_p256_scalar() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    for _ in 0..16 {
+        let d = draw_random_array32()?
+        if tls.p256_scalar_valid(d) {
+            return d
+        }
+        std.mem.volatile_zero(mut d)
+    }
+    fail Error.RandomFailed { msg: "failed to draw valid P-256 scalar" }
+}
+
+priv fn draw_p384_scalar() -> [u8; 48] needs { std.sys.Random } fails { Error } {
+    for _ in 0..16 {
+        let v = try {
+            std.sys.Random.bytes(48)?
+        } catch {
+            err => fail Error.RandomFailed { msg: "failed to draw 48 random bytes: ${std.text.show(err)}" }
+        }
+        if v.len() != 48 {
+            fail Error.RandomFailed { msg: "random source returned ${v.len()} bytes, expected 48" }
+        }
+        let d: [u8; 48] = [0; 48]
+        for i in 0..48 { d[i] = v[i] }
+        std.crypto.Wipe.wipe_in_place(mut v)
+        if tls.p384_scalar_valid(d) {
+            return d
+        }
+        std.mem.volatile_zero(mut d)
+    }
+    fail Error.RandomFailed { msg: "failed to draw valid P-384 scalar" }
+}
+
+priv fn load_roots_for_mode(move mode: VerifyMode) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Error } {
+    match move mode {
+        VerifyMode.SystemCa => try {
+            tls.TrustStore.system()?
+        } catch {
+            err => fail Error.CertVerifyFailed { msg: "failed to load system trust store: ${std.text.show(err)}" }
+        }
+        VerifyMode.CustomRoots(store) => store
+        VerifyMode.CustomVerifier => fail Error.ConfigInvalid { msg: "CustomVerifier is not supported for TLS 1.3" }
+        VerifyMode.InsecureSkipVerify => fail Error.ConfigInvalid { msg: "InsecureSkipVerify is not supported for TLS 1.3" }
+    }
+}
+
+priv fn map_tls13_error(err: tls.Error) -> Error {
+    match err {
+        tls.Error.Cert { fault, depth } => Error.CertVerifyFailed { msg: "${std.text.show(fault)} at depth $depth" }
+        tls.Error.Alert { code, .. } => Error.AlertReceived { level: 2, code }
+        tls.Error.Protocol { rule: tls.Rule.BadRecordMac, .. } => Error.BadMac
+        tls.Error.Protocol { rule: tls.Rule.VersionDowngrade, .. } => Error.DowngradeDetected
+        tls.Error.Protocol { rule, at } => Error.HandshakeFailed { msg: "TLS 1.3 rule ${std.text.show(rule)} at ${std.text.show(at)}" }
+        tls.Error.Truncated { .. } => Error.PeerClosed
+        tls.Error.Io { fault } => Error.Transport(wire.TransportError.io_failed(std.text.show(fault)))
+    }
+}
+
+priv fn send_all_tx(mut tx: std.bytes.Bytes) needs { wire.Transport } fails { Error } {
+    if tx.len() == 0 { return }
+    try {
+        wire.Transport.send_all(tx.view_of())?
+    } catch {
+        err => fail Error.Transport(err)
+    }
+    tx.clear()
+}
+
+priv fn send_all_tx_quiet(mut tx: std.bytes.Bytes) needs { wire.Transport } {
+    if tx.len() == 0 { return }
+    let _ = (try wire.Transport.send_all(tx.view_of())).is_ok()
+    tx.clear()
+}
+
+priv fn recv_chunk(mut rx: std.bytes.Bytes) -> u64 needs { wire.Transport } fails { Error } {
+    try {
+        wire.Transport.recv_upto(mut rx, TLS_CIPHERTEXT_READ_BUF_SIZE)?
+    } catch {
+        err => fail Error.Transport(err)
+    }
+}
+
+priv fn verify_tls12_chain(
+    chain: Tls12CertChain,
+    move verify_mode: VerifyMode,
+    resolved_name: str,
+) needs { wire.CertVerifier, std.sys.Clock, std.sys.TlsRoots, std.Log } fails { Error } {
+    match move verify_mode {
+        VerifyMode.SystemCa => {
+            if resolved_name.is_empty() {
+                fail Error.ConfigInvalid { msg: "server_name or dial_host required for SystemCa verification" }
+            }
+            let name = try {
+                tls.ServerName.parse(resolved_name)?
+            } catch {
+                tls.BadServerName { .. } => fail Error.ConfigInvalid { msg: "invalid server name '$resolved_name'" }
+            }
+            let roots = try {
+                tls.TrustStore.system()?
+            } catch {
+                err => fail Error.CertVerifyFailed { msg: "failed to load system trust store: ${std.text.show(err)}" }
+            }
+            let now = std.sys.Clock.wall()
+            try {
+                let _ = tls.verify_server_chain(roots, chain.raw_buf.view_of(), chain.spans, name, now)?
+            } catch {
+                tls.CertRejected { fault, depth } => fail Error.CertVerifyFailed { msg: "${std.text.show(fault)} at depth $depth" }
+            }
+        }
+        VerifyMode.CustomRoots(roots) => {
+            if resolved_name.is_empty() {
+                fail Error.ConfigInvalid { msg: "server_name or dial_host required for CustomRoots verification" }
+            }
+            let name = try {
+                tls.ServerName.parse(resolved_name)?
+            } catch {
+                tls.BadServerName { .. } => fail Error.ConfigInvalid { msg: "invalid server name '$resolved_name'" }
+            }
+            let now = std.sys.Clock.wall()
+            try {
+                let _ = tls.verify_server_chain(roots, chain.raw_buf.view_of(), chain.spans, name, now)?
+            } catch {
+                tls.CertRejected { fault, depth } => fail Error.CertVerifyFailed { msg: "${std.text.show(fault)} at depth $depth" }
+            }
+        }
+        VerifyMode.CustomVerifier => {
+            let chain_vecs = chain.into_chain_vecs()
+            let leaf_der = chain_vecs[0].view_of()
+            try {
+                wire.CertVerifier.verify(leaf_der, chain_vecs, resolved_name)?
+            } catch {
+                wire.VerifyError { msg } => fail Error.CertVerifyFailed { msg }
+            }
+        }
+        VerifyMode.InsecureSkipVerify => {
+            if chain.spans.len() == 0 {
+                fail Error.CertVerifyFailed { msg: "server sent empty certificate chain" }
+            }
+            std.Log.warn("TLS certificate validation disabled - connection vulnerable to MITM attacks")
+        }
+    }
+}
+
+priv fn connect_tls12(
+    resolved_name: str,
+    version_policy: VersionPolicy,
+    move verify_mode: VerifyMode,
+) -> TlsSession needs { wire.Transport, wire.CertVerifier, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    let client_random = draw_random_array32()?
+    let x25519_priv = draw_random_array32()?
+    let p256_priv = draw_p256_scalar()?
+    let p384_priv = draw_p384_scalar()?
+    let client = Tls12Client.new(resolved_name, version_policy, client_random, x25519_priv, p256_priv, p384_priv)?
+    std.mem.volatile_zero(mut x25519_priv)
+    std.mem.volatile_zero(mut p256_priv)
+    std.mem.volatile_zero(mut p384_priv)
+    defer client.wipe()
+
+    let rx_cipher = std.bytes.Bytes.with_capacity(TLS_CIPHERTEXT_READ_BUF_SIZE)
+    let tx_cipher = std.bytes.Bytes.with_capacity(4096)
+
+    client.write_client_hello(mut tx_cipher)
+    send_all_tx(mut tx_cipher)?
+
+    // Wait for ServerHello + Certificate and verify cert BEFORE sending ClientKeyExchange.
+    let chain = loop {
+        if client.drive_until_cert(mut rx_cipher)? is .Some(c) {
+            break c
+        }
+        let n = recv_chunk(mut rx_cipher)?
+        if n == 0 {
+            fail Error.PeerClosed
+        }
+    }
+    verify_tls12_chain(chain, move verify_mode, resolved_name)?
+
+    // Process ServerKeyExchange, optional CertificateRequest, ServerHelloDone; send client flight.
+    loop {
+        if client.finish_after_cert(mut rx_cipher, mut tx_cipher)? {
+            break
+        }
+        let n = recv_chunk(mut rx_cipher)?
+        if n == 0 {
+            fail Error.PeerClosed
+        }
+    }
+    send_all_tx(mut tx_cipher)?
+
+    // Await server ChangeCipherSpec + encrypted Finished.
+    let (v12_session, info) = loop {
+        if client.await_server_finished(mut rx_cipher)? is .Some(pair) {
+            break pair
+        }
+        let n = recv_chunk(mut rx_cipher)?
+        if n == 0 {
+            fail Error.PeerClosed
+        }
+    }
+    std.Log.info("TLS established: version=${info.version.name()} cipher=${info.cipher_name} serverName=${info.server_name}")
+    TlsSession {
+        v12: v12_session,
+        v13: .None,
+        is_tls13: false,
+        info,
+        rx_cipher,
+        tx_cipher,
+        rx_plain: std.bytes.Bytes.new(),
+        plain_pos: 0,
+        peer_closed: false,
+    }
+}
+
+priv fn connect_tls13(
+    resolved_name: str,
+    move verify_mode: VerifyMode,
+) -> TlsSession needs { wire.Transport, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
+    if resolved_name.is_empty() {
+        fail Error.ConfigInvalid { msg: "server_name or dial_host required for TLS 1.3" }
+    }
+    let server_name = try {
+        tls.ServerName.parse(resolved_name)?
+    } catch {
+        tls.BadServerName { .. } => fail Error.ConfigInvalid { msg: "invalid server name '$resolved_name'" }
+    }
+    let roots = load_roots_for_mode(move verify_mode)?
+    let seed = draw_random_array32()?
+    let now = std.sys.Clock.wall()
+    let cfg = tls.ClientConfig { server_name, roots }
+    let hs = tls.TlsHandshake.client(cfg, seed, now)
+    std.mem.volatile_zero(mut seed)
+
+    let rx_cipher = std.bytes.Bytes.with_capacity(TLS_CIPHERTEXT_READ_BUF_SIZE)
+    let tx_cipher = std.bytes.Bytes.with_capacity(4096)
+
+    loop (cur: tls.TlsHandshake = hs) {
+        let progress = try {
+            cur.step(mut rx_cipher, mut tx_cipher)?
+        } catch {
+            err => {
+                send_all_tx_quiet(mut tx_cipher)
+                fail map_tls13_error(err)
+            }
+        }
+        match progress {
+            tls.Progress.NeedMore { hs: next } => {
+                try {
+                    send_all_tx(mut tx_cipher)?
+                } catch {
+                    err => {
+                        let _ = next.abort()
+                        fail err
+                    }
+                }
+                let n = try {
+                    recv_chunk(mut rx_cipher)?
+                } catch {
+                    err => {
+                        let _ = next.abort()
+                        fail err
+                    }
+                }
+                if n == 0 {
+                    let _ = next.abort()
+                    fail Error.PeerClosed
+                }
+                continue(next)
+            }
+            tls.Progress.Established { session, peer } => {
+                try {
+                    send_all_tx(mut tx_cipher)?
+                } catch {
+                    err => {
+                        session.abort()
+                        fail err
+                    }
+                }
+                let code = peer.suite.code()
+                let info = ConnectionInfo {
+                    version: .Tls13,
+                    cipher_suite: code,
+                    cipher_name: cipher_suite_name(code),
+                    server_name: resolved_name.clone(),
+                    peer_cert_der: [],
+                    peer_public_key: [],
+                }
+                let inactive_v12 = try {
+                    Tls12Session.inactive()?
+                } catch {
+                    err => {
+                        session.abort()
+                        fail err
+                    }
+                }
+                std.Log.info("TLS established: version=TLS1.3 cipher=${info.cipher_name} serverName=${info.server_name}")
+                break TlsSession {
+                    v12: inactive_v12,
+                    v13: .Some(session),
+                    is_tls13: true,
+                    info,
+                    rx_cipher,
+                    tx_cipher,
+                    rx_plain: std.bytes.Bytes.new(),
+                    plain_pos: 0,
+                    peer_closed: false,
+                }
+            }
+        }
+    }
+}
+
+/// Establishes a TLS 1.2 or TLS 1.3 client session over `wire.Transport`.
+/// - `VersionPolicy.Tls12Only`: strict TLS 1.2 (required for CredSSP/NLA).
+/// - `VersionPolicy.Tls13Only`: strict TLS 1.3 via `pkg/tls` (requires `SystemCa` or `CustomRoots`).
+/// - `VersionPolicy.Tls12Or13`: uses TLS 1.3 when `prefer_tls13` is true with CA verification,
+///   otherwise uses strict TLS 1.2 with RFC 8446 §4.1.3 downgrade detection.
+pub fn connect(move config: Config) -> TlsSession
+    needs { wire.Transport, wire.CertVerifier, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+    fails { Error } {
+    let allow_synthetic = match config.verify_mode {
+        VerifyMode.CustomVerifier => true
+        VerifyMode.InsecureSkipVerify => true
+        _ => false
+    }
+    let resolved_name = resolve_server_name(config.server_name, config.dial_host, allow_synthetic)
+    let use_tls13 = match config.version_policy {
+        VersionPolicy.Tls13Only => true
+        VersionPolicy.Tls12Only => false
+        VersionPolicy.Tls12Or13 => config.prefer_tls13 && !allow_synthetic
+    }
+    if use_tls13 {
+        connect_tls13(resolved_name, move config.verify_mode)?
+    } else {
+        connect_tls12(resolved_name, config.version_policy, move config.verify_mode)?
+    }
+}
+
+priv fn drain_plain(mut s: TlsSession, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 {
+    let avail = s.rx_plain.len() - s.plain_pos
+    let take = if avail < max_bytes { avail } else { max_bytes }
+    into.push_bytes(s.rx_plain.view_range(s.plain_pos, s.plain_pos + take))
+    s.plain_pos += take
+    if s.plain_pos == s.rx_plain.len() {
+        s.rx_plain.clear()
+        s.plain_pos = 0
+    }
+    take
+}
+
+priv fn restore_v13(mut slot: Option<tls.Session>, move sess: tls.Session) {
+    match std.mem.replace(mut slot, .Some(sess)) {
+        .Some(prev) => prev.abort()
+        .None => ()
+    }
+}
+
+/// Reads up to `max_bytes` decrypted bytes into `into`, coalescing ciphertext reads in 64 KiB
+/// chunks. Returns `0` on clean peer `close_notify` (or when `max_bytes == 0`).
+pub fn TlsSession.recv_upto(mut s: TlsSession, mut into: std.bytes.Bytes, max_bytes: u64) -> u64
+    needs { wire.Transport }
+    fails { Error } {
+    if max_bytes == 0 { return 0 }
+    if s.plain_pos < s.rx_plain.len() {
+        return drain_plain(mut s, mut into, max_bytes)
+    }
+    if s.peer_closed { return 0 }
+    loop {
+        if s.plain_pos < s.rx_plain.len() {
+            return drain_plain(mut s, mut into, max_bytes)
+        }
+        let need_more = if !s.is_tls13 {
+            match s.v12.open(mut s.rx_cipher, mut s.rx_plain)? {
+                Tls12OpenStatus.NeedMore => true
+                Tls12OpenStatus.Data => false
+                Tls12OpenStatus.Handled => continue
+                Tls12OpenStatus.PeerClosed => {
+                    s.peer_closed = true
+                    return 0
+                }
+            }
+        } else {
+            let v13_opt = std.mem.replace(mut s.v13, .None)
+            let .Some(v13) = v13_opt else {
+                fail Error.PeerClosed
+            }
+            let opened = try {
+                v13.open(mut s.rx_cipher, mut s.rx_plain, mut s.tx_cipher)?
+            } catch {
+                err => {
+                    restore_v13(mut s.v13, move v13)
+                    send_all_tx_quiet(mut s.tx_cipher)
+                    fail map_tls13_error(err)
+                }
+            }
+            restore_v13(mut s.v13, move v13)
+            send_all_tx(mut s.tx_cipher)?
+            match opened {
+                tls.Opened.NeedMore => true
+                tls.Opened.Data => false
+                tls.Opened.Handled => continue
+                tls.Opened.PeerClosed => {
+                    s.peer_closed = true
+                    return 0
+                }
+            }
+        }
+        if !need_more {
+            if s.plain_pos < s.rx_plain.len() {
+                return drain_plain(mut s, mut into, max_bytes)
+            }
+            continue
+        }
+        let n = recv_chunk(mut s.rx_cipher)?
+        if n == 0 {
+            if s.rx_cipher.len() > 0 {
+                fail Error.BadRecord { msg: "truncated TLS record at EOF" }
+            }
+            fail Error.PeerClosed
+        }
+    }
+}
+
+/// Encrypts and writes all bytes in `data`, splitting payloads larger than 16 KiB across records.
+pub fn TlsSession.send_all(mut s: TlsSession, data: [u8])
+    needs { wire.Transport }
+    fails { Error } {
+    if data.len() == 0 { return }
+    let pos: u64 = 0
+    while pos < data.len() {
+        let rem = data.len() - pos
+        let take = if rem < TLS_MAX_RECORD_PLAIN { rem } else { TLS_MAX_RECORD_PLAIN }
+        let chunk = data[pos..pos + take]
+        if !s.is_tls13 {
+            s.v12.seal(TLS12_REC_APP_DATA, chunk, mut s.tx_cipher)?
+        } else {
+            let v13_opt = std.mem.replace(mut s.v13, .None)
+            let .Some(v13) = v13_opt else {
+                fail Error.PeerClosed
+            }
+            s.tx_cipher.reserve(tls.sealed_len(chunk.len()))
+            let seal_res = v13.seal(chunk, mut s.tx_cipher)
+            restore_v13(mut s.v13, move v13)
+            match seal_res {
+                Result.Ok(_) => ()
+                Result.Err(err) => fail map_tls13_error(err)
+            }
+        }
+        send_all_tx(mut s.tx_cipher)?
+        pos += take
+    }
+}
+
+/// Sends a best-effort `close_notify` alert, wipes all session keys, and disarms linear state.
+pub fn TlsSession.close_notify(move s: TlsSession) needs { wire.Transport } {
+    let TlsSession { v12, v13, is_tls13, tx_cipher, .. } = s
+    if !is_tls13 {
+        v12.seal_close_notify(mut tx_cipher)
+        send_all_tx_quiet(mut tx_cipher)
+    } else {
+        v12.wipe()
+    }
+    match move v13 {
+        .Some(sess) => {
+            tx_cipher.reserve(64)
+            sess.close_notify(mut tx_cipher)
+            send_all_tx_quiet(mut tx_cipher)
+        }
+        .None => ()
+    }
+}
+
+/// Wipes all session keys and disarms linear state without performing network I/O.
+pub fn TlsSession.abort(move s: TlsSession) {
+    let TlsSession { v12, v13, .. } = s
+    v12.wipe()
+    match move v13 {
+        .Some(sess) => sess.abort()
+        .None => ()
+    }
+}

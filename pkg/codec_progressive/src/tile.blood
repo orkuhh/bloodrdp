@@ -1,0 +1,796 @@
+namespace codec_progressive
+
+/// `RFX_PROGRESSIVE_CODEC_QUANT` entry mapping a quality byte to per-component `Quant` tables.
+@derive(Copy, Eq, Show)
+pub struct ProgQuant {
+    pub quality: u8
+    pub q: [codec_rfx.Quant; 3]
+}
+
+priv const FULL_QUALITY: ProgQuant = ProgQuant {
+    quality: 100,
+    q: [
+        codec_rfx.Quant { values: [0; 10] },
+        codec_rfx.Quant { values: [0; 10] },
+        codec_rfx.Quant { values: [0; 10] },
+    ],
+}
+
+priv const ZERO_QUANT: codec_rfx.Quant = codec_rfx.Quant { values: [0; 10] }
+
+priv fn quant_add(a: codec_rfx.Quant, b: codec_rfx.Quant) -> codec_rfx.Quant {
+    let out: [u8; 10] = [0; 10]
+    for i in 0..10u64 {
+        out[i] = a.values[i] + b.values[i]
+    }
+    codec_rfx.Quant { values: out }
+}
+
+/// Returns `a - b` when every band in `a` is `>=` the matching band in `b`, else `.None`.
+priv fn quant_sub(a: codec_rfx.Quant, b: codec_rfx.Quant) -> Option<codec_rfx.Quant> {
+    let out: [u8; 10] = [0; 10]
+    for i in 0..10u64 {
+        if a.values[i] < b.values[i] {
+            return .None
+        }
+        out[i] = a.values[i] - b.values[i]
+    }
+    .Some(codec_rfx.Quant { values: out })
+}
+
+priv fn zero_i16_vec(n: u64) -> Vec<i16> {
+    let v = Vec.with_capacity<i16>(n)
+    for _ in 0..n {
+        v.push(0)
+    }
+    v
+}
+
+priv fn zero_u8_vec(n: u64) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(n))
+}
+
+/// Persistent multi-pass decode state for one 64x64 surface tile.
+/// Stores all three components contiguously (`component c` at `c * TILE_PIXELS .. (c + 1) * TILE_PIXELS`).
+pub struct TileState {
+    pub x: u32
+    pub y: u32
+    pub pass: u16
+    pub flags: u8
+    pub bit_pos: [codec_rfx.Quant; 3]
+    pub y_quant: codec_rfx.Quant
+    pub cb_quant: codec_rfx.Quant
+    pub cr_quant: codec_rfx.Quant
+    pub prog_quant: [codec_rfx.Quant; 3]
+    pub sign: Vec<u8>
+    pub current: Vec<i16>
+}
+
+/// Allocates a fresh zero-initialized `TileState` at pixel origin `(x, y)`.
+pub fn TileState.new(x: u32, y: u32) -> TileState {
+    TileState {
+        x,
+        y,
+        pass: 0,
+        flags: 0,
+        bit_pos: [ZERO_QUANT; 3],
+        y_quant: ZERO_QUANT,
+        cb_quant: ZERO_QUANT,
+        cr_quant: ZERO_QUANT,
+        prog_quant: [ZERO_QUANT; 3],
+        sign: zero_u8_vec(3 * TILE_PIXELS),
+        current: zero_i16_vec(3 * TILE_PIXELS),
+    }
+}
+
+/// Reusable working memory for decoding tiles without steady-state heap allocations.
+pub struct TileScratch {
+    priv buf: Vec<i16>
+    priv tmp: Vec<i16>
+    priv sign: Vec<u8>
+    priv current: Vec<i16>
+    priv rgba: Vec<u8>
+    priv clip: ClipScratch
+}
+
+/// Allocates a reusable `TileScratch` holding staged component buffers, RGBA output, and clip scratch.
+pub fn TileScratch.new() -> TileScratch {
+    TileScratch {
+        buf: zero_i16_vec(3 * TILE_PIXELS),
+        tmp: zero_i16_vec(TILE_PIXELS),
+        sign: zero_u8_vec(3 * TILE_PIXELS),
+        current: zero_i16_vec(3 * TILE_PIXELS),
+        rgba: zero_u8_vec(TILE_RGBA_SIZE),
+        clip: new_clip_scratch(),
+    }
+}
+
+/// Parsed tile block referencing byte ranges in the caller's message buffer.
+@derive(Copy)
+priv struct TileBlock {
+    priv data_off: [u32; 3]
+    priv raw_off: [u32; 3]
+    priv data_len: [u16; 3]
+    priv raw_len: [u16; 3]
+    priv next: i32
+    priv z_idx: u32
+    priv typ: u16
+    priv x_idx: u16
+    priv y_idx: u16
+    priv quant_idx: [u8; 3]
+    priv flags: u8
+    priv quality: u8
+}
+
+priv fn TileBlock.empty(typ: u16) -> TileBlock {
+    TileBlock {
+        data_off: [0; 3],
+        raw_off: [0; 3],
+        data_len: [0; 3],
+        raw_len: [0; 3],
+        next: -1,
+        z_idx: 0,
+        typ,
+        x_idx: 0,
+        y_idx: 0,
+        quant_idx: [0; 3],
+        flags: 0,
+        quality: 0,
+    }
+}
+
+/// Reusable per-region parsed metadata.
+priv struct Region {
+    priv rects: Vec<Box2D>
+    priv quants: Vec<codec_rfx.Quant>
+    priv progs: Vec<ProgQuant>
+    priv flags: u8
+}
+
+priv fn new_region() -> Region {
+    Region { rects: [], quants: [], progs: [], flags: 0 }
+}
+
+/// Reusable rectangle-union clipping scratch buffers.
+priv struct ClipScratch {
+    priv isect: Vec<Box2D>
+    priv out: Vec<Box2D>
+    priv ys: Vec<u32>
+    priv spans: Vec<Box2D>
+}
+
+priv fn new_clip_scratch() -> ClipScratch {
+    ClipScratch { isect: [], out: [], ys: [], spans: [] }
+}
+
+@inline(always)
+priv fn read_u16_le(b: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_le(b, at)
+}
+
+@inline(always)
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(b, at)
+}
+
+@inline(always)
+priv fn read_u64_be(b: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_be(b, at)
+}
+
+/// Copies `n` `i16` elements from `src` into `dst` using 4x-unrolled `i16x16` SIMD loads/stores.
+@inline
+priv fn copy_i16_simd(mut dst: [i16], src: [i16])
+    requires dst.len() == src.len()
+{
+    let n = src.len()
+    let i: u64 = 0
+    while i + 64 <= n {
+        let v0 = std.simd.i16x16.load_slice(src, i)
+        let v1 = std.simd.i16x16.load_slice(src, i + 16)
+        let v2 = std.simd.i16x16.load_slice(src, i + 32)
+        let v3 = std.simd.i16x16.load_slice(src, i + 48)
+        std.simd.i16x16.store_slice(v0, mut dst, i)
+        std.simd.i16x16.store_slice(v1, mut dst, i + 16)
+        std.simd.i16x16.store_slice(v2, mut dst, i + 32)
+        std.simd.i16x16.store_slice(v3, mut dst, i + 48)
+        i += 64
+    }
+    while i + 16 <= n {
+        std.simd.i16x16.store_slice(std.simd.i16x16.load_slice(src, i), mut dst, i)
+        i += 16
+    }
+    while i < n {
+        dst[i] = src[i]
+        i += 1
+    }
+}
+
+/// Parses one `TILE_SIMPLE`, `TILE_FIRST`, or `TILE_UPGRADE` body located at `data[body_start..body_end]`.
+priv fn parse_tile(typ: u16, data: [u8], body_start: u64, body_end: u64) -> TileBlock fails { Error } {
+    let body_len = body_end - body_start
+    let hdr_len: u64 = if typ == BLOCK_TILE_FIRST {
+        17
+    } else if typ == BLOCK_TILE_UPGRADE {
+        20
+    } else {
+        16
+    }
+    if body_len < hdr_len {
+        fail .InvalidTileBlock { block_type: typ }
+    }
+    let blk = TileBlock.empty(typ)
+    blk.quant_idx = [data[body_start], data[body_start + 1], data[body_start + 2]]
+    blk.x_idx = read_u16_le(data, body_start + 3)
+    blk.y_idx = read_u16_le(data, body_start + 5)
+
+    let lens: [u16; 6] = [0; 6]
+    let num_lens: u64 = 4
+    if typ == BLOCK_TILE_SIMPLE || typ == BLOCK_TILE_FIRST {
+        blk.flags = data[body_start + 7]
+        let p = body_start + 8
+        if typ == BLOCK_TILE_FIRST {
+            blk.quality = data[body_start + 8]
+            p = body_start + 9
+        } else {
+            blk.quality = 0xFF
+        }
+        lens[0] = read_u16_le(data, p)
+        lens[1] = read_u16_le(data, p + 2)
+        lens[2] = read_u16_le(data, p + 4)
+        lens[3] = read_u16_le(data, p + 6)
+    } else {
+        blk.quality = data[body_start + 7]
+        lens[0] = read_u16_le(data, body_start + 8)
+        lens[1] = read_u16_le(data, body_start + 10)
+        lens[2] = read_u16_le(data, body_start + 12)
+        lens[3] = read_u16_le(data, body_start + 14)
+        lens[4] = read_u16_le(data, body_start + 16)
+        lens[5] = read_u16_le(data, body_start + 18)
+        num_lens = 6
+    }
+
+    let total = hdr_len
+    for i in 0..num_lens {
+        total += lens[i].to_u64()
+    }
+    if total != body_len {
+        fail .InvalidTileBlock { block_type: typ }
+    }
+
+    let off = body_start + hdr_len
+    if typ == BLOCK_TILE_UPGRADE {
+        for c in 0..3u64 {
+            if off > std.u32.MAX.to_u64() {
+                fail .InvalidTileBlock { block_type: typ }
+            }
+            blk.data_off[c] = off.to_u32()
+            blk.data_len[c] = lens[2 * c]
+            off += lens[2 * c].to_u64()
+            if off > std.u32.MAX.to_u64() {
+                fail .InvalidTileBlock { block_type: typ }
+            }
+            blk.raw_off[c] = off.to_u32()
+            blk.raw_len[c] = lens[2 * c + 1]
+            off += lens[2 * c + 1].to_u64()
+        }
+    } else {
+        for c in 0..3u64 {
+            if off > std.u32.MAX.to_u64() {
+                fail .InvalidTileBlock { block_type: typ }
+            }
+            blk.data_off[c] = off.to_u32()
+            blk.data_len[c] = lens[c]
+            off += lens[c].to_u64()
+        }
+    }
+    blk
+}
+
+priv fn resolve_quants(reg: Region, blk: TileBlock) -> ([codec_rfx.Quant; 3], [codec_rfx.Quant; 3]) fails { TileCause } {
+    let q: [codec_rfx.Quant; 3] = [ZERO_QUANT; 3]
+    for c in 0..3u64 {
+        let idx = blk.quant_idx[c].to_u64()
+        if idx >= reg.quants.len() {
+            fail .QuantIndex { index: blk.quant_idx[c] }
+        }
+        q[c] = reg.quants[idx]
+    }
+    let pq = FULL_QUALITY
+    if blk.quality != 0xFF {
+        let qidx = blk.quality.to_u64()
+        if qidx >= reg.progs.len() {
+            fail .QualityIndex { index: blk.quality }
+        }
+        pq = reg.progs[qidx]
+    }
+    (q, pq.q)
+}
+
+/// Decodes a `TILE_SIMPLE` or `TILE_FIRST` block into `t` and `sc.rgba`.
+/// Stages `sign` and `current` in `sc` so a failure on any component leaves `t` unchanged.
+priv fn decode_first(
+    mut t: TileState,
+    blk: TileBlock,
+    data: [u8],
+    reg: Region,
+    mut sc: TileScratch,
+) fails { TileCause } {
+    let (q, p) = resolve_quants(reg, blk)?
+    let extrapolate = (reg.flags & FLAG_DWT_REDUCE_EXTRAPOLATE) != 0
+    let diff = (blk.flags & FLAG_TILE_DIFFERENCE) != 0
+    let bands = if extrapolate { BANDS_EXTRAPOLATE } else { BANDS_CLASSIC }
+
+    // Validate shifts before touching tile state.
+    let bit_pos: [codec_rfx.Quant; 3] = [ZERO_QUANT; 3]
+    for c in 0..3u64 {
+        bit_pos[c] = quant_add(q[c], p[c])
+        for i in 0..10u64 {
+            let v = bit_pos[c].values[bands[i].q]
+            if v == 0 || v > 16 {
+                fail .Shift { shift: v }
+            }
+        }
+    }
+
+    for c in 0..3u64 {
+        let comp_off = c * TILE_PIXELS
+        let comp_end = comp_off + TILE_PIXELS
+        let shift = bit_pos[c]
+        let d_start = blk.data_off[c].to_u64()
+        let d_end = d_start + blk.data_len[c].to_u64()
+
+        try {
+            codec_rfx.rlgr_decode(codec_rfx.RLGR1, data[d_start..d_end], mut sc.buf.slice_mut(comp_off, comp_end))?
+        } catch {
+            e => {
+                let _ = e
+                fail .RlgrDecode
+            },
+        }
+
+        extract_signs_simd(
+            sc.buf.view_of()[comp_off..comp_end],
+            mut sc.sign.slice_mut(comp_off, comp_end),
+            TILE_PIXELS,
+        )
+
+        let ll3 = bands[9]
+        differential_decode(mut sc.buf.slice_mut(comp_off + ll3.off, comp_off + ll3.off + ll3.len))?
+
+        for bi in 0..10u64 {
+            let bd = bands[bi]
+            let sh = (shift.values[bd.q] - 1).to_u64()
+            if sh != 0 {
+                shl_i16_simd(
+                    mut sc.buf.slice_mut(comp_off + bd.off, comp_off + bd.off + bd.len),
+                    bd.len,
+                    sh,
+                )
+            }
+        }
+
+        if diff {
+            copy_i16_simd(
+                mut sc.current.slice_mut(comp_off, comp_end),
+                t.current.view_of()[comp_off..comp_end],
+            )
+            add_saturate_i16_simd(
+                mut sc.buf.slice_mut(comp_off, comp_end),
+                mut sc.current.slice_mut(comp_off, comp_end),
+                TILE_PIXELS,
+            )
+        } else {
+            copy_i16_simd(
+                mut sc.current.slice_mut(comp_off, comp_end),
+                sc.buf.view_of()[comp_off..comp_end],
+            )
+        }
+
+        inverse_dwt(
+            mut sc.buf.slice_mut(comp_off, comp_end),
+            mut sc.tmp.slice_mut(0, TILE_PIXELS),
+            extrapolate,
+        )
+    }
+
+    t.pass = 1
+    t.flags = blk.flags
+    t.y_quant = q[0]
+    t.cb_quant = q[1]
+    t.cr_quant = q[2]
+    t.prog_quant = p
+    t.bit_pos = bit_pos
+    let _ = std.slice.copy_bytes(mut t.sign.slice_mut(0, 3 * TILE_PIXELS), sc.sign.view_of())
+    copy_i16_simd(mut t.current.slice_mut(0, 3 * TILE_PIXELS), sc.current.view_of())
+    codec_rfx.ycbcr_to_rgba(
+        sc.buf.view_of()[0..TILE_PIXELS],
+        sc.buf.view_of()[TILE_PIXELS..2 * TILE_PIXELS],
+        sc.buf.view_of()[2 * TILE_PIXELS..3 * TILE_PIXELS],
+        mut sc.rgba.slice_mut(0, TILE_RGBA_SIZE),
+    )
+}
+
+/// Decodes a `TILE_UPGRADE` block refining `t` and rendering `sc.rgba`.
+/// Stages `sign` and `current` in `sc` so any component failure leaves `t` unchanged.
+priv fn decode_upgrade(
+    mut t: TileState,
+    blk: TileBlock,
+    data: [u8],
+    reg: Region,
+    mut sc: TileScratch,
+) fails { TileCause } {
+    let (q, p) = resolve_quants(reg, blk)?
+    let extrapolate = (reg.flags & FLAG_DWT_REDUCE_EXTRAPOLATE) != 0
+
+    let bit_pos: [codec_rfx.Quant; 3] = [ZERO_QUANT; 3]
+    let num_bits: [codec_rfx.Quant; 3] = [ZERO_QUANT; 3]
+    let shift: [codec_rfx.Quant; 3] = [ZERO_QUANT; 3]
+    for c in 0..3u64 {
+        bit_pos[c] = quant_add(q[c], p[c])
+        let .Some(nb) = quant_sub(t.bit_pos[c], bit_pos[c]) else {
+            fail .Upgrade
+        }
+        num_bits[c] = nb
+        let sh_arr: [u8; 10] = [0; 10]
+        for i in 0..10u64 {
+            let v = bit_pos[c].values[i]
+            if v == 0 || v > 16 {
+                fail .Shift { shift: v }
+            }
+            sh_arr[i] = v - 1
+        }
+        shift[c] = codec_rfx.Quant { values: sh_arr }
+    }
+
+    for c in 0..3u64 {
+        let comp_off = c * TILE_PIXELS
+        let comp_end = comp_off + TILE_PIXELS
+        copy_i16_simd(
+            mut sc.current.slice_mut(comp_off, comp_end),
+            t.current.view_of()[comp_off..comp_end],
+        )
+        let _ = std.slice.copy_bytes(
+            mut sc.sign.slice_mut(comp_off, comp_end),
+            t.sign.view_of()[comp_off..comp_end],
+        )
+        let s_start = blk.data_off[c].to_u64()
+        let s_end = s_start + blk.data_len[c].to_u64()
+        let r_start = blk.raw_off[c].to_u64()
+        let r_end = r_start + blk.raw_len[c].to_u64()
+        upgrade_component(
+            mut sc.current.slice_mut(comp_off, comp_end),
+            mut sc.sign.slice_mut(comp_off, comp_end),
+            shift[c],
+            num_bits[c],
+            data[s_start..s_end],
+            data[r_start..r_end],
+        )?
+        copy_i16_simd(
+            mut sc.buf.slice_mut(comp_off, comp_end),
+            sc.current.view_of()[comp_off..comp_end],
+        )
+        inverse_dwt(
+            mut sc.buf.slice_mut(comp_off, comp_end),
+            mut sc.tmp.slice_mut(0, TILE_PIXELS),
+            extrapolate,
+        )
+    }
+
+    t.pass += 1
+    t.bit_pos = bit_pos
+    t.y_quant = q[0]
+    t.cb_quant = q[1]
+    t.cr_quant = q[2]
+    t.prog_quant = p
+    let _ = std.slice.copy_bytes(mut t.sign.slice_mut(0, 3 * TILE_PIXELS), sc.sign.view_of())
+    copy_i16_simd(mut t.current.slice_mut(0, 3 * TILE_PIXELS), sc.current.view_of())
+    codec_rfx.ycbcr_to_rgba(
+        sc.buf.view_of()[0..TILE_PIXELS],
+        sc.buf.view_of()[TILE_PIXELS..2 * TILE_PIXELS],
+        sc.buf.view_of()[2 * TILE_PIXELS..3 * TILE_PIXELS],
+        mut sc.rgba.slice_mut(0, TILE_RGBA_SIZE),
+    )
+}
+
+@inline
+priv fn inverse_dwt(mut buf: [i16], mut tmp: [i16], extrapolate: bool)
+    requires buf.len() >= TILE_PIXELS && tmp.len() >= TILE_PIXELS
+{
+    if extrapolate {
+        inverse_dwt_extrapolate(mut buf, mut tmp)
+    } else {
+        codec_rfx.inverse_dwt(mut buf, mut tmp)
+    }
+}
+
+/// Undoes differential coding on LL3, failing on `i16` overflow as FreeRDP does.
+pub fn differential_decode(mut ll3: [i16]) fails { TileCause } {
+    for i in 1..ll3.len() {
+        let v = ll3[i - 1].to_i32() + ll3[i].to_i32()
+        if v < -32768 || v > 32767 {
+            fail .DifferentialOverflow
+        }
+        ll3[i] = v.to_i16()
+    }
+}
+
+@derive(Copy)
+priv struct BitReader {
+    priv pos: u64
+    priv end: u64
+    priv byte_i: u64
+    priv buf: u64
+    priv avail: u64
+}
+
+priv fn BitReader.new(len: u64) -> BitReader {
+    BitReader { pos: 0, end: len * 8, byte_i: 0, buf: 0, avail: 0 }
+}
+
+priv struct UpgradeState {
+    priv srl: BitReader
+    priv raw: BitReader
+    priv kp: u32
+    priv nz: u64
+    priv mode: bool
+}
+
+/// Applies one component's SRL and RAW refinement streams (always reduce-extrapolate band order).
+pub fn upgrade_component(
+    mut cur: [i16],
+    mut sign: [u8],
+    shift: codec_rfx.Quant,
+    num_bits: codec_rfx.Quant,
+    srl_data: [u8],
+    raw_data: [u8],
+) fails { TileCause }
+    requires cur.len() >= TILE_PIXELS && sign.len() >= TILE_PIXELS
+{
+    let st = UpgradeState {
+        srl: BitReader.new(srl_data.len()),
+        raw: BitReader.new(raw_data.len()),
+        kp: 8,
+        nz: 0,
+        mode: false,
+    }
+    for i in 0..10u64 {
+        let bd = BANDS_EXTRAPOLATE[i]
+        let non_ll = i < 9
+        upgrade_band(
+            mut st,
+            mut cur[bd.off..bd.off + bd.len],
+            mut sign[bd.off..bd.off + bd.len],
+            shift.values[bd.q].to_u64(),
+            num_bits.values[bd.q].to_u64(),
+            non_ll,
+            srl_data,
+            raw_data,
+        )?
+    }
+}
+
+/// Checks if `sign[at..at + 8]` are all zero bytes via a single 64-bit load.
+@inline(always)
+priv fn eight_zero_bytes(sign: [u8], at: u64) -> bool {
+    std.bytes.load_u64_le(sign, at) == 0
+}
+
+/// Refills the bit buffer when fewer than 8 bytes remain (zero-pads past EOF).
+@inline(never)
+priv fn refill_bit_reader_tail(data: [u8], byte_i: u64, buf: u64, avail: u64) -> (u64, u64, u64) {
+    let n = data.len()
+    let b = buf
+    let a = avail
+    let bi = byte_i
+    while a <= 56 {
+        let byte_val: u64 = if bi < n { data[bi].to_u64() } else { 0 }
+        bi += 1
+        b |= byte_val << (56 - a)
+        a += 8
+    }
+    (b, a, bi)
+}
+
+@inline
+priv fn refill_bits(data: [u8], mut r: BitReader) {
+    if data.len() >= 8 && r.byte_i <= data.len() - 8 {
+        if r.avail == 0 {
+            r.buf = read_u64_be(data, r.byte_i)
+            r.byte_i += 8
+            r.avail = 64
+        } else {
+            r.buf |= read_u64_be(data, r.byte_i) >> r.avail
+            r.byte_i += (63 - r.avail) >> 3
+            r.avail |= 56
+        }
+    } else {
+        let (nb, na, nbi) = refill_bit_reader_tail(data, r.byte_i, r.buf, r.avail)
+        r.buf = nb
+        r.avail = na
+        r.byte_i = nbi
+    }
+}
+
+/// Consumes `n` bits (1..=63) from `r`, shifting `r.buf` cleanly without trapping.
+@inline
+priv fn take_bits(mut r: BitReader, n: u64) -> u64 {
+    let v = r.buf >> (64 - n)
+    r.buf <<= n
+    r.avail -= n
+    r.pos += n
+    v
+}
+
+/// Decodes the sign bit and unary magnitude of a nonzero SRL coefficient.
+priv fn srl_decode_nonzero(
+    data: [u8],
+    mut r: BitReader,
+    num_bits: u64,
+) -> i16 {
+    if r.avail == 0 {
+        refill_bits(data, mut r)
+    }
+    let sign_bit = take_bits(mut r, 1)
+    if num_bits == 1 {
+        return if sign_bit != 0 { -1 } else { 1 }
+    }
+    let mag: u32 = 1
+    let limit: u32 = (1u32 << num_bits.to_u32()) - 1
+    while mag < limit {
+        if r.pos >= r.end {
+            mag = limit
+            break
+        }
+        if r.avail < 32 {
+            refill_bits(data, mut r)
+        }
+        let z = r.buf.leading_zeros()
+        let rem_mag = (limit - mag).to_u64()
+        let rem_bits = r.end - r.pos
+        let max_steps = if rem_mag < rem_bits { rem_mag } else { rem_bits }
+        if z < r.avail && z < max_steps {
+            let adv = z + 1
+            if adv >= 64 {
+                r.buf = 0
+            } else {
+                r.buf <<= adv
+            }
+            r.avail -= adv
+            r.pos += adv
+            mag += z.to_u32()
+            break
+        }
+        let step = if z < r.avail { z } else { r.avail }
+        if max_steps < step {
+            step = max_steps
+        }
+        if step >= 64 {
+            r.buf = 0
+        } else {
+            r.buf <<= step
+        }
+        r.avail -= step
+        r.pos += step
+        mag += step.to_u32()
+    }
+    if mag > 32767 {
+        mag = 32767
+    }
+    if sign_bit != 0 {
+        -mag.to_i16()
+    } else {
+        mag.to_i16()
+    }
+}
+
+/// Refines one subband in `cur` and `sign` using `st`'s SRL and RAW bit streams.
+priv fn upgrade_band(
+    mut st: UpgradeState,
+    mut cur: [i16],
+    mut sign: [u8],
+    shift: u64,
+    num_bits: u64,
+    non_ll: bool,
+    srl_data: [u8],
+    raw_data: [u8],
+) fails { TileCause } {
+    if num_bits == 0 {
+        return
+    }
+    let n = cur.len()
+    let raw = st.raw
+    if !non_ll {
+        for i in 0..n {
+            if raw.avail < num_bits {
+                refill_bits(raw_data, mut raw)
+            }
+            let in_val = take_bits(mut raw, num_bits).to_i32()
+            let v = cur[i].to_i32() + (in_val << shift.to_i32())
+            if v < -32768 || v > 32767 {
+                st.raw = raw
+                fail .CoefficientOverflow
+            }
+            cur[i] = v.to_i16()
+        }
+        st.raw = raw
+        return
+    }
+
+    let srl = st.srl
+    let kp = st.kp
+    let nz = st.nz
+    let mode = st.mode
+    let i: u64 = 0
+    while i < n {
+        if nz >= 8 && i + 8 <= n && eight_zero_bytes(sign, i) {
+            nz -= 8
+            i += 8
+            continue
+        }
+        let s = sign[i]
+        let input: i32 = 0
+        if s == SIGN_ZERO {
+            if nz > 0 {
+                nz -= 1
+                i += 1
+                continue
+            }
+            if !mode {
+                if srl.avail == 0 {
+                    refill_bits(srl_data, mut srl)
+                }
+                let bit = take_bits(mut srl, 1)
+                let k = (kp >> 3).to_u64()
+                if bit == 0 {
+                    nz = (1u64 << k) - 1
+                    kp += 4
+                    if kp > 80 {
+                        kp = 80
+                    }
+                    i += 1
+                    continue
+                }
+                mode = true
+                if k > 0 {
+                    if srl.avail < k {
+                        refill_bits(srl_data, mut srl)
+                    }
+                    nz = take_bits(mut srl, k)
+                }
+                if nz > 0 {
+                    nz -= 1
+                    i += 1
+                    continue
+                }
+            }
+            mode = false
+            kp = if kp < 6 { 0 } else { kp - 6 }
+            let sv = srl_decode_nonzero(srl_data, mut srl, num_bits)
+            sign[i] = if sv > 0 { SIGN_POS } else { SIGN_NEG }
+            input = sv.to_i32()
+        } else {
+            if raw.avail < num_bits {
+                refill_bits(raw_data, mut raw)
+            }
+            let in_val = take_bits(mut raw, num_bits).to_i32()
+            input = if s == SIGN_NEG { -in_val } else { in_val }
+        }
+        let v = cur[i].to_i32() + (input << shift.to_i32())
+        if v < -32768 || v > 32767 {
+            st.raw = raw
+            st.srl = srl
+            st.kp = kp
+            st.nz = nz
+            st.mode = mode
+            fail .CoefficientOverflow
+        }
+        cur[i] = v.to_i16()
+        i += 1
+    }
+    st.raw = raw
+    st.srl = srl
+    st.kp = kp
+    st.nz = nz
+    st.mode = mode
+}

@@ -1,0 +1,131 @@
+namespace tls_rdp
+
+priv const DER_TAG_BIT_STRING: u8 = 0x03
+priv const DER_TAG_OID: u8 = 0x06
+priv const DER_TAG_SEQUENCE: u8 = 0x30
+priv const MAX_DNS_HOSTNAME_LEN: u64 = 253
+
+/// Strips surrounding whitespace and one matching pair of `[` `]` brackets.
+priv fn strip_host_brackets(raw: str) -> str {
+    let trimmed: view str = raw.trim_view()
+    let n = trimmed.len()
+    let inner: view str = if n >= 2 && trimmed.byte(0) == '[' && trimmed.byte(n - 1) == ']' {
+        trimmed[1..n - 1]
+    } else {
+        trimmed
+    }
+    let out: str = ""
+    out.push(inner)
+    out
+}
+
+/// Parses an IPv4 or IPv6 literal (stripping an optional IPv6 `%zone` suffix) and returns its
+/// canonical textual form, or `.None` if `host` is not an IP literal.
+priv fn parse_canonical_ip(host: str) -> Option<str> {
+    if host.is_empty() { return .None }
+    if (try std.sys.Ipv4Addr.parse(host)).ok() is .Some(v4) {
+        return .Some(v4.text())
+    }
+    let n = host.len()
+    let pct: u64 = n
+    for i in 0..n {
+        if host.byte(i) == '%' {
+            pct = i
+            break
+        }
+    }
+    let v6_str: view str = if pct < n {
+        if pct == 0 { return .None }
+        host[0..pct]
+    } else {
+        host[0..n]
+    }
+    if (try std.sys.Ipv6Addr.parse_bytes(v6_str)).ok() is .Some(v6) {
+        return .Some(v6.text())
+    }
+    .None
+}
+
+/// Returns whether `host` is an IPv4 or IPv6 literal (with optional `[...]` brackets or IPv6 `%zone`).
+pub fn is_ip_literal(host: str) -> bool {
+    let stripped = strip_host_brackets(host)
+    parse_canonical_ip(stripped) is .Some(_)
+}
+
+/// Resolves the effective server name for certificate verification and optional SNI.
+/// Matches `rdp/tls.go`'s `resolveTLSServerName`:
+/// - Non-empty `explicit_server_name` wins verbatim.
+/// - Otherwise trims whitespace and `[...]` brackets from `dial_host`.
+/// - IPv4/IPv6 literals (with any `%zone` stripped) return their canonical IP text for IP SAN
+///   verification; callers must omit SNI when `is_ip_literal(name)` is true (RFC 6066 §3).
+/// - DNS hostnames up to 253 bytes are returned as-is.
+/// - Never fabricates `"rdp-server"` when `allow_synthetic` is false.
+pub fn resolve_server_name(explicit_server_name: str, dial_host: str, allow_synthetic: bool) -> str {
+    if !explicit_server_name.is_empty() {
+        return explicit_server_name.clone()
+    }
+    let host = strip_host_brackets(dial_host)
+    if !host.is_empty() {
+        if parse_canonical_ip(host) is .Some(ip_text) {
+            return ip_text
+        }
+        if host.len() <= MAX_DNS_HOSTNAME_LEN {
+            return host
+        }
+    }
+    if allow_synthetic {
+        "rdp-server"
+    } else {
+        ""
+    }
+}
+
+/// Parses a DER-encoded X.509 `SubjectPublicKeyInfo` and returns only the raw
+/// `subjectPublicKey` BIT STRING payload bytes (excluding the unused-bits prefix),
+/// matching `rdp/nla.go`'s `extractPublicKey` as required by MS-CSSP `pubKeyAuth`.
+pub fn extract_subject_public_key(spki_der: [u8]) -> Vec<u8> fails { Error } {
+    if spki_der.len() == 0 || spki_der.len() > 0xffff_ffffu64 {
+        fail Error.PublicKeyExtractFailed { msg: "SubjectPublicKeyInfo length invalid" }
+    }
+    try {
+        let top = tls.DerReader.new(spki_der)
+        let seq = top.expect(spki_der, DER_TAG_SEQUENCE)?
+        top.finish()?
+        let fields = top.enter(seq)?
+        let alg = fields.expect(spki_der, DER_TAG_SEQUENCE)?
+        let alg_fields = fields.enter(alg)?
+        let _oid = alg_fields.expect(spki_der, DER_TAG_OID)?
+        let bs_item = fields.expect(spki_der, DER_TAG_BIT_STRING)?
+        fields.finish()?
+        let bits = tls.der_bits(spki_der, bs_item)?
+        if bits.unused != 0 || bits.bytes.len == 0 {
+            fail Error.PublicKeyExtractFailed { msg: "SubjectPublicKey BIT STRING invalid or empty" }
+        }
+        let off = bits.bytes.off.to_u64()
+        let len = bits.bytes.len.to_u64()
+        let out = Vec.with_capacity<u8>(len)
+        for i in off..(off + len) {
+            out.push(spki_der[i])
+        }
+        out
+    } catch {
+        tls.BadDer { at } => fail Error.PublicKeyExtractFailed { msg: "invalid DER in SubjectPublicKeyInfo at offset $at" }
+        err => fail err
+    }
+}
+
+/// Parses a DER-encoded X.509 leaf certificate via `tls.Cert.parse` and extracts its raw
+/// `subjectPublicKey` BIT STRING bytes (for MS-CSSP `pubKeyAuth`).
+pub fn extract_leaf_public_key(leaf_cert_der: [u8]) -> Vec<u8> fails { Error } {
+    let cert = try {
+        tls.Cert.parse(leaf_cert_der)?
+    } catch {
+        tls.CertRejected { fault, depth } => fail Error.PublicKeyExtractFailed { msg: "leaf certificate parse failed: ${std.text.show(fault)} at depth $depth" }
+    }
+    let off = cert.spki.off.to_u64()
+    let len = cert.spki.len.to_u64()
+    if off + len > leaf_cert_der.len() {
+        fail Error.PublicKeyExtractFailed { msg: "certificate SPKI span out of bounds" }
+    }
+    extract_subject_public_key(leaf_cert_der[off..off + len])?
+}

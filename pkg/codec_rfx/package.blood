@@ -1,0 +1,6 @@
+Package {
+    name: "codec_rfx"
+    caps: []
+    deps: [Dep { name: "wire" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

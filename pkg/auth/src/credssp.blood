@@ -1,0 +1,491 @@
+namespace auth
+
+/// Maximum permitted byte length for an incoming CredSSP DER `TSRequest`.
+pub const MAX_TS_REQUEST_SIZE: u64 = 65536
+
+priv const CLIENT_SERVER_HASH_MAGIC: [u8; 38] = b"CredSSP Client-To-Server Binding Hash\x00"
+priv const SERVER_CLIENT_HASH_MAGIC: [u8; 38] = b"CredSSP Server-To-Client Binding Hash\x00"
+
+/// Decoded CredSSP `TSRequest` message (MS-CSSP 2.2.1).
+pub struct TsRequest {
+    pub version: u32
+    pub nego_tokens: Vec<Vec<u8>>
+    pub auth_info: Vec<u8>
+    pub pub_key_auth: Vec<u8>
+    pub error_code: u32
+    pub client_nonce: Vec<u8>
+    pub server_nonce: Vec<u8>
+}
+
+/// Validates CredSSP version negotiation (INV-RDP-1): rejects challenge version < 2
+/// and any response downgrade below `negotiated`.
+pub fn validate_credssp_version(negotiated: u32, response_version: u32) fails { Error } {
+    if negotiated < 2 {
+        fail .UnsupportedVersion { version: negotiated }
+    }
+    if response_version < negotiated {
+        fail .VersionDowngrade { negotiated, received: response_version }
+    }
+}
+
+/// Selects the CredSSP v5+ binding nonce: server's `server_nonce` when present,
+/// otherwise the caller's locally generated `client_nonce`.
+pub fn credssp_binding_nonce(resp: TsRequest, client_nonce: [u8]) -> Vec<u8> {
+    if resp.server_nonce.len() > 0 {
+        resp.server_nonce.clone()
+    } else {
+        vec_from_slice(client_nonce)
+    }
+}
+
+/// Computes the client-to-server CredSSP `pubKeyAuth` value.
+/// For v2..=v4 returns an owned copy of `pub_key`.
+/// For v5+ with a non-empty `nonce`, returns SHA-256(magic || nonce || pub_key).
+pub fn compute_client_pub_key_auth(version: u32, pub_key: [u8], nonce: [u8]) -> Vec<u8> {
+    if version >= 5 && nonce.len() > 0 {
+        let buf = std.bytes.Bytes.with_capacity(CLIENT_SERVER_HASH_MAGIC.len() + nonce.len() + pub_key.len())
+        buf.push_bytes(CLIENT_SERVER_HASH_MAGIC)
+        buf.push_bytes(nonce)
+        buf.push_bytes(pub_key)
+        let digest = std.crypto.sha256(buf)
+        return vec_from_slice(digest)
+    }
+    vec_from_slice(pub_key)
+}
+
+@overflow(wrap)
+priv fn inc_u8_wrap(b: u8) -> u8 {
+    b + 1
+}
+
+/// Verifies the server's decrypted `pubKeyAuth` value in constant time using `std.crypto.ct_eq`.
+pub fn verify_server_pub_key_auth(version: u32, decrypted: [u8], pub_key: [u8], nonce: [u8]) -> bool {
+    if version < 2 || pub_key.len() == 0 || decrypted.len() == 0 {
+        return false
+    }
+    if version >= 5 {
+        if nonce.len() == 0 || decrypted.len() != 32 {
+            return false
+        }
+        let buf = std.bytes.Bytes.with_capacity(SERVER_CLIENT_HASH_MAGIC.len() + nonce.len() + pub_key.len())
+        buf.push_bytes(SERVER_CLIENT_HASH_MAGIC)
+        buf.push_bytes(nonce)
+        buf.push_bytes(pub_key)
+        let expected = std.crypto.sha256(buf)
+        return std.crypto.ct_eq(decrypted, expected)
+    }
+    if decrypted.len() != pub_key.len() {
+        return false
+    }
+    let expected = vec_from_slice(pub_key)
+    expected[0] = inc_u8_wrap(expected[0])
+    std.crypto.ct_eq(decrypted, expected)
+}
+
+/// Encodes a CredSSP `TSRequest` using version 6 and no nonce.
+pub fn encode_ts_request(nego_tokens: [Vec<u8>], auth_info: [u8], pub_key_auth: [u8]) -> Vec<u8> {
+    encode_ts_request_with_version(6, nego_tokens, auth_info, pub_key_auth, b"")
+}
+
+/// Encodes a CredSSP `TSRequest` using version 6 and an optional `client_nonce`.
+pub fn encode_ts_request_with_nonce(
+    nego_tokens: [Vec<u8>],
+    auth_info: [u8],
+    pub_key_auth: [u8],
+    client_nonce: [u8],
+) -> Vec<u8> {
+    encode_ts_request_with_version(6, nego_tokens, auth_info, pub_key_auth, client_nonce)
+}
+
+/// Encodes a CredSSP `TSRequest` with explicit protocol version.
+pub fn encode_ts_request_with_version(
+    version: u32,
+    nego_tokens: [Vec<u8>],
+    auth_info: [u8],
+    pub_key_auth: [u8],
+    client_nonce: [u8],
+) -> Vec<u8> {
+    let inner = std.bytes.Bytes.new()
+
+    // [0] version INTEGER
+    let ver_bytes = encode_integer_u32(version)
+    push_context_tag(mut inner, 0, ver_bytes)
+
+    // [1] negoTokens NegoData OPTIONAL
+    if nego_tokens.len() > 0 {
+        let nego_data = std.bytes.Bytes.new()
+        for tok in nego_tokens {
+            let oct = encode_octet_string(tok)
+            let tagged = encode_context_tag(0, oct)
+            push_sequence(mut nego_data, tagged)
+        }
+        let seq = encode_sequence(nego_data)
+        push_context_tag(mut inner, 1, seq)
+    }
+
+    // [2] authInfo OCTET STRING OPTIONAL
+    if auth_info.len() > 0 {
+        let oct = encode_octet_string(auth_info)
+        push_context_tag(mut inner, 2, oct)
+    }
+
+    // [3] pubKeyAuth OCTET STRING OPTIONAL
+    if pub_key_auth.len() > 0 {
+        let oct = encode_octet_string(pub_key_auth)
+        push_context_tag(mut inner, 3, oct)
+    }
+
+    // [5] clientNonce OCTET STRING OPTIONAL (version 5+)
+    if client_nonce.len() > 0 {
+        let oct = encode_octet_string(client_nonce)
+        push_context_tag(mut inner, 5, oct)
+    }
+
+    encode_sequence(inner)
+}
+
+/// Decodes a DER-encoded CredSSP `TSRequest`, enforcing `MAX_TS_REQUEST_SIZE` and strict DER rules.
+pub fn decode_ts_request(data: [u8]) -> TsRequest fails { Error } {
+    if data.len() > MAX_TS_REQUEST_SIZE {
+        fail .RequestTooLarge { len: data.len(), max: MAX_TS_REQUEST_SIZE }
+    }
+
+    let (tag, c_start, c_end, step) = parse_tag_exact(data)?
+    if tag != 0x30 {
+        fail .MalformedDer { msg: "TSRequest is not a DER SEQUENCE" }
+    }
+    if step != data.len() {
+        fail .MalformedDer { msg: "trailing bytes after TSRequest SEQUENCE" }
+    }
+
+    let version: u32 = 0
+    let nego_tokens: Vec<Vec<u8>> = []
+    let auth_info: Vec<u8> = []
+    let pub_key_auth: Vec<u8> = []
+    let error_code: u32 = 0
+    let server_nonce: Vec<u8> = []
+
+    let content = data[c_start..c_end]
+    let offset: u64 = 0
+    let seen: u8 = 0
+    while offset < content.len() {
+        let (ftag, v_start, v_end, fstep) = parse_tag_exact(content[offset..])?
+        if (ftag & 0xE0) != 0xA0 {
+            fail .MalformedDer { msg: "unexpected TSRequest field tag" }
+        }
+        let ctx_tag = ftag & 0x1F
+        if ctx_tag <= 5 {
+            let mask: u8 = 1u8 << ctx_tag
+            if (seen & mask) != 0 {
+                fail .MalformedDer { msg: "duplicate TSRequest context tag" }
+            }
+            seen = seen | mask
+        }
+        let val = content[offset + v_start..offset + v_end]
+        match ctx_tag {
+            0 => {
+                version = parse_integer_strict(val)?
+            },
+            1 => {
+                nego_tokens = parse_nego_tokens_strict(val)?
+            },
+            2 => {
+                auth_info = vec_from_slice(parse_octet_string_strict(val)?)
+            },
+            3 => {
+                pub_key_auth = vec_from_slice(parse_octet_string_strict(val)?)
+            },
+            4 => {
+                error_code = parse_ntstatus_strict(val)?
+            },
+            5 => {
+                server_nonce = vec_from_slice(parse_octet_string_strict(val)?)
+            },
+            _ => {
+                fail .MalformedDer { msg: "unknown TSRequest context tag" }
+            },
+        }
+        offset += fstep
+    }
+
+    TsRequest {
+        version,
+        nego_tokens,
+        auth_info,
+        pub_key_auth,
+        error_code,
+        client_nonce: [],
+        server_nonce,
+    }
+}
+
+/// Encodes CredSSP `TSCredentials` containing UTF-16LE `TSPasswordCreds`.
+pub fn encode_credentials(domain_utf16: [u8], user_utf16: [u8], pass_utf16: [u8]) -> Vec<u8> {
+    let pass_creds = std.bytes.Bytes.new()
+    let dom_oct = encode_octet_string(domain_utf16)
+    let user_oct = encode_octet_string(user_utf16)
+    let pass_oct = encode_octet_string(pass_utf16)
+    push_context_tag(mut pass_creds, 0, dom_oct)
+    push_context_tag(mut pass_creds, 1, user_oct)
+    push_context_tag(mut pass_creds, 2, pass_oct)
+    pass_oct.zeroize()
+
+    let pass_creds_seq = encode_sequence(pass_creds)
+    pass_creds.zeroize()
+
+    let creds = std.bytes.Bytes.new()
+    let cred_type = encode_integer_u32(1)
+    push_context_tag(mut creds, 0, cred_type)
+    let wrapped = encode_octet_string(pass_creds_seq)
+    pass_creds_seq.zeroize()
+    push_context_tag(mut creds, 1, wrapped)
+    wrapped.zeroize()
+
+    let out = encode_sequence(creds)
+    creds.zeroize()
+    out
+}
+
+// ASN.1 DER encoding helpers.
+
+priv fn push_length(mut out: std.bytes.Bytes, length: u64) {
+    if length < 128 {
+        out.push_byte(length.to_u8())
+    } else if length < 256 {
+        out.push_byte(0x81)
+        out.push_byte(length.to_u8())
+    } else if length < 65536 {
+        out.push_byte(0x82)
+        out.push_byte((length >> 8).to_u8())
+        out.push_byte(length.to_u8())
+    } else if length < 16777216 {
+        out.push_byte(0x83)
+        out.push_byte((length >> 16).to_u8())
+        out.push_byte((length >> 8).to_u8())
+        out.push_byte(length.to_u8())
+    } else {
+        out.push_byte(0x84)
+        out.push_byte((length >> 24).to_u8())
+        out.push_byte((length >> 16).to_u8())
+        out.push_byte((length >> 8).to_u8())
+        out.push_byte(length.to_u8())
+    }
+}
+
+priv fn push_sequence(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_byte(0x30)
+    push_length(mut out, data.len())
+    out.push_bytes(data)
+}
+
+priv fn encode_sequence(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len() + 6)
+    push_sequence(mut out, data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_context_tag(mut out: std.bytes.Bytes, tag: u8, data: [u8]) {
+    out.push_byte(0xA0 | tag)
+    push_length(mut out, data.len())
+    out.push_bytes(data)
+}
+
+priv fn encode_context_tag(tag: u8, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len() + 6)
+    push_context_tag(mut out, tag, data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_octet_string(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len() + 6)
+    out.push_byte(0x04)
+    push_length(mut out, data.len())
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_integer_i64(val: i64) -> Vec<u8> {
+    let tmp: [u8; 8] = [0; 8]
+    let v: u64 = val.to_u64()
+    let i: u64 = 8
+    while i > 0 {
+        i -= 1
+        tmp[i] = (v & 0xFF).to_u8()
+        v = v >> 8
+    }
+    let start: u64 = 0
+    while start < 7 {
+        if tmp[start] == 0x00 && (tmp[start + 1] & 0x80) == 0 {
+            start += 1
+        } else if tmp[start] == 0xFF && (tmp[start + 1] & 0x80) != 0 {
+            start += 1
+        } else {
+            break
+        }
+    }
+    let content_len = 8 - start
+    let out = std.bytes.Bytes.with_capacity(2 + content_len)
+    out.push_byte(0x02)
+    out.push_byte(content_len.to_u8())
+    for k in start..8 {
+        out.push_byte(tmp[k])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_integer_u32(val: u32) -> Vec<u8> {
+    encode_integer_i64(val.to_i64())
+}
+
+// Strict ASN.1 DER parsing helpers.
+
+/// Parses a single DER TLV header and returns `(tag, value_start, value_end, total_step)`.
+/// Fails closed on truncation, indefinite length, >4 length octets, or non-canonical lengths.
+priv fn parse_tag_exact(data: [u8]) -> (u8, u64, u64, u64) fails { Error } {
+    if data.len() < 2 {
+        fail .MalformedDer { msg: "DER: truncated TLV header" }
+    }
+    let tag = data[0]
+    let len_byte = data[1]
+    let offset: u64 = 2
+    let length: u64 = 0
+
+    if len_byte < 128 {
+        length = len_byte.to_u64()
+    } else {
+        let num_bytes = (len_byte & 0x7F).to_u64()
+        if num_bytes == 0 || num_bytes > 4 {
+            fail .MalformedDer { msg: "DER: invalid length-of-length" }
+        }
+        if offset + num_bytes > data.len() {
+            fail .MalformedDer { msg: "DER: truncated TLV length" }
+        }
+        if data[offset] == 0 {
+            fail .MalformedDer { msg: "DER: non-canonical length" }
+        }
+        for _ in 0..num_bytes {
+            length = (length << 8) | data[offset].to_u64()
+            offset += 1
+        }
+        if length < 128 {
+            fail .MalformedDer { msg: "DER: non-canonical length" }
+        }
+    }
+
+    let rem = data.len() - offset
+    if length > rem {
+        fail .MalformedDer { msg: "DER: truncated TLV value" }
+    }
+    let end = offset + length
+    (tag, offset, end, end)
+}
+
+priv fn validate_canonical_der_integer(value: [u8]) fails { Error } {
+    if value.len() > 1 {
+        if value[0] == 0x00 && (value[1] & 0x80) == 0 {
+            fail .MalformedDer { msg: "DER: non-canonical INTEGER" }
+        }
+        if value[0] == 0xFF && (value[1] & 0x80) != 0 {
+            fail .MalformedDer { msg: "DER: non-canonical INTEGER" }
+        }
+    }
+}
+
+priv fn parse_integer_strict(data: [u8]) -> u32 fails { Error } {
+    let (tag, v_start, v_end, step) = parse_tag_exact(data)?
+    let value = data[v_start..v_end]
+    if step != data.len() || tag != 0x02 || value.len() == 0 || value.len() > 4 {
+        fail .MalformedDer { msg: "DER: invalid INTEGER" }
+    }
+    validate_canonical_der_integer(value)?
+    if (value[0] & 0x80) != 0 {
+        fail .MalformedDer { msg: "DER: negative INTEGER" }
+    }
+    let result: u32 = 0
+    for b in value {
+        result = (result << 8) | b.to_u32()
+    }
+    result
+}
+
+priv fn parse_uint32_strict(data: [u8]) -> u32 fails { Error } {
+    let (tag, v_start, v_end, step) = parse_tag_exact(data)?
+    let value = data[v_start..v_end]
+    if step != data.len() || tag != 0x02 || value.len() == 0 || value.len() > 5 {
+        fail .MalformedDer { msg: "DER: invalid INTEGER" }
+    }
+    validate_canonical_der_integer(value)?
+    if (value[0] & 0x80) != 0 {
+        fail .MalformedDer { msg: "DER: negative INTEGER" }
+    }
+    if value.len() == 5 && value[0] != 0 {
+        fail .MalformedDer { msg: "DER: INTEGER overflows uint32" }
+    }
+    let result: u64 = 0
+    for b in value {
+        result = (result << 8) | b.to_u64()
+    }
+    result.to_u32()
+}
+
+/// Parses a CredSSP `errorCode` (NTSTATUS / LONG) from DER.
+/// Accepts canonical 1..=4-byte signed DER INTEGERs and canonical 5-byte unsigned
+/// DER INTEGERs with a leading `0x00` byte and high bit set.
+priv fn parse_ntstatus_strict(data: [u8]) -> u32 fails { Error } {
+    let (tag, v_start, v_end, step) = parse_tag_exact(data)?
+    let value = data[v_start..v_end]
+    if step != data.len() || tag != 0x02 || value.len() == 0 || value.len() > 5 {
+        fail .MalformedDer { msg: "DER: invalid INTEGER" }
+    }
+    validate_canonical_der_integer(value)?
+    if value.len() <= 4 {
+        let bits: u32 = 0
+        if (value[0] & 0x80) != 0 {
+            bits = 0xFFFF_FFFF
+        }
+        for b in value {
+            bits = (bits << 8) | b.to_u32()
+        }
+        return bits
+    }
+    if value[0] != 0x00 || (value[1] & 0x80) == 0 {
+        fail .MalformedDer { msg: "DER: INTEGER overflows NTSTATUS" }
+    }
+    (value[1].to_u32() << 24)
+        | (value[2].to_u32() << 16)
+        | (value[3].to_u32() << 8)
+        | value[4].to_u32()
+}
+
+priv fn parse_octet_string_strict(data: [u8]) -> [u8] fails { Error } {
+    let (tag, v_start, v_end, step) = parse_tag_exact(data)?
+    if step != data.len() || tag != 0x04 {
+        fail .MalformedDer { msg: "DER: expected OCTET STRING" }
+    }
+    data[v_start..v_end]
+}
+
+priv fn parse_nego_tokens_strict(data: [u8]) -> Vec<Vec<u8>> fails { Error } {
+    let (tag, c_start, c_end, step) = parse_tag_exact(data)?
+    if step != data.len() || tag != 0x30 {
+        fail .MalformedDer { msg: "DER: NegoData is not a SEQUENCE" }
+    }
+    let content = data[c_start..c_end]
+    let tokens: Vec<Vec<u8>> = []
+    let offset: u64 = 0
+    while offset < content.len() {
+        let (item_tag, i_start, i_end, item_step) = parse_tag_exact(content[offset..])?
+        if item_tag != 0x30 {
+            fail .MalformedDer { msg: "DER: NegoDataItem is not a SEQUENCE" }
+        }
+        let item = content[offset + i_start..offset + i_end]
+        let (tok_tag, t_start, t_end, tok_step) = parse_tag_exact(item)?
+        if tok_step != item.len() || tok_tag != 0xA0 {
+            fail .MalformedDer { msg: "DER: NegoDataItem missing [0] negoToken" }
+        }
+        let oct = parse_octet_string_strict(item[t_start..t_end])?
+        tokens.push(vec_from_slice(oct))
+        offset += item_step
+    }
+    tokens
+}

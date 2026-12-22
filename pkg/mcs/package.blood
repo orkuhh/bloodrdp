@@ -1,0 +1,11 @@
+Package {
+    name: "mcs"
+    caps: []
+    deps: [
+        Dep { name: "wire" }
+        Dep { name: "encoding" }
+        Dep { name: "gcc" }
+        Dep { name: "x224" }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

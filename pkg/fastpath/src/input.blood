@@ -1,0 +1,214 @@
+namespace fastpath
+
+// Fast-Path input event codes (MS-RDPBCGR 2.2.8.1.2.2).
+pub const FASTPATH_INPUT_EVENT_SCANCODE: u8 = 0x00 << 5
+pub const FASTPATH_INPUT_EVENT_MOUSE: u8 = 0x01 << 5
+pub const FASTPATH_INPUT_EVENT_MOUSEX: u8 = 0x02 << 5
+pub const FASTPATH_INPUT_EVENT_SYNC: u8 = 0x03 << 5
+pub const FASTPATH_INPUT_EVENT_UNICODE: u8 = 0x04 << 5
+
+// Fast-Path keyboard scancode modifier flags (MS-RDPBCGR 2.2.8.1.2.2.1).
+pub const KBDFLAGS_RELEASE: u8 = 0x01
+pub const KBDFLAGS_EXTENDED: u8 = 0x02
+pub const KBDFLAGS_EXTENDED1: u8 = 0x04
+
+// Fast-Path pointer event flags (MS-RDPBCGR 2.2.8.1.2.2.3).
+/// Masks the 9-bit signed two's-complement wheel rotation value (bits 0..8, including
+/// `PTRFLAGS_WHEEL_NEGATIVE` at `0x0100`). For example, `PTRFLAGS_WHEEL | ((-120).to_u16() & MOUSE_WHEEL_MASK)`
+/// produces `0x0388`.
+pub const MOUSE_WHEEL_MASK: u16 = 0x01FF
+pub const PTRFLAGS_WHEEL_NEGATIVE: u16 = 0x0100
+pub const PTRFLAGS_WHEEL: u16 = 0x0200
+pub const PTRFLAGS_HWHEEL: u16 = 0x0400
+pub const PTRFLAGS_MOVE: u16 = 0x0800
+pub const PTRFLAGS_BUTTON1: u16 = 0x1000
+pub const PTRFLAGS_BUTTON2: u16 = 0x2000
+pub const PTRFLAGS_BUTTON3: u16 = 0x4000
+pub const PTRFLAGS_DOWN: u16 = 0x8000
+
+// Fast-Path extended pointer event flags (MS-RDPBCGR 2.2.8.1.2.2.4).
+pub const PTRXFLAGS_BUTTON1: u16 = 0x0001
+pub const PTRXFLAGS_BUTTON2: u16 = 0x0002
+pub const PTRXFLAGS_DOWN: u16 = 0x8000
+
+// Fast-Path synchronize event lock flags (MS-RDPBCGR 2.2.8.1.2.2.2).
+pub const SYNCFLAGS_SCROLL_LOCK: u8 = 0x01
+pub const SYNCFLAGS_NUM_LOCK: u8 = 0x02
+pub const SYNCFLAGS_CAPS_LOCK: u8 = 0x04
+pub const SYNCFLAGS_KANA_LOCK: u8 = 0x08
+
+/// Appends a 2-byte `TS_FP_KEYBOARD_EVENT` into `out` without allocating when pre-sized.
+pub fn append_scancode_event(mut out: std.bytes.Bytes, flags: u8, scancode: u8) {
+    out.push_byte(FASTPATH_INPUT_EVENT_SCANCODE | (flags & 0x1F))
+    out.push_byte(scancode)
+}
+
+/// Appends a 3-byte `TS_FP_UNICODE_KEYBOARD_EVENT` into `out` without allocating when pre-sized.
+pub fn append_unicode_event(mut out: std.bytes.Bytes, code_point: u16, release: bool) {
+    let hdr = if release {
+        FASTPATH_INPUT_EVENT_UNICODE | KBDFLAGS_RELEASE
+    } else {
+        FASTPATH_INPUT_EVENT_UNICODE
+    }
+    out.push_byte(hdr)
+    out.push_u16_le(code_point)
+}
+
+/// Appends a 7-byte `TS_FP_POINTER_EVENT` into `out` without allocating when pre-sized.
+pub fn append_mouse_event(mut out: std.bytes.Bytes, flags: u16, x: u16, y: u16) {
+    out.push_byte(FASTPATH_INPUT_EVENT_MOUSE)
+    out.push_u16_le(flags)
+    out.push_u16_le(x)
+    out.push_u16_le(y)
+}
+
+/// Appends a 7-byte `TS_FP_POINTERX_EVENT` into `out` without allocating when pre-sized.
+pub fn append_extended_mouse_event(mut out: std.bytes.Bytes, flags: u16, x: u16, y: u16) {
+    out.push_byte(FASTPATH_INPUT_EVENT_MOUSEX)
+    out.push_u16_le(flags)
+    out.push_u16_le(x)
+    out.push_u16_le(y)
+}
+
+/// Appends a 1-byte `TS_FP_SYNC_EVENT` into `out` without allocating when pre-sized.
+pub fn append_sync_event(mut out: std.bytes.Bytes, flags: u8) {
+    out.push_byte(FASTPATH_INPUT_EVENT_SYNC | (flags & 0x0F))
+}
+
+/// Encodes a `TS_FP_INPUT_PDU` header + `events` into `out` (MS-RDPBCGR 2.2.8.1.2).
+/// Supports compact (`1..=15` events) and extended (`16..=255` events) headers with zero
+/// heap allocations when `out` has sufficient spare capacity.
+pub fn encode_input_pdu_into(
+    events_count: u8,
+    events: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if events_count == 0 {
+        fail Error.Malformed { msg: "fast-path input PDU requires at least 1 event" }
+    }
+    let has_ext_count = events_count > 15
+    let count_hdr_bytes: u64 = if has_ext_count { 1 } else { 0 }
+    let hdr0: u8 = if has_ext_count { 0x00 } else { events_count << 2 }
+    let base_total = 2 + count_hdr_bytes + events.len()
+    if base_total <= 0x7F {
+        out.push_byte(hdr0)
+        out.push_byte(base_total.to_u8())
+        if has_ext_count {
+            out.push_byte(events_count)
+        }
+        out.push_bytes(events)
+        return
+    }
+    let ext_total = 3 + count_hdr_bytes + events.len()
+    if ext_total > MAX_FASTPATH_LENGTH {
+        fail Error.TooBigPacket { length: ext_total }
+    }
+    out.push_byte(hdr0)
+    out.push_byte(0x80 | (ext_total >> 8).to_u8())
+    out.push_byte((ext_total & 0xFF).to_u8())
+    if has_ext_count {
+        out.push_byte(events_count)
+    }
+    out.push_bytes(events)
+}
+
+/// Stack-allocated 2-byte `TS_FP_KEYBOARD_EVENT`.
+pub fn encode_scancode_event(flags: u8, scancode: u8) -> [u8; 2] {
+    [FASTPATH_INPUT_EVENT_SCANCODE | (flags & 0x1F), scancode]
+}
+
+/// Stack-allocated 3-byte `TS_FP_UNICODE_KEYBOARD_EVENT`.
+pub fn encode_unicode_event(code_point: u16, release: bool) -> [u8; 3] {
+    let hdr = if release {
+        FASTPATH_INPUT_EVENT_UNICODE | KBDFLAGS_RELEASE
+    } else {
+        FASTPATH_INPUT_EVENT_UNICODE
+    }
+    [hdr, (code_point & 0xFF).to_u8(), (code_point >> 8).to_u8()]
+}
+
+/// Stack-allocated 7-byte `TS_FP_POINTER_EVENT`.
+pub fn encode_mouse_event(flags: u16, x: u16, y: u16) -> [u8; 7] {
+    [
+        FASTPATH_INPUT_EVENT_MOUSE,
+        (flags & 0xFF).to_u8(),
+        (flags >> 8).to_u8(),
+        (x & 0xFF).to_u8(),
+        (x >> 8).to_u8(),
+        (y & 0xFF).to_u8(),
+        (y >> 8).to_u8(),
+    ]
+}
+
+/// Stack-allocated 7-byte `TS_FP_POINTERX_EVENT`.
+pub fn encode_extended_mouse_event(flags: u16, x: u16, y: u16) -> [u8; 7] {
+    [
+        FASTPATH_INPUT_EVENT_MOUSEX,
+        (flags & 0xFF).to_u8(),
+        (flags >> 8).to_u8(),
+        (x & 0xFF).to_u8(),
+        (x >> 8).to_u8(),
+        (y & 0xFF).to_u8(),
+        (y >> 8).to_u8(),
+    ]
+}
+
+/// Stack-allocated 1-byte `TS_FP_SYNC_EVENT`.
+pub fn encode_sync_event(flags: u8) -> [u8; 1] {
+    [FASTPATH_INPUT_EVENT_SYNC | (flags & 0x0F)]
+}
+
+/// Stack-allocated complete Fast-Path Input PDU carrying one scancode event (4 bytes).
+pub fn encode_single_input_pdu_scancode(flags: u8, scancode: u8) -> [u8; 4] {
+    [
+        0x04, // action=0, numEvents=1, flags=0
+        0x04, // length = 4
+        FASTPATH_INPUT_EVENT_SCANCODE | (flags & 0x1F),
+        scancode,
+    ]
+}
+
+/// Stack-allocated complete Fast-Path Input PDU carrying one Unicode event (5 bytes).
+pub fn encode_single_input_pdu_unicode(code_point: u16, release: bool) -> [u8; 5] {
+    let hdr = if release {
+        FASTPATH_INPUT_EVENT_UNICODE | KBDFLAGS_RELEASE
+    } else {
+        FASTPATH_INPUT_EVENT_UNICODE
+    }
+    [0x04, 0x05, hdr, (code_point & 0xFF).to_u8(), (code_point >> 8).to_u8()]
+}
+
+/// Stack-allocated complete Fast-Path Input PDU carrying one mouse event (9 bytes).
+pub fn encode_single_input_pdu_mouse(flags: u16, x: u16, y: u16) -> [u8; 9] {
+    [
+        0x04,
+        0x09,
+        FASTPATH_INPUT_EVENT_MOUSE,
+        (flags & 0xFF).to_u8(),
+        (flags >> 8).to_u8(),
+        (x & 0xFF).to_u8(),
+        (x >> 8).to_u8(),
+        (y & 0xFF).to_u8(),
+        (y >> 8).to_u8(),
+    ]
+}
+
+/// Stack-allocated complete Fast-Path Input PDU carrying one extended mouse event (9 bytes).
+pub fn encode_single_input_pdu_extended_mouse(flags: u16, x: u16, y: u16) -> [u8; 9] {
+    [
+        0x04,
+        0x09,
+        FASTPATH_INPUT_EVENT_MOUSEX,
+        (flags & 0xFF).to_u8(),
+        (flags >> 8).to_u8(),
+        (x & 0xFF).to_u8(),
+        (x >> 8).to_u8(),
+        (y & 0xFF).to_u8(),
+        (y >> 8).to_u8(),
+    ]
+}
+
+/// Stack-allocated complete Fast-Path Input PDU carrying one sync event (3 bytes).
+pub fn encode_single_input_pdu_sync(flags: u8) -> [u8; 3] {
+    [0x04, 0x03, FASTPATH_INPUT_EVENT_SYNC | (flags & 0x0F)]
+}

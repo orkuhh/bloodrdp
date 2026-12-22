@@ -1,0 +1,201 @@
+namespace tpkt
+
+/// Fixed RFC 1006 TPKT header length in bytes.
+pub const HEADER_LEN: u64 = 4
+
+/// RFC 1006 TPKT protocol version byte.
+pub const VERSION: u8 = 3
+
+/// Maximum total TPKT packet length representable in the 16-bit length field.
+pub const MAX_PACKET_LEN: u64 = 0xFFFF
+
+/// Maximum length of fixed header slot 1 (matches X.224 DT header).
+pub const MAX_H1_LEN: u64 = 3
+
+/// Maximum length of fixed header slot 2 (matches MCS SendData header).
+pub const MAX_H2_LEN: u64 = 8
+
+/// Maximum length of fixed header slot 3 (matches SVC + DRDYNVC header).
+pub const MAX_H3_LEN: u64 = 18
+
+/// Errors returned by TPKT framing and transport operations.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidVersion { got: u8 }
+    ShortPacket { length: u16 }
+    PacketTooLarge { total: u64 }
+    InvalidHeaderLengths { h1_len: u64, h2_len: u64, h3_len: u64 }
+    Transport(wire.TransportError)
+}
+
+/// Validates a 4-byte TPKT header and returns the payload length (`total - 4`).
+pub fn parse_header(hdr: [u8]) -> u64 fails { Error } {
+    if hdr.len() < HEADER_LEN {
+        fail .ShortPacket { length: hdr.len().to_u16() }
+    }
+    if hdr[0] != VERSION {
+        fail .InvalidVersion { got: hdr[0] }
+    }
+    let total: u16 = (hdr[2].to_u16() << 8) | hdr[3].to_u16()
+    if total < HEADER_LEN.to_u16() {
+        fail .ShortPacket { length: total }
+    }
+    (total - HEADER_LEN.to_u16()).to_u64()
+}
+
+/// Appends `payload` wrapped in a 4-byte TPKT header into `out`.
+pub fn encode_into(payload: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    encode_chunks_into(b"", payload, mut out)?
+}
+
+/// Appends a 4-byte TPKT header followed by `header` and `payload` into `out`.
+pub fn encode_chunks_into(header: [u8], payload: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if header.len() > MAX_PACKET_LEN || payload.len() > MAX_PACKET_LEN {
+        fail .PacketTooLarge { total: MAX_PACKET_LEN + 1 }
+    }
+    let total = HEADER_LEN + header.len() + payload.len()
+    if total > MAX_PACKET_LEN {
+        fail .PacketTooLarge { total }
+    }
+    out.push_byte(VERSION)
+    out.push_byte(0)
+    out.push_u16_be(total.to_u16())
+    if header.len() > 0 {
+        out.push_bytes(header)
+    }
+    if payload.len() > 0 {
+        out.push_bytes(payload)
+    }
+}
+
+/// Appends a 4-byte TPKT header followed by up to three bounded protocol headers and `payload`.
+pub fn encode_fixed_headers_into(
+    h1: [u8],
+    h2: [u8],
+    h3: [u8],
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if h1.len() > MAX_H1_LEN || h2.len() > MAX_H2_LEN || h3.len() > MAX_H3_LEN {
+        fail .InvalidHeaderLengths { h1_len: h1.len(), h2_len: h2.len(), h3_len: h3.len() }
+    }
+    if payload.len() > MAX_PACKET_LEN {
+        fail .PacketTooLarge { total: MAX_PACKET_LEN + 1 }
+    }
+    let total = HEADER_LEN + h1.len() + h2.len() + h3.len() + payload.len()
+    if total > MAX_PACKET_LEN {
+        fail .PacketTooLarge { total }
+    }
+    out.push_byte(VERSION)
+    out.push_byte(0)
+    out.push_u16_be(total.to_u16())
+    if h1.len() > 0 {
+        out.push_bytes(h1)
+    }
+    if h2.len() > 0 {
+        out.push_bytes(h2)
+    }
+    if h3.len() > 0 {
+        out.push_bytes(h3)
+    }
+    if payload.len() > 0 {
+        out.push_bytes(payload)
+    }
+}
+
+/// Stateful RFC 1006 TPKT framer with reusable receive and transmit buffers.
+pub struct Protocol {
+    pub rx_hdr: [u8; 4]
+    pub rx_buf: std.bytes.Bytes
+    pub tx_buf: std.bytes.Bytes
+}
+
+/// Creates a new TPKT protocol framer with empty reusable buffers.
+pub fn Protocol.new() -> Protocol {
+    Protocol {
+        rx_hdr: [0, 0, 0, 0],
+        rx_buf: std.bytes.Bytes.new(),
+        tx_buf: std.bytes.Bytes.new(),
+    }
+}
+
+/// Creates a new TPKT protocol framer with preallocated receive and transmit buffers.
+pub fn Protocol.with_capacity(rx_cap: u64, tx_cap: u64) -> Protocol {
+    Protocol {
+        rx_hdr: [0, 0, 0, 0],
+        rx_buf: std.bytes.Bytes.with_capacity(rx_cap),
+        tx_buf: std.bytes.Bytes.with_capacity(tx_cap),
+    }
+}
+
+priv fn recv_exact_into(mut buf: std.bytes.Bytes, count: u64) needs { wire.Transport } fails { Error } {
+    while buf.len() < count {
+        let need = count - buf.len()
+        let n = match (try wire.Transport.recv_upto(mut buf, need)) {
+            .Ok(v) => v,
+            .Err(e) => fail .Transport(e),
+        }
+        if n == 0 {
+            fail .Transport(wire.TransportError.eof())
+        }
+    }
+}
+
+/// Reads one TPKT packet via `r` into `p.rx_buf` and returns a borrowed slice of its payload.
+pub fn Protocol.receive_from_reader(
+    mut p: Protocol,
+    mut r: wire.ByteBufReader,
+) -> [u8] from { p } needs { wire.Transport } fails { Error } {
+    if (try r.read_exact_buf(mut p.rx_hdr)) is .Err(e) {
+        fail .Transport(e)
+    }
+    let payload_len = parse_header(p.rx_hdr)?
+    p.rx_buf.clear()
+    if (try r.read_exact_into(mut p.rx_buf, payload_len)) is .Err(e) {
+        fail .Transport(e)
+    }
+    p.rx_buf.view_of()
+}
+
+/// Reads one TPKT packet directly from `wire.Transport` into `p.rx_buf` and returns a borrowed slice.
+pub fn Protocol.receive_bytes(mut p: Protocol) -> [u8] from { p } needs { wire.Transport } fails { Error } {
+    p.rx_buf.clear()
+    recv_exact_into(mut p.rx_buf, HEADER_LEN)?
+    let payload_len = parse_header(p.rx_buf.view_range(0, HEADER_LEN))?
+    p.rx_buf.clear()
+    recv_exact_into(mut p.rx_buf, payload_len)?
+    p.rx_buf.view_of()
+}
+
+/// Sends `data` wrapped in a 4-byte TPKT header using `p.tx_buf`.
+pub fn Protocol.send(mut p: Protocol, data: [u8]) needs { wire.Transport } fails { Error } {
+    p.send_chunks(b"", data)?
+}
+
+/// Sends a TPKT header, optional protocol header, and payload as one contiguous write.
+pub fn Protocol.send_chunks(
+    mut p: Protocol,
+    header: [u8],
+    payload: [u8],
+) needs { wire.Transport } fails { Error } {
+    p.tx_buf.clear()
+    encode_chunks_into(header, payload, mut p.tx_buf)?
+    if (try wire.Transport.send_all(p.tx_buf.view_of())) is .Err(e) {
+        fail .Transport(e)
+    }
+}
+
+/// Sends a TPKT header, up to three bounded protocol headers, and payload as one contiguous write.
+pub fn Protocol.send_fixed_headers(
+    mut p: Protocol,
+    h1: [u8],
+    h2: [u8],
+    h3: [u8],
+    payload: [u8],
+) needs { wire.Transport } fails { Error } {
+    p.tx_buf.clear()
+    encode_fixed_headers_into(h1, h2, h3, payload, mut p.tx_buf)?
+    if (try wire.Transport.send_all(p.tx_buf.view_of())) is .Err(e) {
+        fail .Transport(e)
+    }
+}

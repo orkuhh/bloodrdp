@@ -1,0 +1,294 @@
+namespace x224
+
+/// Fixed part length of an X.224 Connection Request/Confirm TPDU (excluding LI byte).
+pub const CR_FIXED_PART_LEN: u8 = 0x06
+
+/// Fixed part length (LI) of an X.224 Data (DT) TPDU.
+pub const DATA_FIXED_PART_LEN: u8 = 0x02
+
+/// Total header length of an X.224 Data (DT) TPDU (`LI`, `DT/ROA`, `NR/EOT`).
+pub const DATA_HEADER_LEN: u64 = 3
+
+/// TPDU code for Connection Request (CR).
+pub const TPDU_CONNECTION_REQUEST: u8 = 0xE0
+
+/// TPDU code for Connection Confirm (CC).
+pub const TPDU_CONNECTION_CONFIRM: u8 = 0xD0
+
+/// TPDU code for Data (DT).
+pub const TPDU_DATA: u8 = 0xF0
+
+/// End-of-TSDU marker flag (`EOT`) for X.224 Data TPDUs.
+pub const DATA_EOT: u8 = 0x80
+
+/// Maximum user data bytes that fit in an X.224 Connection Request (`0xFE - 6`).
+pub const MAX_CR_USER_DATA_LEN: u64 = 0xFE - 6
+
+/// Fixed 3-byte X.224 Data TPDU header.
+pub const DATA_HEADER_BYTES: [u8; 3] = [DATA_FIXED_PART_LEN, TPDU_DATA, DATA_EOT]
+
+/// Errors returned by X.224 framing and handshake operations.
+@derive(Eq, Show)
+pub enum Error {
+    SmallConnectionConfirmLength { length: u8 }
+    WrongConnectionConfirmCode { got: u8 }
+    WrongDataLength { got: u8 }
+    InvalidTpduCode { got: u8 }
+    InvalidNegotiation { user_data_len: u64 }
+    InvalidHeaderLengths { mcs_len: u64, extra_len: u64 }
+    ShortPacket { got: u64, need: u64 }
+    Tpkt(tpkt.Error)
+    Transport(wire.TransportError)
+}
+
+/// X.224 Connection Request (CR) fixed header fields.
+@derive(Copy, Eq, Show)
+pub struct ConnectionRequestHeader {
+    pub cr_cdt: u8 = TPDU_CONNECTION_REQUEST
+    pub dst_ref: u16 = 0
+    pub src_ref: u16 = 0
+    pub class_option: u8 = 0
+}
+
+/// Decoded X.224 Connection Confirm (CC) fixed header.
+@derive(Copy, Eq, Show)
+pub struct ConnectionConfirm {
+    pub li: u8
+    pub cc_cdt: u8
+    pub dst_ref: u16
+    pub src_ref: u16
+    pub class_option: u8
+}
+
+/// Decoded X.224 Data (DT) header.
+@derive(Copy, Eq, Show)
+pub struct DataHeader {
+    pub li: u8 = DATA_FIXED_PART_LEN
+    pub dt_roa: u8 = TPDU_DATA
+    pub nr_eot: u8 = DATA_EOT
+}
+
+/// Appends an encoded X.224 Connection Request TPDU into `out`.
+pub fn encode_connection_request_into(
+    hdr: ConnectionRequestHeader,
+    user_data: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if user_data.len() > MAX_CR_USER_DATA_LEN {
+        fail .InvalidNegotiation { user_data_len: user_data.len() }
+    }
+    let li = (CR_FIXED_PART_LEN.to_u64() + user_data.len()).to_u8()
+    out.push_byte(li)
+    out.push_byte(hdr.cr_cdt)
+    out.push_u16_be(hdr.dst_ref)
+    out.push_u16_be(hdr.src_ref)
+    out.push_byte(hdr.class_option)
+    if user_data.len() > 0 {
+        out.push_bytes(user_data)
+    }
+}
+
+/// Encodes an X.224 Connection Request TPDU into a new `Vec<u8>`.
+pub fn encode_connection_request(
+    hdr: ConnectionRequestHeader,
+    user_data: [u8],
+) -> Vec<u8> fails { Error } {
+    if user_data.len() > MAX_CR_USER_DATA_LEN {
+        fail .InvalidNegotiation { user_data_len: user_data.len() }
+    }
+    let out = std.bytes.Bytes.with_capacity(7 + user_data.len())
+    encode_connection_request_into(hdr, user_data, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes an X.224 Connection Confirm TPDU header, returning `(confirm, payload_offset)`.
+pub fn decode_connection_confirm(data: [u8]) -> (ConnectionConfirm, u64) fails { Error } {
+    if data.len() < 1 {
+        fail .ShortPacket { got: 0, need: 1 }
+    }
+    let li = data[0]
+    if li < CR_FIXED_PART_LEN || li == 0xFF {
+        fail .SmallConnectionConfirmLength { length: li }
+    }
+    if data.len() < 7 {
+        fail .ShortPacket { got: data.len(), need: 7 }
+    }
+    let cc_cdt = data[1]
+    if (cc_cdt & 0xF0) != TPDU_CONNECTION_CONFIRM {
+        fail .WrongConnectionConfirmCode { got: cc_cdt }
+    }
+    let dst_ref: u16 = (data[2].to_u16() << 8) | data[3].to_u16()
+    let src_ref: u16 = (data[4].to_u16() << 8) | data[5].to_u16()
+    let class_option = data[6]
+    (ConnectionConfirm { li, cc_cdt, dst_ref, src_ref, class_option }, 7)
+}
+
+/// Appends the 3-byte X.224 Data TPDU header into `out`.
+pub fn encode_data_header_into(mut out: std.bytes.Bytes) {
+    out.push_bytes(DATA_HEADER_BYTES)
+}
+
+/// Appends an X.224 Data TPDU header followed by `user_data` into `out`.
+pub fn encode_data_into(user_data: [u8], mut out: std.bytes.Bytes) {
+    out.push_bytes(DATA_HEADER_BYTES)
+    if user_data.len() > 0 {
+        out.push_bytes(user_data)
+    }
+}
+
+/// Decodes and validates the 3-byte X.224 Data TPDU header, returning `(header, 3)`.
+pub fn decode_data_header(data: [u8]) -> (DataHeader, u64) fails { Error } {
+    if data.len() < DATA_HEADER_LEN {
+        fail .ShortPacket { got: data.len(), need: DATA_HEADER_LEN }
+    }
+    let li = data[0]
+    if li != DATA_FIXED_PART_LEN {
+        fail .WrongDataLength { got: li }
+    }
+    let dt_roa = data[1]
+    if dt_roa != TPDU_DATA {
+        fail .InvalidTpduCode { got: dt_roa }
+    }
+    (DataHeader { li, dt_roa, nr_eot: data[2] }, DATA_HEADER_LEN)
+}
+
+/// Stateful X.224 connection-oriented transport layer over `tpkt.Protocol`.
+pub struct Protocol {
+    pub tpkt: tpkt.Protocol
+}
+
+/// Creates a new X.224 protocol handler with a fresh `tpkt.Protocol`.
+pub fn Protocol.new() -> Protocol {
+    Protocol { tpkt: tpkt.Protocol.new() }
+}
+
+/// Wraps an existing `tpkt.Protocol`.
+pub fn Protocol.from_tpkt(move t: tpkt.Protocol) -> Protocol {
+    Protocol { tpkt: t }
+}
+
+priv fn copy_slice_to_vec(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0 {
+        out.push_bytes(src)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Sends an X.224 Connection Request with `payload`, validates the Connection Confirm,
+/// and returns the trailing negotiation response bytes.
+pub fn Protocol.connect(
+    mut p: Protocol,
+    payload: [u8],
+) -> Vec<u8> needs { wire.Transport } fails { Error } {
+    let cr = encode_connection_request(ConnectionRequestHeader {}, payload)?
+    if (try p.tpkt.send(cr)) is .Err(e) {
+        fail .Tpkt(e)
+    }
+    let pkt = match (try p.tpkt.receive_bytes()) {
+        .Ok(v) => v,
+        .Err(e) => fail .Tpkt(e),
+    }
+    let (_, off) = decode_connection_confirm(pkt)?
+    copy_slice_to_vec(pkt[off..])
+}
+
+/// Sends an X.224 Connection Request with `payload`, reads the Connection Confirm via `r`,
+/// validates it, and returns the trailing negotiation response bytes.
+pub fn Protocol.connect_with_reader(
+    mut p: Protocol,
+    mut r: wire.ByteBufReader,
+    payload: [u8],
+) -> Vec<u8> needs { wire.Transport } fails { Error } {
+    let cr = encode_connection_request(ConnectionRequestHeader {}, payload)?
+    if (try p.tpkt.send(cr)) is .Err(e) {
+        fail .Tpkt(e)
+    }
+    let pkt = match (try p.tpkt.receive_from_reader(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Tpkt(e),
+    }
+    let (_, off) = decode_connection_confirm(pkt)?
+    copy_slice_to_vec(pkt[off..])
+}
+
+/// Reads one X.224 Data TPDU directly from `wire.Transport` and returns its borrowed payload.
+pub fn Protocol.receive_bytes(
+    mut p: Protocol,
+) -> [u8] from { p } needs { wire.Transport } fails { Error } {
+    let pkt = match (try p.tpkt.receive_bytes()) {
+        .Ok(v) => v,
+        .Err(e) => fail .Tpkt(e),
+    }
+    let (_, off) = decode_data_header(pkt)?
+    pkt[off..]
+}
+
+/// Reads one X.224 Data TPDU via `r` and returns its borrowed payload.
+pub fn Protocol.receive_bytes_with_reader(
+    mut p: Protocol,
+    mut r: wire.ByteBufReader,
+) -> [u8] from { p } needs { wire.Transport } fails { Error } {
+    let pkt = match (try p.tpkt.receive_from_reader(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Tpkt(e),
+    }
+    let (_, off) = decode_data_header(pkt)?
+    pkt[off..]
+}
+
+/// Transmits `user_data` wrapped in an X.224 Data TPDU.
+pub fn Protocol.send(
+    mut p: Protocol,
+    user_data: [u8],
+) needs { wire.Transport } fails { Error } {
+    p.send_chunks(b"", user_data)?
+}
+
+/// Transmits an X.224 Data TPDU header followed by `header` and `payload` in one TPKT write.
+pub fn Protocol.send_chunks(
+    mut p: Protocol,
+    header: [u8],
+    payload: [u8],
+) needs { wire.Transport } fails { Error } {
+    if header.len() <= tpkt.MAX_H2_LEN {
+        if (try p.tpkt.send_fixed_headers(DATA_HEADER_BYTES, header, b"", payload)) is .Err(e) {
+            fail .Tpkt(e)
+        }
+        return
+    }
+    if header.len() > tpkt.MAX_PACKET_LEN || payload.len() > tpkt.MAX_PACKET_LEN {
+        fail .Tpkt(tpkt.Error.PacketTooLarge { total: tpkt.MAX_PACKET_LEN + 1 })
+    }
+    let total = tpkt.HEADER_LEN + DATA_HEADER_LEN + header.len() + payload.len()
+    if total > tpkt.MAX_PACKET_LEN {
+        fail .Tpkt(tpkt.Error.PacketTooLarge { total })
+    }
+    p.tpkt.tx_buf.clear()
+    p.tpkt.tx_buf.push_byte(tpkt.VERSION)
+    p.tpkt.tx_buf.push_byte(0)
+    p.tpkt.tx_buf.push_u16_be(total.to_u16())
+    p.tpkt.tx_buf.push_bytes(DATA_HEADER_BYTES)
+    p.tpkt.tx_buf.push_bytes(header)
+    if payload.len() > 0 {
+        p.tpkt.tx_buf.push_bytes(payload)
+    }
+    if (try wire.Transport.send_all(p.tpkt.tx_buf.view_of())) is .Err(e) {
+        fail .Transport(e)
+    }
+}
+
+/// Prepends the 3-byte X.224 Data TPDU header and forwards bounded protocol headers to TPKT.
+pub fn Protocol.send_fixed_headers(
+    mut p: Protocol,
+    mcs_hdr: [u8],
+    extra_hdr: [u8],
+    payload: [u8],
+) needs { wire.Transport } fails { Error } {
+    if mcs_hdr.len() > tpkt.MAX_H2_LEN || extra_hdr.len() > tpkt.MAX_H3_LEN {
+        fail .InvalidHeaderLengths { mcs_len: mcs_hdr.len(), extra_len: extra_hdr.len() }
+    }
+    if (try p.tpkt.send_fixed_headers(DATA_HEADER_BYTES, mcs_hdr, extra_hdr, payload)) is .Err(e) {
+        fail .Tpkt(e)
+    }
+}

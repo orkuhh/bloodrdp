@@ -1,0 +1,28 @@
+namespace codec_rfx
+
+/// Undoes RemoteFX's three-level 2D 5/3 LeGall DWT in place (`MS-RDPRFX 3.1.8.1.7`).
+/// Both `buf` and `tmp` must hold at least `TILE_PIXELS` (4096) elements.
+pub fn inverse_dwt(mut buf: [i16], mut tmp: [i16])
+    requires buf.len() >= TILE_PIXELS && tmp.len() >= TILE_PIXELS
+{
+    idwt_block(mut buf[OFFSET_HL3..TILE_PIXELS], mut tmp[0..TILE_PIXELS], 8)
+    idwt_block(mut buf[OFFSET_HL2..TILE_PIXELS], mut tmp[0..TILE_PIXELS], 16)
+    idwt_block(mut buf[OFFSET_HL1..TILE_PIXELS], mut tmp[0..TILE_PIXELS], 32)
+}
+
+/// Combines four `sw * sw` subbands at `buf` (HL, LH, HH, LL) into one `2*sw * 2*sw` block.
+pub fn idwt_block(mut buf: [i16], mut tmp: [i16], sw: u64) {
+    if sw != 8 && sw != 16 && sw != 32 {
+        return
+    }
+    let tw = sw * 2
+    let n2 = sw * sw
+    let half = sw * tw
+    let tot = tw * tw
+    if buf.len() < tot || tmp.len() < tot {
+        return
+    }
+    idwt_horiz_rows_simd(buf[3 * n2..tot], buf[0..n2], mut tmp[0..half], sw)
+    idwt_horiz_rows_simd(buf[n2..2 * n2], buf[2 * n2..3 * n2], mut tmp[half..tot], sw)
+    idwt_vertical_simd(tmp[0..half], tmp[half..tot], mut buf[0..tot], sw)
+}

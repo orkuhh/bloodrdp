@@ -1,0 +1,285 @@
+namespace codec_rfx
+
+@inline(always)
+priv fn read_u16_le(b: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_le(b, at)
+}
+
+@inline(always)
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(b, at)
+}
+
+/// Decodes a RemoteFX message stream (`MS-RDPRFX 2.2.2`) into a new `Frame`, updating `ctx`.
+pub fn parse_rfx_message(data: [u8], mut ctx: Context) -> Frame fails { Error } {
+    let frame = Frame.new()
+    parse_rfx_message_into(data, mut ctx, mut frame)?
+    frame
+}
+
+/// Decodes a RemoteFX message stream (`MS-RDPRFX 2.2.2`) into `frame`, reusing `ctx` and `frame`
+/// buffers across frames to avoid steady-state heap allocations.
+pub fn parse_rfx_message_into(data: [u8], mut ctx: Context, mut frame: Frame) fails { Error } {
+    frame.frame_idx = 0
+    frame.rects.clear()
+    ctx.jobs.clear()
+
+    let off: u64 = 0
+    while data.len() - off >= 6 {
+        let block_type = read_u16_le(data, off)
+        let block_len = read_u32_le(data, off + 2).to_u64()
+        if block_len < 6 || block_len > data.len() - off {
+            fail .InvalidBlockLength
+        }
+        let body_start = off + 6
+        let body_end = off + block_len
+        off = body_end
+
+        // Blocks from BLOCK_CONTEXT to BLOCK_EXTENSION carry a TS_RFX_CODEC_CHANNELT:
+        // codecId 1, channelId 0xFF for BLOCK_CONTEXT and 0 for the others.
+        if block_type >= BLOCK_CONTEXT && block_type <= BLOCK_EXTENSION {
+            if body_end - body_start < 2 {
+                fail .InvalidBlockLength
+            }
+            let want_channel: u8 = if block_type == BLOCK_CONTEXT { 0xFF } else { 0 }
+            if data[body_start] != 1 || data[body_start + 1] != want_channel {
+                fail .InvalidHeader
+            }
+            body_start += 2
+        }
+
+        let body = data[body_start..body_end]
+        if block_type == BLOCK_SYNC {
+            parse_sync(body)?
+        } else if block_type == BLOCK_CODEC_VERSIONS {
+            parse_codec_versions(body)?
+        } else if block_type == BLOCK_CHANNELS {
+            parse_channels(body, mut ctx)?
+        } else if block_type == BLOCK_CONTEXT {
+            parse_context(body, mut ctx)?
+        } else if block_type == BLOCK_FRAME_BEGIN {
+            if body.len() < 6 {
+                fail .InvalidBlockLength
+            }
+            frame.frame_idx = read_u32_le(body, 0)
+        } else if block_type == BLOCK_REGION {
+            parse_region(body, ctx, mut frame)?
+        } else if block_type == BLOCK_EXTENSION {
+            parse_tileset(data, body_start, body_end, mut ctx)?
+        } else if block_type == BLOCK_FRAME_END {
+            // End of frame marker.
+        }
+        // Unknown block types are skipped by block_len.
+    }
+
+    if ctx.jobs.len() > 0 {
+        decode_tiles_into(data, ctx.jobs, mut ctx, mut frame)?
+    } else {
+        frame.tiles.clear()
+    }
+}
+
+priv fn parse_sync(b: [u8]) fails { Error } {
+    if b.len() < 6 {
+        fail .InvalidBlockLength
+    }
+    if read_u32_le(b, 0) != SYNC_MAGIC {
+        fail .InvalidHeader
+    }
+    if read_u16_le(b, 4) != VERSION_1_0 {
+        fail .InvalidHeader
+    }
+}
+
+priv fn parse_codec_versions(b: [u8]) fails { Error } {
+    if b.len() < 4 {
+        fail .InvalidBlockLength
+    }
+    if b[0] != 1 || b[1] != 1 || read_u16_le(b, 2) != VERSION_1_0 {
+        fail .InvalidHeader
+    }
+}
+
+priv fn parse_channels(b: [u8], mut ctx: Context) fails { Error } {
+    if b.len() < 1 || b[0] < 1 {
+        fail .InvalidHeader
+    }
+    let num_channels = b[0].to_u64()
+    if b.len() < 1 + 5 * num_channels {
+        fail .InvalidBlockLength
+    }
+    let w = read_u16_le(b, 2)
+    let h = read_u16_le(b, 4)
+    if b[1] != 0 {
+        fail .InvalidHeader
+    }
+    let _ = try {
+        wire.validate_framebuffer_dimensions(w.to_u64(), h.to_u64())?
+    } catch {
+        wire.DimensionError { .. } => fail .InvalidDimensions { width: w, height: h },
+    }
+    ctx.width = w
+    ctx.height = h
+}
+
+priv fn parse_context(b: [u8], mut ctx: Context) fails { Error } {
+    if b.len() < 5 {
+        fail .InvalidBlockLength
+    }
+    let props = read_u16_le(b, 3)
+    let ent = (props >> 9) & 0x0F
+    if ent == ENTROPY_RLGR1 {
+        ctx.entropy_mode = RLGR1
+    } else if ent == ENTROPY_RLGR3 {
+        ctx.entropy_mode = RLGR3
+    } else {
+        fail .InvalidHeader
+    }
+}
+
+priv fn parse_region(b: [u8], ctx: Context, mut frame: Frame) fails { Error } {
+    if b.len() < 3 {
+        fail .InvalidBlockLength
+    }
+    let n = read_u16_le(b, 1).to_u64()
+    if n == 0 {
+        if ctx.width != 0 && ctx.height != 0 {
+            frame.rects.push(Rect { x: 0, y: 0, width: ctx.width, height: ctx.height })
+        }
+        return
+    }
+    if n > MAX_RECTS {
+        fail .TooManyRects { count: n }
+    }
+    let rects_b = b[3..]
+    if rects_b.len() < 8 * n + 4 {
+        fail .InvalidBlockLength
+    }
+    for i in 0..n {
+        let off = 8 * i
+        frame.rects.push(Rect {
+            x: read_u16_le(rects_b, off),
+            y: read_u16_le(rects_b, off + 2),
+            width: read_u16_le(rects_b, off + 4),
+            height: read_u16_le(rects_b, off + 6),
+        })
+    }
+    let tail_off = 8 * n
+    if read_u16_le(rects_b, tail_off) == BLOCK_REGION_TYPE && read_u16_le(rects_b, tail_off + 2) != 1 {
+        fail .InvalidHeader
+    }
+}
+
+priv fn parse_tileset(data: [u8], body_start: u64, body_end: u64, mut ctx: Context) fails { Error } {
+    if body_end - body_start < 2 {
+        fail .InvalidBlockLength
+    }
+    if read_u16_le(data, body_start) != BLOCK_TILESET {
+        return
+    }
+    if body_end - body_start < 10 {
+        fail .InvalidBlockLength
+    }
+    let props = read_u16_le(data, body_start + 4)
+    let num_quant = data[body_start + 6].to_u64()
+    let num_tiles = read_u16_le(data, body_start + 8).to_u64()
+    if num_quant < 1 || num_quant > MAX_QUANT_VALUES {
+        fail .InvalidQuantValues
+    }
+    if num_tiles == 0 {
+        return
+    }
+    if num_tiles > MAX_TILES {
+        fail .TooManyTiles { count: num_tiles }
+    }
+    if body_end - body_start < 14 {
+        fail .InvalidBlockLength
+    }
+    let tiles_data_size = read_u32_le(data, body_start + 10).to_u64()
+    let pos = body_start + 14
+
+    let mode = ctx.entropy_mode
+    if mode == 0 {
+        let ent = (props >> 10) & 0x0F
+        if ent == ENTROPY_RLGR1 {
+            mode = RLGR1
+        } else if ent == ENTROPY_RLGR3 {
+            mode = RLGR3
+        } else {
+            fail .NoEntropyMode
+        }
+    }
+
+    let quant_bytes = 5 * num_quant
+    if body_end - pos < quant_bytes {
+        fail .InvalidBlockLength
+    }
+    ctx.quants.clear()
+    for i in 0..num_quant {
+        let q_off = pos + 5 * i
+        ctx.quants.push(parse_quant(data[q_off..q_off + 5])?)
+    }
+    pos += quant_bytes
+
+    if tiles_data_size > body_end - pos {
+        fail .InvalidBlockLength
+    }
+    let tiles_end = pos + tiles_data_size
+
+    if ctx.jobs.len() + num_tiles > MAX_TILES {
+        fail .TooManyTiles { count: ctx.jobs.len() + num_tiles }
+    }
+
+    for _ in 0..num_tiles {
+        if tiles_end - pos < 19 {
+            fail .InvalidBlockLength
+        }
+        let bt = read_u16_le(data, pos)
+        if bt != BLOCK_TILE {
+            fail .InvalidBlockType { block_type: bt }
+        }
+        let tl = read_u32_le(data, pos + 2).to_u64()
+        if tl < 19 || tl > tiles_end - pos {
+            fail .InvalidBlockLength
+        }
+        let qy = data[pos + 6].to_u64()
+        let qcb = data[pos + 7].to_u64()
+        let qcr = data[pos + 8].to_u64()
+        if qy >= num_quant || qcb >= num_quant || qcr >= num_quant {
+            fail .InvalidQuantValues
+        }
+        let tx = read_u16_le(data, pos + 9)
+        let ty = read_u16_le(data, pos + 11)
+        let y_len = read_u16_le(data, pos + 13)
+        let cb_len = read_u16_le(data, pos + 15)
+        let cr_len = read_u16_le(data, pos + 17)
+        let comp_start = pos + 19
+        let avail = tl - 19
+        let y_len_u64 = y_len.to_u64()
+        let cb_len_u64 = cb_len.to_u64()
+        let cr_len_u64 = cr_len.to_u64()
+        if y_len_u64 + cb_len_u64 + cr_len_u64 > avail {
+            fail .InvalidTileData
+        }
+        let cb_start = comp_start + y_len_u64
+        let cr_start = cb_start + cb_len_u64
+        if cr_start > std.u32.MAX.to_u64() {
+            fail .InvalidBlockLength
+        }
+        ctx.jobs.push(TileJob {
+            tx,
+            ty,
+            mode,
+            q_y: ctx.quants[qy],
+            q_cb: ctx.quants[qcb],
+            q_cr: ctx.quants[qcr],
+            y_off: comp_start.to_u32(),
+            y_len,
+            cb_off: cb_start.to_u32(),
+            cb_len,
+            cr_off: cr_start.to_u32(),
+            cr_len,
+        })
+        pos += tl
+    }
+}

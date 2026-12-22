@@ -1,0 +1,424 @@
+namespace rdpegfx
+
+test "next_pdu stream iteration and header validation" {
+    let stream = std.bytes.Bytes.new()
+    append_frame_acknowledge(mut stream, 1, 42, 100)
+    let caps = [
+        CapSet.new(CAP_VERSION_107, CAP_FLAG_THIN_CLIENT | CAP_FLAG_SCALED_MAP_DISABLE),
+        CapSet.new(CAP_VERSION_81, CAP_FLAG_AVC420_ENABLED),
+    ]
+    append_caps_advertise(mut stream, caps)
+
+    let (hdr1, payload1, rest1) = next_pdu(stream)?
+    assert hdr1.cmd_id == CMD_FRAME_ACKNOWLEDGE
+    assert hdr1.pdu_len == 20
+    assert payload1.len() == 12
+    assert std.bytes.load_u32_le(payload1, 4) == 42
+
+    let (hdr2, payload2, rest2) = next_pdu(rest1)?
+    assert hdr2.cmd_id == CMD_CAPS_ADVERTISE
+    assert rest2.len() == 0
+    assert std.bytes.load_u16_le(payload2, 0) == 2
+
+    let short_err: Option<GfxError> = try {
+        let _ = next_pdu(stream.view_of()[0..7])?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert short_err == .Some(.ShortHeader)
+
+    let bad_len: [u8; 8] = [0, 0, 0, 0, 4, 0, 0, 0]
+    let bad_len_err: Option<GfxError> = try {
+        let _ = next_pdu(bad_len)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_len_err == .Some(.InvalidPduLen { len: 4 })
+
+    let trunc_err: Option<GfxError> = try {
+        let _ = next_pdu(stream.view_of()[0..12])?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert trunc_err is .Some(.TruncatedPdu { .. })
+}
+
+test "builders round trip frame ack, caps advertise, cache import reply, and qoe ack" {
+    let ack = build_frame_acknowledge(2, 7, 99)
+    let ack_app = std.bytes.Bytes.new()
+    append_frame_acknowledge(mut ack_app, 2, 7, 99)
+    assert ack.view_of().eq(ack_app.view_of())
+    let (hdr, payload, rest) = next_pdu(ack)?
+    assert rest.len() == 0
+    assert hdr.cmd_id == CMD_FRAME_ACKNOWLEDGE
+    assert std.bytes.load_u32_le(payload, 0) == 2
+    assert std.bytes.load_u32_le(payload, 4) == 7
+    assert std.bytes.load_u32_le(payload, 8) == 99
+
+    let adv = build_caps_advertise([CapSet.new(CAP_VERSION_106, CAP_FLAG_SMALL_CACHE)])
+    let (ahdr, apayload, _) = next_pdu(adv)?
+    assert ahdr.cmd_id == CMD_CAPS_ADVERTISE
+    assert std.bytes.load_u16_le(apayload, 0) == 1
+    assert std.bytes.load_u32_le(apayload, 2) == CAP_VERSION_106
+    assert std.bytes.load_u32_le(apayload, 6) == 4
+    let cs = parse_caps_confirm(apayload[2..apayload.len()])?
+    assert cs.version == CAP_VERSION_106
+    assert cs.flags() == .Some(CAP_FLAG_SMALL_CACHE)
+
+    let reply = build_cache_import_reply([3, 9, 15])
+    let (rhdr, rpayload, _) = next_pdu(reply)?
+    assert rhdr.cmd_id == CMD_CACHE_IMPORT_REPLY
+    assert rpayload.len() == 8
+    assert std.bytes.load_u16_le(rpayload, 0) == 3
+    assert std.bytes.load_u16_le(rpayload, 2) == 3
+    assert std.bytes.load_u16_le(rpayload, 4) == 9
+    assert std.bytes.load_u16_le(rpayload, 6) == 15
+
+    let qoe_in = QoeFrameAcknowledgePdu {
+        frame_id: 11,
+        timestamp: 2222,
+        time_diff_se: 5,
+        time_diff_dr: 9,
+    }
+    let qoe_raw = build_qoe_frame_acknowledge(qoe_in)
+    let (qhdr, qpayload, _) = next_pdu(qoe_raw)?
+    assert qhdr.cmd_id == CMD_QOE_FRAME_ACKNOWLEDGE
+    assert parse_qoe_frame_acknowledge(qpayload)? == qoe_in
+}
+
+test "caps confirm and reset graphics parsers" {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(CAP_VERSION_107)
+    b.push_u32_le(4)
+    b.push_u32_le(CAP_FLAG_AVC_THIN_CLIENT)
+    let cs = parse_caps_confirm(b)?
+    assert cs.version == CAP_VERSION_107
+    assert cs.flags() == .Some(CAP_FLAG_AVC_THIN_CLIENT)
+    assert CapSet { version: CAP_VERSION_8, data: [] }.flags().is_none()
+
+    let short_err: Option<GfxError> = try {
+        let _ = parse_caps_confirm(b.view_of()[0..7])?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert short_err is .Some(.ShortPayload { .. })
+
+    let trunc_err: Option<GfxError> = try {
+        let _ = parse_caps_confirm(b.view_of()[0..10])?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert trunc_err is .Some(.LengthExceedsPayload { .. })
+
+    let rg_buf = std.bytes.Bytes.new()
+    rg_buf.push_u32_le(3840)
+    rg_buf.push_u32_le(1080)
+    rg_buf.push_u32_le(2)
+    rg_buf.push_u32_le(0)
+    rg_buf.push_u32_le(0)
+    rg_buf.push_u32_le(1919)
+    rg_buf.push_u32_le(1079)
+    rg_buf.push_u32_le(1)
+    let neg_left: i32 = -1920
+    let neg_right: i32 = -1
+    rg_buf.push_u32_le(neg_left.to_u32())
+    rg_buf.push_u32_le(0)
+    rg_buf.push_u32_le(neg_right.to_u32())
+    rg_buf.push_u32_le(1079)
+    rg_buf.push_u32_le(0)
+    rg_buf.push_bytes([0u8; 16])
+    let rg = parse_reset_graphics(rg_buf)?
+    assert rg.width == 3840
+    assert rg.height == 1080
+    assert rg.monitors.len() == 2
+    assert rg.monitors[1].left == -1920
+    assert rg.monitors[1].right == -1
+
+    let bad_rg = std.bytes.Bytes.new()
+    bad_rg.push_u32_le(800)
+    bad_rg.push_u32_le(600)
+    bad_rg.push_u32_le(0xFFFFFFFF)
+    let bad_rg_err: Option<GfxError> = try {
+        let _ = parse_reset_graphics(bad_rg)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_rg_err is .Some(.ExcessiveCount { .. })
+}
+
+test "surface, window, and frame pdus" {
+    let cs_raw: [u8; 7] = [1, 0, 0x80, 0x07, 0x38, 0x04, PIXEL_FORMAT_XRGB8888]
+    let cs = parse_create_surface(cs_raw)?
+    assert cs.surface_id == 1
+    assert cs.width == 1920
+    assert cs.height == 1080
+    assert cs.pixel_format == PIXEL_FORMAT_XRGB8888
+
+    let ds = parse_delete_surface([5, 0])?
+    assert ds.surface_id == 5
+
+    let map_raw = std.bytes.Bytes.new()
+    map_raw.push_u16_le(2)
+    map_raw.push_u16_le(0)
+    map_raw.push_u32_le(100)
+    map_raw.push_u32_le(200)
+    let mo = parse_map_surface_to_output(map_raw)?
+    assert mo.surface_id == 2
+    assert mo.output_origin_x == 100
+    assert mo.output_origin_y == 200
+
+    map_raw.push_u32_le(1920)
+    map_raw.push_u32_le(1080)
+    let ms = parse_map_surface_to_scaled_output(map_raw)?
+    assert ms.target_width == 1920
+    assert ms.target_height == 1080
+
+    let win_raw = std.bytes.Bytes.new()
+    win_raw.push_u16_le(4)
+    win_raw.push_u64_le(0x0102030405060708)
+    win_raw.push_u32_le(640)
+    win_raw.push_u32_le(480)
+    let mw = parse_map_surface_to_window(win_raw)?
+    assert mw.surface_id == 4
+    assert mw.window_id == 0x0102030405060708
+    assert mw.mapped_width == 640
+    assert mw.mapped_height == 480
+
+    win_raw.push_u32_le(1280)
+    win_raw.push_u32_le(960)
+    let msw = parse_map_surface_to_scaled_window(win_raw)?
+    assert msw.target_width == 1280
+    assert msw.target_height == 960
+
+    let sf_raw = std.bytes.Bytes.new()
+    sf_raw.push_u32_le(1234)
+    sf_raw.push_u32_le(5678)
+    let sf = parse_start_frame(sf_raw)?
+    assert sf.timestamp == 1234
+    assert sf.frame_id == 5678
+
+    let ef = parse_end_frame(sf_raw.view_range(4, 8))?
+    assert ef.frame_id == 5678
+}
+
+test "blit, cache, and wire-to-surface pdus" {
+    let sf_raw = build_solid_fill(
+        3,
+        Color32 { b: 0x11, g: 0x22, r: 0x33, xa: 0xFF },
+        [Rect { left: 10, top: 20, right: 30, bottom: 40 }],
+    )
+    let (_, sf_payload, _) = next_pdu(sf_raw)?
+    let fill = parse_solid_fill(sf_payload)?
+    assert fill.surface_id == 3
+    assert fill.fill_pixel == Color32 { b: 0x11, g: 0x22, r: 0x33, xa: 0xFF }
+    assert fill.fill_rects.len() == 1
+    assert fill.fill_rects[0] == Rect { left: 10, top: 20, right: 30, bottom: 40 }
+
+    let s2s_raw = build_surface_to_surface(
+        1,
+        2,
+        Rect { left: 0, top: 0, right: 64, bottom: 64 },
+        [Point { x: 128, y: 256 }],
+    )
+    let (_, s2s_payload, _) = next_pdu(s2s_raw)?
+    let s2s = parse_surface_to_surface(s2s_payload)?
+    assert s2s.surface_id_src == 1
+    assert s2s.surface_id_dest == 2
+    assert s2s.dest_pts[0] == Point { x: 128, y: 256 }
+
+    let s2c = std.bytes.Bytes.new()
+    s2c.push_u16_le(4)
+    s2c.push_u64_le(0x0102030405060708)
+    s2c.push_u16_le(7)
+    s2c.push_u16_le(1)
+    s2c.push_u16_le(2)
+    s2c.push_u16_le(3)
+    s2c.push_u16_le(4)
+    let got_s2c = parse_surface_to_cache(s2c)?
+    assert got_s2c.surface_id == 4
+    assert got_s2c.cache_key == 0x0102030405060708
+    assert got_s2c.cache_slot == 7
+
+    let c2s = std.bytes.Bytes.new()
+    c2s.push_u16_le(7)
+    c2s.push_u16_le(4)
+    c2s.push_u16_le(1)
+    c2s.push_u16_le(9)
+    c2s.push_u16_le(10)
+    let got_c2s = parse_cache_to_surface(c2s)?
+    assert got_c2s.cache_slot == 7
+    assert got_c2s.surface_id == 4
+    assert got_c2s.dest_pts[0] == Point { x: 9, y: 10 }
+
+    let offer_raw = build_cache_import_offer([
+        CacheEntryMetadata { cache_key: 0x1122334455667788, bitmap_length: 4096 },
+    ])
+    let (_, offer_payload, _) = next_pdu(offer_raw)?
+    let offer = parse_cache_import_offer(offer_payload)?
+    assert offer.entries.len() == 1
+    assert offer.entries[0].cache_key == 0x1122334455667788
+    assert offer.entries[0].bitmap_length == 4096
+
+    assert parse_evict_cache_entry([7, 0])?.cache_slot == 7
+
+    let dec = std.bytes.Bytes.new()
+    dec.push_u16_le(2)
+    dec.push_u32_le(0xCAFEBABE)
+    let got_dec = parse_delete_encoding_context(dec)?
+    assert got_dec.surface_id == 2
+    assert got_dec.codec_context_id == 0xCAFEBABE
+
+    let bmp: [u8; 5] = [0, 0, 0, 1, 0x67]
+    let w1_raw = build_wire_to_surface_1(
+        1,
+        CODEC_AVC420,
+        PIXEL_FORMAT_XRGB8888,
+        Rect { left: 0, top: 0, right: 100, bottom: 50 },
+        bmp,
+    )
+    let (_, w1_payload, _) = next_pdu(w1_raw)?
+    let got_w1 = parse_wire_to_surface_1(w1_payload)?
+    assert got_w1.codec_id == CODEC_AVC420
+    assert got_w1.bitmap_data.view_of().eq(bmp)
+    let w1_trunc_err: Option<GfxError> = try {
+        let _ = parse_wire_to_surface_1(w1_payload[0..w1_payload.len() - 1])?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert w1_trunc_err is .Some(.LengthExceedsPayload { .. })
+
+    let w2_raw = build_wire_to_surface_2(2, CODEC_PROGRESSIVE, 99, PIXEL_FORMAT_ARGB8888, bmp)
+    let (_, w2_payload, _) = next_pdu(w2_raw)?
+    let got_w2 = parse_wire_to_surface_2(w2_payload)?
+    assert got_w2.codec_context_id == 99
+    assert got_w2.pixel_format == PIXEL_FORMAT_ARGB8888
+    assert got_w2.bitmap_data.view_of().eq(bmp)
+    let w2_trunc_err: Option<GfxError> = try {
+        let _ = parse_wire_to_surface_2(w2_payload[0..w2_payload.len() - 1])?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert w2_trunc_err is .Some(.LengthExceedsPayload { .. })
+}
+
+priv fn build_test_avc420(rects: [Rect], qqs: [QuantQuality], nal: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(rects.len().to_u32())
+    for r in rects {
+        out.push_u16_le(r.left)
+        out.push_u16_le(r.top)
+        out.push_u16_le(r.right)
+        out.push_u16_le(r.bottom)
+    }
+    for qq in qqs {
+        out.push_byte(qq.quant)
+        out.push_byte(qq.quality)
+    }
+    out.push_bytes(nal)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "avc420, avc444, avc444v2 demux and annex-b nal scanner" {
+    let luma_nal: [u8; 8] = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1F]
+    let chroma_nal: [u8; 7] = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84]
+    let luma_raw = build_test_avc420(
+        [
+            Rect { left: 0, top: 0, right: 64, bottom: 64 },
+            Rect { left: 64, top: 0, right: 128, bottom: 64 },
+        ],
+        [
+            QuantQuality { quant: 22, quality: 100 },
+            QuantQuality { quant: 24, quality: 90 },
+        ],
+        luma_nal,
+    )
+    let chroma_raw = build_test_avc420(
+        [Rect { left: 0, top: 0, right: 128, bottom: 64 }],
+        [QuantQuality { quant: 26, quality: 80 }],
+        chroma_nal,
+    )
+
+    let s420 = parse_avc420_bitmap_stream(luma_raw)?
+    assert s420.meta.regions.len() == 2
+    assert s420.meta.regions[1] == Rect { left: 64, top: 0, right: 128, bottom: 64 }
+    assert s420.meta.quant_qualities[0] == QuantQuality { quant: 22, quality: 100 }
+    assert s420.meta.quant_qualities[1] == QuantQuality { quant: 24, quality: 90 }
+    assert s420.bitstream.view_of().eq(luma_nal)
+
+    // LC=0: both luma and chroma.
+    let raw_lc0 = std.bytes.Bytes.new()
+    raw_lc0.push_u32_le(luma_raw.len().to_u32())
+    raw_lc0.push_bytes(luma_raw)
+    raw_lc0.push_bytes(chroma_raw)
+    let got_lc0 = parse_avc444_bitmap_stream(raw_lc0)?
+    assert got_lc0.lc == 0
+    assert got_lc0.luma is .Some(l) && l.bitstream.view_of().eq(luma_nal)
+    assert got_lc0.chroma is .Some(c) && c.bitstream.view_of().eq(chroma_nal)
+    let got_v2 = parse_avc444v2(raw_lc0)?
+    assert got_v2.lc == 0
+
+    // LC=1 with explicit length and cb=0.
+    for cb in [luma_raw.len().to_u32(), 0u32] {
+        let raw = std.bytes.Bytes.new()
+        raw.push_u32_le((1u32 << 30) | cb)
+        raw.push_bytes(luma_raw)
+        let got = parse_avc444_bitmap_stream(raw)?
+        assert got.lc == 1
+        assert got.luma is .Some(l) && l.bitstream.view_of().eq(luma_nal)
+        assert got.chroma.is_none()
+    }
+
+    // LC=2 with explicit length and cb=0.
+    for cb in [chroma_raw.len().to_u32(), 0u32] {
+        let raw = std.bytes.Bytes.new()
+        raw.push_u32_le((2u32 << 30) | cb)
+        raw.push_bytes(chroma_raw)
+        let got = parse_avc444_bitmap_stream(raw)?
+        assert got.lc == 2
+        assert got.luma.is_none()
+        assert got.chroma is .Some(c) && c.bitstream.view_of().eq(chroma_nal)
+    }
+
+    // Reject invalid LC=3 and oversized cb.
+    let bad_lc = std.bytes.Bytes.new()
+    bad_lc.push_u32_le(3u32 << 30)
+    bad_lc.push_bytes(luma_raw)
+    let bad_lc_err: Option<GfxError> = try {
+        let _ = parse_avc444_bitmap_stream(bad_lc)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_lc_err == .Some(.InvalidAvc444Lc { lc: 3 })
+
+    let bad_cb = std.bytes.Bytes.new()
+    bad_cb.push_u32_le(999)
+    bad_cb.push_bytes(luma_raw)
+    let bad_cb_err: Option<GfxError> = try {
+        let _ = parse_avc444_bitmap_stream(bad_cb)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_cb_err is .Some(.LengthExceedsPayload { .. })
+
+    // Annex-B NAL unit scanner with 4-byte and 3-byte start codes.
+    let annex: [u8; 14] = [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0,
+        0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+    ]
+    let nals = find_annex_b_nals(annex)
+    assert nals.len() == 2
+    assert nals[0].nal_type == 7
+    assert nals[0].start == 4 && nals[0].end == 7
+    assert nals[1].nal_type == 8
+    assert nals[1].start == 10 && nals[1].end == 14
+}

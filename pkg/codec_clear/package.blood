@@ -1,0 +1,9 @@
+Package {
+    name: "codec_clear"
+    caps: []
+    deps: [
+        Dep { name: "wire" }
+        Dep { name: "codec" }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,265 @@
+namespace rdp
+
+priv fn decode_ts_req_length(head: [u8; 2], len_bytes: [u8]) -> u64 fails { Error } {
+    if head[0] != 0x30 {
+        fail Error.NlaFailed { msg: "NLA: expected a TSRequest, got ${format_hex_u32(head[0].to_u32())}" }
+    }
+    if (head[1] & 0x80) == 0 {
+        return head[1].to_u64()
+    }
+    let size: u64 = 0
+    for b in len_bytes {
+        size = (size << 8) | b.to_u64()
+    }
+    size
+}
+
+/// Reads one DER SEQUENCE `TSRequest` over `Client`'s unified plain stream, enforcing `max_size`.
+pub fn Client.read_nla_message(mut c: Client, max_size: u64) -> Vec<u8>
+    needs { wire.Transport }
+    fails { Error } {
+    let head: [u8; 2] = [0; 2]
+    c.read_exact_plain_buf(mut head)?
+    if head[0] != 0x30 {
+        fail Error.NlaFailed { msg: "NLA: expected a TSRequest, got ${format_hex_u32(head[0].to_u32())}" }
+    }
+    let len_bytes: Vec<u8> = []
+    if (head[1] & 0x80) != 0 {
+        let n = (head[1] & 0x7F).to_u64()
+        if n == 0 || n > 3 {
+            fail Error.NlaFailed { msg: "NLA: bad TSRequest length" }
+        }
+        let lb = std.bytes.Bytes.with_capacity(n)
+        c.read_exact_plain_into(mut lb, n)?
+        len_bytes = std.bytes.Bytes.into_vec(move lb)
+    }
+    let size = decode_ts_req_length(head, len_bytes)?
+    if size > max_size {
+        fail Error.NlaFailed { msg: "NLA message exceeds max size ($size bytes)" }
+    }
+    let out = std.bytes.Bytes.with_capacity(2 + len_bytes.len() + size)
+    out.push_bytes(head)
+    if len_bytes.len() > 0 {
+        out.push_bytes(len_bytes)
+    }
+    c.read_exact_plain_into(mut out, size)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Pure helper that reads one DER `TSRequest` from a byte slice (for split/bound tests).
+pub fn read_nla_message_from_bytes(src: [u8], max_size: u64) -> (Vec<u8>, u64) fails { Error } {
+    if src.len() < 2 {
+        fail Error.NlaFailed { msg: "NLA: truncated TSRequest header" }
+    }
+    let head: [u8; 2] = [src[0], src[1]]
+    if head[0] != 0x30 {
+        fail Error.NlaFailed { msg: "NLA: expected a TSRequest, got ${format_hex_u32(head[0].to_u32())}" }
+    }
+    let pos: u64 = 2
+    let len_bytes: Vec<u8> = []
+    if (head[1] & 0x80) != 0 {
+        let n = (head[1] & 0x7F).to_u64()
+        if n == 0 || n > 3 {
+            fail Error.NlaFailed { msg: "NLA: bad TSRequest length" }
+        }
+        if src.len() < 2 + n {
+            fail Error.NlaFailed { msg: "NLA: truncated TSRequest length" }
+        }
+        for i in 0..n {
+            len_bytes.push(src[2 + i])
+        }
+        pos = 2 + n
+    }
+    let size = decode_ts_req_length(head, len_bytes)?
+    if size > max_size {
+        fail Error.NlaFailed { msg: "NLA message exceeds max size ($size bytes)" }
+    }
+    if src.len() - pos < size {
+        fail Error.NlaFailed { msg: "NLA: truncated TSRequest body" }
+    }
+    let total = pos + size
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(src[0..total])
+    (std.bytes.Bytes.into_vec(move out), total)
+}
+
+/// Reads and maps a CredSSP `TSRequest` error sent after MCS Connect Initial.
+pub fn Client.read_ts_request_error(mut c: Client) -> Error
+    needs { wire.Transport } {
+    let msg = match (try c.read_nla_message(MAX_NLA_MESSAGE_SIZE)) {
+        .Ok(v) => v
+        .Err(err) => return Error.NlaFailed { msg: "NLA: the server refused the credentials: ${err.message()}" }
+    }
+    let ts = match (try auth.decode_ts_request(msg)) {
+        .Ok(v) => v
+        .Err(_) => return Error.NlaFailed { msg: "NLA: the server refused the credentials" }
+    }
+    if ts.error_code == 0 {
+        return Error.NlaFailed { msg: "NLA: the server refused the credentials" }
+    }
+    nla_error(ts.error_code)
+}
+
+priv fn get_tls_peer_materials(c: Client) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    match c.tls {
+        .Tls(sess) => {
+            let cert_v = sess.peer_cert_der()
+            let pk_v = sess.peer_public_key()
+            let cert_b = std.bytes.Bytes.with_capacity(cert_v.len())
+            if cert_v.len() > 0 { cert_b.push_bytes(cert_v) }
+            let pk_b = std.bytes.Bytes.with_capacity(pk_v.len())
+            if pk_v.len() > 0 { pk_b.push_bytes(pk_v) }
+            (std.bytes.Bytes.into_vec(move cert_b), std.bytes.Bytes.into_vec(move pk_b))
+        }
+        .Plain => fail Error.NlaFailed { msg: "NLA: connection is not TLS" }
+    }
+}
+
+/// Performs Network Level Authentication (CredSSP / NTLMv2) over strict TLS 1.2.
+/// Requires non-empty server `pubKeyAuth` verification before sending encrypted credentials
+/// and rejects CredSSP version downgrades.
+pub fn Client.start_nla(mut c: Client)
+    needs { wire.Transport, wire.CertVerifier, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+    fails { Error } {
+    c.start_tls_for_nla()?
+    let (peer_cert_der, pub_key) = get_tls_peer_materials(c)?
+    c.run_credssp_exchange(peer_cert_der, pub_key)?
+}
+
+/// Runs the CredSSP/NTLMv2 exchange over `Client`'s unified plain stream using the
+/// peer certificate DER (for EPA CBT) and raw `SubjectPublicKey` bytes (for `pubKeyAuth`).
+pub fn Client.run_credssp_exchange(mut c: Client, peer_cert_der: [u8], pub_key: [u8])
+    needs { wire.Transport, std.sys.Clock, std.sys.Random, std.Log }
+    fails { Error } {
+    let (domain, user) = parse_domain_user(c.config.domain, c.config.user)
+    std.Log.debug("NLA: Authenticating user")
+
+    let ntlm = auth.NtlmContext.new(domain, user, c.config.password)
+    defer ntlm.wipe()
+    if !c.config.workstation.is_empty() {
+        ntlm.set_workstation(c.config.workstation)
+    }
+    if c.config.use_channel_binding {
+        if peer_cert_der.len() == 0 {
+            fail Error.NlaFailed { msg: "NLA: channel binding requires a peer certificate" }
+        }
+        let cbt = match (try auth.compute_tls_server_end_point_cbt(peer_cert_der)) {
+            .Ok(v) => v
+            .Err(err) => fail Error.Auth(err)
+        }
+        ntlm.set_channel_bindings(cbt)
+    }
+
+    let client_nonce = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        err => fail Error.NlaFailed { msg: "NLA: failed to generate nonce: ${std.text.show(err)}" }
+    }
+    defer std.mem.volatile_zero(mut client_nonce)
+    if client_nonce.len() != 32 {
+        fail Error.NlaFailed { msg: "NLA: random source returned ${client_nonce.len()} bytes, expected 32" }
+    }
+
+    // Step 1: Send NTLM Negotiate message with client nonce.
+    let nego_msg = ntlm.negotiate_message()
+    let ts_req1 = auth.encode_ts_request_with_nonce([nego_msg], b"", b"", client_nonce)
+    c.write_all_plain(ts_req1)?
+    std.Log.debug("NLA: Sent negotiate message (${ts_req1.len()} bytes)")
+
+    // Step 2: Receive server challenge.
+    let resp1 = c.read_nla_message(MAX_NLA_MESSAGE_SIZE)?
+    std.Log.debug("NLA: Received challenge (${resp1.len()} bytes)")
+    let ts_resp1 = match (try auth.decode_ts_request(resp1)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Auth(err)
+    }
+    std.Log.debug("NLA: Server version=${ts_resp1.version} errorCode=${ts_resp1.error_code}")
+    if ts_resp1.error_code != 0 {
+        fail nla_error(ts_resp1.error_code)
+    }
+    if ts_resp1.version == 0 {
+        fail Error.NlaFailed { msg: "NLA: server returned invalid CredSSP version 0" }
+    }
+    let negotiated_version = ts_resp1.version
+    if negotiated_version < 2 {
+        fail Error.NlaFailed { msg: "NLA: unsupported CredSSP version $negotiated_version" }
+    }
+    let binding_nonce = auth.credssp_binding_nonce(ts_resp1, client_nonce)
+    if ts_resp1.nego_tokens.len() == 0 {
+        fail Error.NlaFailed { msg: "NLA: no challenge token received from server" }
+    }
+
+    // Step 3: Process NTLM challenge and compute Authenticate + encrypted pubKeyAuth.
+    let (auth_msg, ntlm_sec) = match (try ntlm.authenticate_message(ts_resp1.nego_tokens[0])) {
+        .Ok(pair) => pair
+        .Err(err) => fail Error.Auth(err)
+    }
+    defer ntlm_sec.wipe()
+
+    if pub_key.len() == 0 {
+        fail Error.NlaFailed { msg: "NLA: server certificate missing SubjectPublicKey" }
+    }
+    let pub_key_data = if negotiated_version >= 5 {
+        auth.compute_client_pub_key_auth(negotiated_version, pub_key, binding_nonce)
+    } else {
+        copy_slice_vec(pub_key)
+    }
+    let encrypted_pub_key = ntlm_sec.gss_encrypt(pub_key_data)
+    let auth_client_nonce: Vec<u8> = if negotiated_version >= 5 {
+        client_nonce.clone()
+    } else {
+        []
+    }
+    let ts_req2 = auth.encode_ts_request_with_version(
+        negotiated_version,
+        [auth_msg],
+        b"",
+        encrypted_pub_key,
+        auth_client_nonce,
+    )
+    c.write_all_plain(ts_req2)?
+    std.Log.debug("NLA: Sent authenticate message (${ts_req2.len()} bytes)")
+
+    // Step 4: Verify server pubKeyAuth before sending encrypted credentials.
+    let resp2 = c.read_nla_message(MAX_NLA_MESSAGE_SIZE)?
+    let ts_resp2 = match (try auth.decode_ts_request(resp2)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Auth(err)
+    }
+    if (try auth.validate_credssp_version(negotiated_version, ts_resp2.version)) is .Err(err) {
+        fail Error.Auth(err)
+    }
+    if ts_resp2.error_code != 0 {
+        fail nla_error(ts_resp2.error_code)
+    }
+    if ts_resp2.pub_key_auth.len() == 0 {
+        fail Error.NlaFailed { msg: "NLA: the server did not prove its identity (no pubKeyAuth)" }
+    }
+    let decrypted_pka = match (try ntlm_sec.unseal(ts_resp2.pub_key_auth)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Auth(err)
+    }
+    if !auth.verify_server_pub_key_auth(negotiated_version, decrypted_pka, pub_key, binding_nonce) {
+        fail Error.NlaFailed { msg: "NLA: server pubKeyAuth verification failed" }
+    }
+    std.Log.debug("NLA: Server pubKeyAuth verified successfully")
+
+    // Step 5: Send UTF-16LE TSPasswordCreds encrypted under NTLM session security.
+    let (dom_b, user_b, pass_b) = ntlm.credssp_credentials()
+    let creds = auth.encode_credentials(dom_b, user_b, pass_b)
+    let enc_creds = ntlm_sec.gss_encrypt(creds)
+    std.mem.volatile_zero(mut dom_b)
+    std.mem.volatile_zero(mut user_b)
+    std.mem.volatile_zero(mut pass_b)
+    std.mem.volatile_zero(mut creds)
+
+    let ts_req3 = auth.encode_ts_request_with_version(
+        negotiated_version,
+        [],
+        enc_creds,
+        b"",
+        b"",
+    )
+    c.write_all_plain(ts_req3)?
+    std.Log.info("NLA: credentials sent")
+}

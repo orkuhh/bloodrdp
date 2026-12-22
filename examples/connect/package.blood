@@ -1,0 +1,12 @@
+Package {
+    name: "connect"
+    entry: "connect.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    deps: [
+        Dep { name: "wire" }
+        Dep { name: "pdu" }
+        Dep { name: "fastpath" }
+        Dep { name: "tls_rdp", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "rdp", caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

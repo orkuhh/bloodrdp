@@ -1,0 +1,495 @@
+namespace pdu
+
+/// `pduType` field in `TS_SHARECONTROLHEADER` (MS-RDPBCGR 2.2.8.1.1.1.1).
+@derive(Copy, Eq, Show)
+pub enum Type {
+    DemandActive
+    ConfirmActive
+    DeactivateAll
+    Data
+    Unknown(u16)
+}
+
+pub fn Type.to_u16(t: Type) -> u16 {
+    match t {
+        .DemandActive => 0x11,
+        .ConfirmActive => 0x13,
+        .DeactivateAll => 0x16,
+        .Data => 0x17,
+        .Unknown(v) => v,
+    }
+}
+
+pub fn Type.from_u16(v: u16) -> Type {
+    match v {
+        0x11 => .DemandActive,
+        0x13 => .ConfirmActive,
+        0x16 => .DeactivateAll,
+        0x17 => .Data,
+        _ => .Unknown(v),
+    }
+}
+
+pub fn Type.is_demand_active(t: Type) -> bool { t is .DemandActive }
+pub fn Type.is_confirm_active(t: Type) -> bool { t is .ConfirmActive }
+pub fn Type.is_deactivate_all(t: Type) -> bool { t is .DeactivateAll }
+pub fn Type.is_data(t: Type) -> bool { t is .Data }
+
+/// `TS_SHARECONTROLHEADER` (6 bytes, MS-RDPBCGR 2.2.8.1.1.1.1).
+@derive(Copy, Eq, Show)
+pub struct ShareControlHeader {
+    pub total_length: u16 = 0
+    pub pdu_type: Type = .Data
+    pub pdu_source: u16 = 0
+}
+
+pub fn ShareControlHeader.new(pdu_type: Type, pdu_source: u16) -> ShareControlHeader {
+    ShareControlHeader { total_length: 0, pdu_type, pdu_source }
+}
+
+pub fn ShareControlHeader.serialize_into(h: ShareControlHeader, mut out: std.bytes.Bytes) {
+    out.push_u16_le(h.total_length)
+    out.push_u16_le(h.pdu_type.to_u16())
+    out.push_u16_le(h.pdu_source)
+}
+
+pub fn ShareControlHeader.serialize(h: ShareControlHeader) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(6)
+    h.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn ShareControlHeader.deserialize(data: [u8]) -> (ShareControlHeader, u64) fails { Error } {
+    check_remaining(data, 0, 6, "ShareControlHeader")?
+    let h = ShareControlHeader {
+        total_length: std.bytes.load_u16_le(data, 0),
+        pdu_type: Type.from_u16(std.bytes.load_u16_le(data, 2)),
+        pdu_source: std.bytes.load_u16_le(data, 4),
+    }
+    (h, 6)
+}
+
+/// `pduType2` field in `TS_SHAREDATAHEADER` (MS-RDPBCGR 2.2.8.1.1.1.2).
+@derive(Copy, Eq, Show)
+pub enum Type2 {
+    Update
+    Control
+    Pointer
+    Input
+    Synchronize
+    RefreshRect
+    SuppressOutput
+    ShutdownRequest
+    SaveSessionInfo
+    FontList
+    FontMap
+    ErrorInfo
+    Unknown(u8)
+}
+
+pub fn Type2.to_u8(t: Type2) -> u8 {
+    match t {
+        .Update => 0x02,
+        .Control => 0x14,
+        .Pointer => 0x1B,
+        .Input => 0x1C,
+        .Synchronize => 0x1F,
+        .RefreshRect => 0x21,
+        .SuppressOutput => 0x23,
+        .ShutdownRequest => 0x24,
+        .SaveSessionInfo => 0x26,
+        .FontList => 0x27,
+        .FontMap => 0x28,
+        .ErrorInfo => 0x2F,
+        .Unknown(v) => v,
+    }
+}
+
+pub fn Type2.from_u8(v: u8) -> Type2 {
+    match v {
+        0x02 => .Update,
+        0x14 => .Control,
+        0x1B => .Pointer,
+        0x1C => .Input,
+        0x1F => .Synchronize,
+        0x21 => .RefreshRect,
+        0x23 => .SuppressOutput,
+        0x24 => .ShutdownRequest,
+        0x26 => .SaveSessionInfo,
+        0x27 => .FontList,
+        0x28 => .FontMap,
+        0x2F => .ErrorInfo,
+        _ => .Unknown(v),
+    }
+}
+
+pub fn Type2.is_update(t: Type2) -> bool { t is .Update }
+pub fn Type2.is_control(t: Type2) -> bool { t is .Control }
+pub fn Type2.is_pointer(t: Type2) -> bool { t is .Pointer }
+pub fn Type2.is_input(t: Type2) -> bool { t is .Input }
+pub fn Type2.is_synchronize(t: Type2) -> bool { t is .Synchronize }
+pub fn Type2.is_refresh_rect(t: Type2) -> bool { t is .RefreshRect }
+pub fn Type2.is_suppress_output(t: Type2) -> bool { t is .SuppressOutput }
+pub fn Type2.is_shutdown_request(t: Type2) -> bool { t is .ShutdownRequest }
+pub fn Type2.is_save_session_info(t: Type2) -> bool { t is .SaveSessionInfo }
+pub fn Type2.is_font_list(t: Type2) -> bool { t is .FontList }
+pub fn Type2.is_font_map(t: Type2) -> bool { t is .FontMap }
+pub fn Type2.is_error_info(t: Type2) -> bool { t is .ErrorInfo }
+
+/// `TS_SHAREDATAHEADER` (18 bytes, MS-RDPBCGR 2.2.8.1.1.1.2).
+@derive(Copy, Eq, Show)
+pub struct ShareDataHeader {
+    pub share_control_header: ShareControlHeader = ShareControlHeader {}
+    pub share_id: u32 = 0
+    pub stream_id: u8 = 0x01
+    pub uncompressed_length: u16 = 0
+    pub pdu_type2: Type2 = .Synchronize
+    pub compressed_type: u8 = 0
+    pub compressed_length: u16 = 0
+}
+
+pub fn ShareDataHeader.new(share_id: u32, pdu_source: u16, pdu_type: Type, pdu_type2: Type2) -> ShareDataHeader {
+    ShareDataHeader {
+        share_control_header: ShareControlHeader.new(pdu_type, pdu_source),
+        share_id,
+        stream_id: 0x01, // STREAM_LOW
+        uncompressed_length: 0,
+        pdu_type2,
+        compressed_type: 0,
+        compressed_length: 0,
+    }
+}
+
+pub fn ShareDataHeader.serialize_into(h: ShareDataHeader, mut out: std.bytes.Bytes) {
+    h.share_control_header.serialize_into(mut out)
+    out.push_u32_le(h.share_id)
+    out.push_byte(0) // pad1
+    out.push_byte(h.stream_id)
+    out.push_u16_le(h.uncompressed_length)
+    out.push_byte(h.pdu_type2.to_u8())
+    out.push_byte(h.compressed_type)
+    out.push_u16_le(h.compressed_length)
+}
+
+pub fn ShareDataHeader.serialize(h: ShareDataHeader) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(18)
+    h.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn ShareDataHeader.deserialize(data: [u8]) -> (ShareDataHeader, u64) fails { Error } {
+    let (sch, off) = ShareControlHeader.deserialize(data)?
+    if sch.pdu_type.is_deactivate_all() {
+        fail Error.DeactivateAll
+    }
+    check_remaining(data, off, 12, "ShareDataHeader")?
+    let h = ShareDataHeader {
+        share_control_header: sch,
+        share_id: std.bytes.load_u32_le(data, off),
+        // data[off + 4] is pad1
+        stream_id: data[off + 5],
+        uncompressed_length: std.bytes.load_u16_le(data, off + 6),
+        pdu_type2: Type2.from_u8(data[off + 8]),
+        compressed_type: data[off + 9],
+        compressed_length: std.bytes.load_u16_le(data, off + 10),
+    }
+    (h, off + 12)
+}
+
+/// Checked helper matching `rdp/refresh_rect.go`'s `buildShareDataHeaderChecked` + `buildShareControlHeaderChecked`.
+pub fn wrap_share_data_pdu(share_id: u32, pdu_source: u16, pdu_type2: Type2, body: [u8]) -> Vec<u8> fails { Error } {
+    let uncompressed = 4 + body.len()
+    let total = 18 + body.len()
+    if uncompressed > std.u16.MAX.to_u64() || total > std.u16.MAX.to_u64() {
+        fail Error.Overflow { msg: "share data PDU too large: ${body.len()} bytes" }
+    }
+    let hdr = ShareDataHeader {
+        share_control_header: ShareControlHeader {
+            total_length: total.to_u16(),
+            pdu_type: .Data,
+            pdu_source,
+        },
+        share_id,
+        stream_id: 0x01,
+        uncompressed_length: uncompressed.to_u16(),
+        pdu_type2,
+        compressed_type: 0,
+        compressed_length: 0,
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    hdr.serialize_into(mut out)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Exclusive 16-bit rectangle (`TS_RECTANGLE16`).
+@derive(Copy, Eq, Show)
+pub struct Rect16 {
+    pub left: u16 = 0
+    pub top: u16 = 0
+    pub right: u16 = 0
+    pub bottom: u16 = 0
+}
+
+pub fn Rect16.serialize_into(r: Rect16, mut out: std.bytes.Bytes) {
+    out.push_u16_le(r.left)
+    out.push_u16_le(r.top)
+    out.push_u16_le(r.right)
+    out.push_u16_le(r.bottom)
+}
+
+pub fn Rect16.from_dimensions(width: u64, height: u64) -> Rect16 {
+    let right: u16 = if width == 0 {
+        0
+    } else if width - 1 > std.u16.MAX.to_u64() {
+        std.u16.MAX
+    } else {
+        (width - 1).to_u16()
+    }
+    let bottom: u16 = if height == 0 {
+        0
+    } else if height - 1 > std.u16.MAX.to_u64() {
+        std.u16.MAX
+    } else {
+        (height - 1).to_u16()
+    }
+    Rect16 { left: 0, top: 0, right, bottom }
+}
+
+/// Client Refresh Rect PDU (`PDUTYPE2_REFRESH_RECT`, MS-RDPBCGR 2.2.11.2).
+@derive(Eq, Show)
+pub struct RefreshRectPDU {
+    pub rects: Vec<Rect16> = []
+}
+
+pub fn RefreshRectPDU.full_screen(width: u64, height: u64) -> RefreshRectPDU {
+    RefreshRectPDU { rects: [Rect16.from_dimensions(width, height)] }
+}
+
+pub fn RefreshRectPDU.serialize_body(p: RefreshRectPDU) -> Vec<u8> fails { Error } {
+    if p.rects.len() > std.u8.MAX.to_u64() {
+        fail Error.Overflow { msg: "RefreshRectPDU rect count exceeds 255" }
+    }
+    let out = std.bytes.Bytes.with_capacity(4 + p.rects.len() * 8)
+    out.push_byte(p.rects.len().to_u8())
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    for r in p.rects {
+        r.serialize_into(mut out)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn RefreshRectPDU.serialize_pdu(p: RefreshRectPDU, share_id: u32, user_id: u16) -> Vec<u8> fails { Error } {
+    let body = p.serialize_body()?
+    wrap_share_data_pdu(share_id, user_id, .RefreshRect, body)?
+}
+
+/// Client Suppress Output PDU (`PDUTYPE2_SUPPRESS_OUTPUT`, MS-RDPBCGR 2.2.11.3).
+@derive(Copy, Eq, Show)
+pub struct SuppressOutputPDU {
+    pub allow_display_updates: bool = true
+    pub desktop_rect: Rect16 = Rect16 {}
+}
+
+pub fn SuppressOutputPDU.suppress() -> SuppressOutputPDU {
+    SuppressOutputPDU { allow_display_updates: false, desktop_rect: Rect16 {} }
+}
+
+pub fn SuppressOutputPDU.allow(width: u64, height: u64) -> SuppressOutputPDU {
+    SuppressOutputPDU {
+        allow_display_updates: true,
+        desktop_rect: Rect16.from_dimensions(width, height),
+    }
+}
+
+pub fn SuppressOutputPDU.serialize_body(p: SuppressOutputPDU) -> Vec<u8> {
+    if !p.allow_display_updates {
+        let out: Vec<u8> = [0, 0, 0, 0]
+        return out
+    }
+    let out = std.bytes.Bytes.with_capacity(12)
+    out.push_byte(1)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    p.desktop_rect.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn SuppressOutputPDU.serialize_pdu(p: SuppressOutputPDU, share_id: u32, user_id: u16) -> Vec<u8> fails { Error } {
+    let body = p.serialize_body()
+    wrap_share_data_pdu(share_id, user_id, .SuppressOutput, body)?
+}
+
+/// Client Shutdown Request PDU (`PDUTYPE2_SHUTDOWN_REQUEST`, MS-RDPBCGR 2.2.2.2).
+@derive(Copy, Eq, Show)
+pub struct ShutdownRequestPDU {}
+
+pub fn ShutdownRequestPDU.serialize_pdu(_p: ShutdownRequestPDU, share_id: u32, user_id: u16) -> Vec<u8> fails { Error } {
+    wrap_share_data_pdu(share_id, user_id, .ShutdownRequest, b"")?
+}
+
+/// Payload carried inside a `DataPDU`.
+@derive(Copy, Eq, Show)
+pub enum DataPayload {
+    Synchronize(SynchronizePDUData)
+    Control(ControlPDUData)
+    FontList(FontListPDUData)
+    FontMap(FontMapPDUData)
+    ErrorInfo(ErrorInfoPDUData)
+    SaveSessionInfo
+    Update
+    Pointer
+}
+
+/// Share Data PDU (MS-RDPBCGR 2.2.8.1.1.1).
+@derive(Copy, Eq, Show)
+pub struct DataPDU {
+    pub share_data_header: ShareDataHeader = ShareDataHeader {}
+    pub payload: Option<DataPayload> = .None
+}
+
+pub fn DataPDU.serialize(pdu: DataPDU) -> Vec<u8> fails { Error } {
+    let body = std.bytes.Bytes.new()
+    if pdu.payload is .Some(pl) {
+        match pl {
+            .Synchronize(s) => s.serialize_into(mut body),
+            .Control(c) => c.serialize_into(mut body),
+            .FontList(fl) => fl.serialize_into(mut body),
+            .FontMap(_) => (),
+            .ErrorInfo(ei) => ei.serialize_into(mut body),
+            .SaveSessionInfo => (),
+            .Update => (),
+            .Pointer => (),
+        }
+    }
+    wrap_share_data_pdu(
+        pdu.share_data_header.share_id,
+        pdu.share_data_header.share_control_header.pdu_source,
+        pdu.share_data_header.pdu_type2,
+        body.view_of(),
+    )?
+}
+
+pub fn DataPDU.deserialize(data: [u8]) -> (DataPDU, u64) fails { Error } {
+    let (hdr, off) = ShareDataHeader.deserialize(data)?
+    let rest = data[off..]
+    match hdr.pdu_type2 {
+        .Synchronize => {
+            let (s, used) = SynchronizePDUData.deserialize(rest)?
+            (DataPDU { share_data_header: hdr, payload: .Some(.Synchronize(s)) }, off + used)
+        },
+        .Control => {
+            let (c, used) = ControlPDUData.deserialize(rest)?
+            (DataPDU { share_data_header: hdr, payload: .Some(.Control(c)) }, off + used)
+        },
+        .FontMap => {
+            let (fm, used) = FontMapPDUData.deserialize(rest)?
+            (DataPDU { share_data_header: hdr, payload: .Some(.FontMap(fm)) }, off + used)
+        },
+        .ErrorInfo => {
+            let (ei, used) = ErrorInfoPDUData.deserialize(rest)?
+            (DataPDU { share_data_header: hdr, payload: .Some(.ErrorInfo(ei)) }, off + used)
+        },
+        .SaveSessionInfo => {
+            (DataPDU { share_data_header: hdr, payload: .Some(.SaveSessionInfo) }, off)
+        },
+        .Update => {
+            (DataPDU { share_data_header: hdr, payload: .Some(.Update) }, off)
+        },
+        .Pointer => {
+            (DataPDU { share_data_header: hdr, payload: .Some(.Pointer) }, off)
+        },
+        other => {
+            fail Error.Unsupported { msg: "unknown data pdu: ${other.to_u8()}" }
+        },
+    }
+}
+
+// Network auto-detection constants and helpers (MS-RDPBCGR 2.2.14).
+pub const CONNECTION_TYPE_LAN: u8 = 0x06
+pub const CONNECTION_TYPE_AUTODETECT: u8 = 0x07
+
+pub const SEC_AUTODETECT_REQ: u16 = 0x1000
+pub const SEC_AUTODETECT_RSP: u16 = 0x2000
+
+pub const AUTODETECT_TYPE_REQUEST: u8 = 0x00
+pub const AUTODETECT_TYPE_RESPONSE: u8 = 0x01
+
+pub const AUTODETECT_RTT_REQUEST_CONNECT: u16 = 0x1001
+pub const AUTODETECT_RTT_REQUEST: u16 = 0x0001
+pub const AUTODETECT_BW_START_CONNECT: u16 = 0x1014
+pub const AUTODETECT_BW_START_CONNECT_UDP: u16 = 0x0114
+pub const AUTODETECT_BW_START: u16 = 0x0014
+pub const AUTODETECT_BW_PAYLOAD: u16 = 0x0002
+pub const AUTODETECT_BW_STOP_CONNECT: u16 = 0x002B
+pub const AUTODETECT_BW_STOP: u16 = 0x0429
+pub const AUTODETECT_BW_STOP_UDP: u16 = 0x0629
+pub const AUTODETECT_NET_CHAR_RESULT: u16 = 0x0840
+pub const AUTODETECT_NET_CHAR_RESULT_BW: u16 = 0x0880
+pub const AUTODETECT_NET_CHAR_RESULT_ALL: u16 = 0x08C0
+pub const AUTODETECT_RTT_RESPONSE: u16 = 0x0000
+pub const AUTODETECT_BW_RESULTS_CONNECT: u16 = 0x0003
+pub const AUTODETECT_BW_RESULTS_CONTINUOUS: u16 = 0x000B
+
+/// Decoded header of an `AUTODETECT_REQUEST_PDU` (after the 4-byte Basic Security Header).
+@derive(Copy, Eq, Show)
+pub struct AutodetectRequest {
+    pub header_length: u8 = 0
+    pub sequence_number: u16 = 0
+    pub request_type: u16 = 0
+}
+
+/// Reports whether a slow-path I/O-channel PDU begins with a `SEC_AUTODETECT_REQ` header.
+pub fn is_autodetect(data: [u8]) -> bool {
+    data.len() >= 8
+        && (std.bytes.load_u16_le(data, 0) & SEC_AUTODETECT_REQ) != 0
+        && std.bytes.load_u16_le(data, 2) == 0
+        && data[5] == AUTODETECT_TYPE_REQUEST
+}
+
+/// Parses the 6-byte header of an `AUTODETECT_REQUEST_PDU` (after the 4-byte security header).
+pub fn parse_autodetect_request(req: [u8]) -> AutodetectRequest fails { Error } {
+    check_remaining(req, 0, 6, "AutodetectRequest")?
+    AutodetectRequest {
+        header_length: req[0],
+        sequence_number: std.bytes.load_u16_le(req, 2),
+        request_type: std.bytes.load_u16_le(req, 4),
+    }
+}
+
+/// Appends a `SEC_AUTODETECT_RSP` Basic Security Header + `AUTODETECT_RESPONSE_PDU` into `out`.
+pub fn encode_autodetect_response_into(seq: u16, rsp_type: u16, body: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if body.len() > 22 {
+        fail Error.Overflow { msg: "autodetect response body too large: ${body.len()} bytes" }
+    }
+    out.push_u16_le(SEC_AUTODETECT_RSP)
+    out.push_u16_le(0)
+    out.push_byte((6 + body.len()).to_u8())
+    out.push_byte(AUTODETECT_TYPE_RESPONSE)
+    out.push_u16_le(seq)
+    out.push_u16_le(rsp_type)
+    out.push_bytes(body)
+}
+
+/// Encodes a `SEC_AUTODETECT_RSP` message with up to 8 body bytes into a stack array.
+pub fn encode_autodetect_response_fixed(seq: u16, rsp_type: u16, body: [u8]) -> ([u8; 18], u64) fails { Error } {
+    if body.len() > 8 {
+        fail Error.Overflow { msg: "fixed autodetect response body too large: ${body.len()} bytes" }
+    }
+    let buf: [u8; 18] = [0; 18]
+    buf[0] = (SEC_AUTODETECT_RSP & 0xFF).to_u8()
+    buf[1] = ((SEC_AUTODETECT_RSP >> 8) & 0xFF).to_u8()
+    buf[4] = (6 + body.len()).to_u8()
+    buf[5] = AUTODETECT_TYPE_RESPONSE
+    buf[6] = (seq & 0xFF).to_u8()
+    buf[7] = ((seq >> 8) & 0xFF).to_u8()
+    buf[8] = (rsp_type & 0xFF).to_u8()
+    buf[9] = ((rsp_type >> 8) & 0xFF).to_u8()
+    for i in 0..body.len() {
+        buf[10 + i] = body[i]
+    }
+    (buf, 10 + body.len())
+}

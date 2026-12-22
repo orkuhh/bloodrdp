@@ -1,0 +1,118 @@
+namespace rdp
+
+priv layer BenchSinkTransport: wire.Transport {
+    fn recv_upto(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { wire.TransportError } {
+        0
+    }
+    fn send_all(_data: [u8]) fails { wire.TransportError } {}
+    fn close() {}
+}
+
+/// Benchmarks zero-allocation Fast-Path input encoding and send (`scancode` + `mouse` + `send_input_events`).
+pub fn bench_fastpath_input_send(mut b: std.perf.Bencher) -> u64 {
+    let checksum: u64 = 0
+    provide { BenchSinkTransport } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32))
+        defer Client.close(move c)
+        let evs: [u8; 7] = fastpath.encode_mouse_event(fastpath.PTRFLAGS_MOVE, 100, 100)
+        b.set_bytes_per_iter(4 + 9 + 9)
+        let i: u64 = 0
+        while b.step() {
+            if (try c.send_scancode(0x1E, 0)).is_ok() { checksum += 1 }
+            if (try c.send_mouse(fastpath.PTRFLAGS_MOVE, (i & 0x3FF).to_u16(), 200)).is_ok() { checksum += 1 }
+            if (try c.send_input_events(1, evs)).is_ok() { checksum += 1 }
+            i += 1
+        }
+    }
+    checksum
+}
+
+/// Benchmarks static virtual channel chunking and TPKT/X.224/MCS framing for a 16 KiB payload.
+pub fn bench_send_channel_16kb(mut b: std.perf.Bencher) -> u64 {
+    let checksum: u64 = 0
+    let payload = std.bytes.Bytes.with_capacity(16384)
+    for i in 0..16384 {
+        payload.push_byte(((i * 31) & 0xFF).to_u8())
+    }
+    provide { BenchSinkTransport } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32).with_static_channel("cliprdr"))
+        defer Client.close(move c)
+        c.user_id = 1001
+        c.channel_id_map.insert("cliprdr", 1004)
+        c.server_vc_chunk_size = 16256
+        b.set_bytes_per_iter(payload.len())
+        while b.step() {
+            if (try c.send_channel("cliprdr", payload.view_of())).is_ok() {
+                checksum += payload.len()
+            }
+        }
+    }
+    checksum
+}
+
+/// Benchmarks sending a 20-byte EGFX FrameAck PDU over DRDYNVC.
+pub fn bench_send_graphics_frame_ack(mut b: std.perf.Bencher) -> u64 {
+    let checksum: u64 = 0
+    let ack = rdpegfx.build_frame_acknowledge(0, 42, 42)
+    provide { BenchSinkTransport } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32).with_graphics(true))
+        defer Client.close(move c)
+        c.user_id = 1001
+        c.channel_id_map.insert("drdynvc", 1005)
+        c.init_display_control(1005)
+        c.display_control.gfx_channel_id = 5
+        b.set_bytes_per_iter(ack.len())
+        while b.step() {
+            if (try c.send_graphics(ack)).is_ok() {
+                checksum += ack.len()
+            }
+        }
+    }
+    checksum
+}
+
+/// Benchmarks MPPC fast-path update decompression over a 4 KiB literal frame.
+pub fn bench_decompress_fastpath_4kb(mut b: std.perf.Bencher) -> u64 {
+    let checksum: u64 = 0
+    let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32))
+    let pkt = std.bytes.Bytes.with_capacity(4 + 4096)
+    pkt.push_byte(0x0B | 0x80)
+    pkt.push_byte(0x20 | 0x40 | 0x01)
+    pkt.push_u16_le(4096)
+    for i in 0..4096 {
+        pkt.push_byte((i & 0x7F).to_u8())
+    }
+    b.set_bytes_per_iter(4096)
+    while b.step() {
+        match (try c.decompress_fastpath(pkt.view_of())) {
+            .Ok(out) => checksum += out.len()
+            .Err(_) => ()
+        }
+    }
+    Client.abort(move c)
+    checksum
+}
+
+/// Benchmarks ZGFX graphics-pipeline decompression with `recycle_graphics_buf` buffer reuse.
+pub fn bench_graphics_zgfx_recycle(mut b: std.perf.Bencher) -> u64 {
+    let checksum: u64 = 0
+    let msg = std.bytes.Bytes.with_capacity(2 + 4096)
+    msg.push_bytes([0xE0, 0x04])
+    for i in 0..4096 {
+        msg.push_byte(((i * 17) & 0xFF).to_u8())
+    }
+    b.set_bytes_per_iter(4096)
+    provide { std.Log.Null } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32).with_graphics(true))
+        while b.step() {
+            if (try c.handle_graphics_data(msg.view_of())).is_ok() {
+                if c.pop_event() is .Some(.GraphicsData(buf)) {
+                    checksum += buf.len()
+                    c.recycle_graphics_buf(move buf)
+                }
+            }
+        }
+        Client.abort(move c)
+    }
+    checksum
+}

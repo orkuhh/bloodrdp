@@ -1,0 +1,62 @@
+namespace gcc
+
+priv fn build_valid_gcc_response() -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes([0x00, 0x05, 0x00, 20, 124, 0, 1, 0x0E, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00])
+    buf.push_bytes(b"McDn")
+    buf.push_byte(0x00)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+test "conference create request encodes exact T.124 PER framing" {
+    let user_data: [u8; 8] = [0x01, 0x00, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00]
+    let encoded = encode_conference_create_request(user_data)?
+    let expected: [u8; 29] = [
+        0x00,
+        0x05, 0x00, 20, 124, 0, 1,
+        22,
+        0x00,
+        0x08,
+        0x00, 0x10,
+        0x00,
+        0x01,
+        0xC0,
+        0x00, 'D', 'u', 'c', 'a',
+        0x08,
+        0x01, 0x00, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00,
+    ]
+    assert encoded.len() == 29
+    assert encoded.view_of().eq(expected)
+
+    let big = std.bytes.Bytes.zeroed(0x3FFF)
+    assert (try encode_conference_create_request(big)) is .Err(.UserDataTooLarge { length: 0x3FFF })
+}
+
+test "conference create response decode validates OID, H.221 key, and lengths" {
+    let valid = build_valid_gcc_response()
+    let resp = decode_conference_create_response(valid)?
+    assert resp.node_id == 1001
+    assert resp.tag == 0
+    assert resp.connect_data_len == 14
+    assert resp.user_data_offset == valid.len()
+    assert resp.user_data_len == 0
+
+    assert (try decode_conference_create_response(b"")) is .Err(.Encoding(.UnexpectedEof))
+    assert (try decode_conference_create_response([0x00, 0x05])) is .Err(.Encoding(.UnexpectedEof))
+    assert (try decode_conference_create_response([0x00, 0x05, 0xFF, 20, 124, 0, 1])) is .Err(.BadObjectIdentifier)
+
+    // Declared connectDataLen exceeding remaining bytes must fail.
+    let oversized = build_valid_gcc_response()
+    oversized[7] = 0x20
+    assert (try decode_conference_create_response(oversized)) is .Err(.ConnectDataLengthExceeded { declared: 0x20, remaining: 14 })
+
+    // Declared userDataLen exceeding remaining bytes must fail.
+    let oversized_ud = build_valid_gcc_response()
+    oversized_ud[oversized_ud.len() - 1] = 0x10
+    assert (try decode_conference_create_response(oversized_ud)) is .Err(.UserDataLengthExceeded { declared: 0x10, remaining: 0 })
+
+    // Wrong H.221 SC key must fail.
+    let bad_key = build_valid_gcc_response()
+    bad_key[17] = 'X'
+    assert (try decode_conference_create_response(bad_key)) is .Err(.BadH221ScKey)
+}

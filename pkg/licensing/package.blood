@@ -1,0 +1,10 @@
+Package {
+    name: "licensing"
+    caps: [.Fs, .Random]
+    deps: [
+        Dep { name: "wire" }
+        Dep { name: "mcs" }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

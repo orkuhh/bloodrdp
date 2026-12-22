@@ -1,0 +1,97 @@
+namespace auth
+
+pub const READY: bool = true
+
+/// Typed failure returned by NTLMv2, EPA channel binding, RC4, and CredSSP operations.
+@derive(Eq, Show)
+pub enum Error {
+    Truncated { msg: str }
+    InvalidSignature { msg: str }
+    UnexpectedMessageType { got: u32, want: u32 }
+    FieldTooLarge { len: u64 }
+    InvalidKeyLength { len: u64 }
+    UnsupportedSealVersion { version: u32 }
+    SequenceMismatch { got: u32, want: u32 }
+    InvalidChecksum
+    ContextPoisoned
+    RandomFailed { msg: str }
+    InvalidCertificate { msg: str }
+    UnsupportedCertAlgorithm { msg: str }
+    RequestTooLarge { len: u64, max: u64 }
+    MalformedDer { msg: str }
+    VersionDowngrade { negotiated: u32, received: u32 }
+    UnsupportedVersion { version: u32 }
+}
+
+/// Formats an `Error` with a lowercase component prefix (`ntlm: ` or `credssp: `).
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Truncated { msg } => "ntlm: truncated: $msg",
+        .InvalidSignature { msg } => "ntlm: invalid signature: $msg",
+        .UnexpectedMessageType { got, want } => "ntlm: unexpected message type $got, want $want",
+        .FieldTooLarge { len } => "ntlm: authenticate field length $len exceeds uint16 max",
+        .InvalidKeyLength { len } => "ntlm: invalid RC4 key length $len",
+        .UnsupportedSealVersion { version } => "ntlm: unsupported GSS seal version $version",
+        .SequenceMismatch { got, want } => "ntlm: unexpected sequence number $got, want $want",
+        .InvalidChecksum => "ntlm: invalid GSS checksum",
+        .ContextPoisoned => "ntlm: receive security context poisoned after prior error",
+        .RandomFailed { msg } => "ntlm: random failed: $msg",
+        .InvalidCertificate { msg } => "ntlm: parse server certificate: $msg",
+        .UnsupportedCertAlgorithm { msg } => "ntlm: unsupported certificate signature algorithm: $msg",
+        .RequestTooLarge { len, max } => "credssp: TSRequest size $len exceeds max $max",
+        .MalformedDer { msg } => "credssp: $msg",
+        .VersionDowngrade { negotiated, received } => "credssp: version downgrade rejected (negotiated v$negotiated, received v$received)",
+        .UnsupportedVersion { version } => "credssp: server version $version is below minimum supported version 2",
+    }
+}
+
+priv fn read_u16_le(data: [u8], off: u64) -> u16 {
+    data[off].to_u16() | (data[off + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(data: [u8], off: u64) -> u64 {
+    read_u32_le(data, off).to_u64() | (read_u32_le(data, off + 4).to_u64() << 32)
+}
+
+priv fn write_u32_le(mut out: [u8], off: u64, v: u32) {
+    out[off] = (v & 0xFF).to_u8()
+    out[off + 1] = ((v >> 8) & 0xFF).to_u8()
+    out[off + 2] = ((v >> 16) & 0xFF).to_u8()
+    out[off + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+priv fn write_u64_le(mut out: [u8], off: u64, v: u64) {
+    write_u32_le(mut out, off, (v & 0xFFFF_FFFF).to_u32())
+    write_u32_le(mut out, off + 4, (v >> 32).to_u32())
+}
+
+priv fn vec_from_slice(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn copy_slice_16(src: [u8]) -> [u8; 16] requires src.len() >= 16 {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        out[i] = src[i]
+    }
+    out
+}
+
+priv fn copy_slice_8(src: [u8]) -> [u8; 8] requires src.len() >= 8 {
+    let out: [u8; 8] = [0; 8]
+    for i in 0..8 {
+        out[i] = src[i]
+    }
+    out
+}

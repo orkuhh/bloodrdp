@@ -1,0 +1,302 @@
+namespace audio
+
+test "audio format encode, parse, describe, and bounds check" {
+    let f_in = Format {
+        format_tag: FORMAT_GSM610,
+        channels: 1,
+        samples_per_sec: 8000,
+        avg_bytes_per_sec: 1625,
+        block_align: 65,
+        bits_per_sample: 0,
+        extra_data: [0x40, 0x01],
+    }
+    let raw = f_in.encode()
+    assert raw.len() == 20
+    assert std.bytes.load_u16_le(raw, 16) == 2
+
+    let (f_out, consumed) = parse_audio_format(raw)?
+    assert consumed == 20
+    assert f_out == f_in
+    assert f_out.describe().contains("GSM 6.10")
+
+    let bad = std.bytes.Bytes.zeroed(18)
+    bad.put_u16_le(16, 0xFFFF)
+    let bad_err: Option<Error> = try {
+        let _ = parse_audio_format(bad)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_err is .Some(.ExtraDataTooLarge { .. })
+}
+
+test "server and client audio formats validation and round trip" {
+    let short_err: Option<Error> = try {
+        let _ = parse_server_audio_formats([0u8; 19])?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert short_err is .Some(.TooShort { .. })
+
+    let hdr = std.bytes.Bytes.zeroed(20)
+    hdr.put_u16_le(14, 100)
+    let excess_err: Option<Error> = try {
+        let _ = parse_server_audio_formats(hdr)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert excess_err is .Some(.ExcessiveFormatCount { .. })
+
+    let cf = ClientFormatsPdu {
+        flags: TSSNDCAPS_ALIVE | TSSNDCAPS_VOLUME,
+        volume: 0xFFFFFFFF,
+        pitch: 0x00010000,
+        dgram_port: 0,
+        last_block_confirmed: 0,
+        version: 6,
+        pad: 0,
+        formats: [Format {
+            format_tag: FORMAT_PCM,
+            channels: 2,
+            samples_per_sec: 44100,
+            avg_bytes_per_sec: 176400,
+            block_align: 4,
+            bits_per_sample: 16,
+            extra_data: [],
+        }],
+    }
+    let raw = cf.encode()
+    assert std.bytes.load_u16_le(raw, 14) == 1
+    let saf = parse_server_audio_formats(raw)?
+    assert saf.formats.len() == 1
+    assert saf.formats[0].format_tag == FORMAT_PCM
+    assert saf.version == 6
+}
+
+test "wave2 pdu treats bytes 8..12 as timestamp, not payload length" {
+    let short_err: Option<Error> = try {
+        let _ = parse_wave2([0u8; 11])?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert short_err is .Some(.TooShort { .. })
+
+    let buf = std.bytes.Bytes.zeroed(16)
+    let ts: u32 = 0x12345678
+    buf.put_u32_le(8, ts)
+    let payload: [u8; 4] = [0x01, 0x02, 0x03, 0xFF]
+    buf.copy_from_slice(12, payload, 0, 4)
+    let w = parse_wave2(buf)?
+    assert w.header.data_size == ts
+    assert w.data.view_of().eq(payload)
+
+    let empty = std.bytes.Bytes.zeroed(12)
+    empty.put_u32_le(8, ts)
+    let w_empty = parse_wave2(empty)?
+    assert w_empty.data.len() == 0
+}
+
+test "channel defragmenter handles fragmentation, reset, limits, and padding" {
+    let d = ChannelDefragmenter.new()
+
+    // Fragmented valid message.
+    assert d.process(ChannelPduHeader { length: 6, flags: CHANNEL_FLAG_FIRST }, b"abc").is_none()
+    let reasm = d.process(ChannelPduHeader { length: 6, flags: CHANNEL_FLAG_LAST }, b"def")
+    assert reasm is .Some(msg) && msg.view_of().eq(b"abcdef")
+
+    // Complete chunk resets stale partial state.
+    let _ = d.process(ChannelPduHeader { length: 10, flags: CHANNEL_FLAG_FIRST }, b"1234")
+    let ok = d.process(ChannelPduHeader { length: 2, flags: CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST }, b"ok")
+    assert ok is .Some(v) && v.view_of().eq(b"ok")
+    assert d.buffered_len() == 0
+
+    // Exceeding MAX_CHANNEL_MESSAGE_SIZE rejected.
+    let huge_hdr = ChannelPduHeader {
+        length: (MAX_CHANNEL_MESSAGE_SIZE + 1).to_u32(),
+        flags: CHANNEL_FLAG_FIRST,
+    }
+    assert d.process(huge_hdr, b"x").is_none()
+
+    // Exceeding declared totalLen aborts reassembly.
+    let _ = d.process(ChannelPduHeader { length: 4, flags: CHANNEL_FLAG_FIRST }, b"ab")
+    assert d.process(ChannelPduHeader { length: 4, flags: CHANNEL_FLAG_LAST }, b"cde").is_none()
+
+    // Short final chunk dropped.
+    let _ = d.process(ChannelPduHeader { length: 5, flags: CHANNEL_FLAG_FIRST }, b"ab")
+    assert d.process(ChannelPduHeader { length: 5, flags: CHANNEL_FLAG_LAST }, b"cd").is_none()
+
+    // Truncated complete chunk rejected and resets stale partial state.
+    let _ = d.process(ChannelPduHeader { length: 10, flags: CHANNEL_FLAG_FIRST }, b"1234")
+    assert d.process(ChannelPduHeader { length: 10, flags: CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST }, b"short").is_none()
+    assert d.buffered_len() == 0
+    assert !d.is_receiving()
+
+    // Padded complete chunk sliced to declared length.
+    let padded = d.process(
+        ChannelPduHeader { length: 2, flags: CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST },
+        [0x6F, 0x6B, 0xDE, 0xAD],
+    )
+    assert padded is .Some(p) && p.view_of().eq(b"ok")
+
+    // Empty complete chunk succeeds.
+    let empty: [u8; 0] = []
+    let e = d.process(ChannelPduHeader { length: 0, flags: CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST }, empty)
+    assert e is .Some(v) && v.len() == 0
+}
+
+test "apply_pcm_volume bit-exact parity for 16-bit and 8-bit mono/stereo" {
+    let vols: [u16; 7] = [0, 1, 0x1234, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF]
+    let pcm16 = std.bytes.Bytes.with_capacity(65536 * 2)
+    for i in 0..65536 {
+        let s = (i.to_i64() - 32768).to_i16()
+        pcm16.push_u16_le(s.to_u16())
+    }
+    let dst = std.bytes.Bytes.with_capacity(65536 * 2)
+
+    for vol in vols {
+        // Mono 16-bit via apply_pcm_volume_into.
+        let packed = vol.to_u32() | (0x1234u32 << 16)
+        let scaled = apply_pcm_volume_into(mut dst, pcm16, 16, 1, packed)
+        let res = if scaled { dst.view_of() } else { pcm16.view_of() }
+        for i in 0..65536 {
+            let s = (i.to_i64() - 32768).to_i16()
+            let want = ((s.to_i64() * vol.to_i64()) / 0xFFFF).to_i16()
+            let got = std.bytes.load_u16_le(res, i * 2).to_i16()
+            assert got == want
+        }
+
+        // Stereo 16-bit with distinct right gain.
+        let rvol: u16 = 0xFFFF - vol
+        let st = apply_pcm_volume(pcm16, 2, 16, vol, rvol)
+        for i in 0..65536 {
+            let s = (i.to_i64() - 32768).to_i16()
+            let gvol = if (i & 1) == 1 { rvol } else { vol }
+            let want = ((s.to_i64() * gvol.to_i64()) / 0xFFFF).to_i16()
+            let got = std.bytes.load_u16_le(st.view_of(), i * 2).to_i16()
+            assert got == want
+        }
+    }
+
+    let pcm8 = std.bytes.Bytes.with_capacity(256)
+    for i in 0..256 {
+        pcm8.push_byte(i.to_u8())
+    }
+    for vol in vols {
+        let rvol: u16 = 0xFFFF - vol
+        let st8 = apply_pcm_volume(pcm8, 2, 8, vol, rvol)
+        for i in 0..256 {
+            let gvol = if (i & 1) == 1 { rvol } else { vol }
+            let want: u8 = if gvol == 0 {
+                128
+            } else {
+                (((i.to_i64() - 128) * gvol.to_i64()) / 0xFFFF + 128).to_u8()
+            }
+            assert st8[i] == want
+        }
+    }
+}
+
+test "apply_pcm_volume out-of-range args stay safe and do not wrap" {
+    let input: [u8; 4] = [0x00, 0x40, 0x00, 0x40]
+    let bad_bps: [i64; 6] = [0, 24, 32, -16, 65544, 65552]
+    for bps in bad_bps {
+        let out = apply_pcm_volume(input, 2, bps, 0, 0)
+        assert out.view_of().eq(input)
+    }
+    let want_stereo = apply_pcm_volume(input, 2, 16, 0xFFFF, 0x0000)
+    let high_ch: [i64; 3] = [6, 65536, 65537]
+    for ch in high_ch {
+        let got = apply_pcm_volume(input, ch, 16, 0xFFFF, 0x0000)
+        assert got.view_of().eq(want_stereo.view_of())
+    }
+}
+
+test "audio channel state machine handles wave, confirm, formats, training, and volume" {
+    let ch = Channel.new()
+    ch.set_client_formats([Format {
+        format_tag: FORMAT_PCM,
+        channels: 1,
+        samples_per_sec: 44100,
+        avg_bytes_per_sec: 88200,
+        block_align: 2,
+        bits_per_sample: 16,
+        extra_data: [],
+    }])
+
+    let wave_info = build_channel_pdu(
+        MSG_WAVE,
+        [0x34, 0x12, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44],
+    )
+    let s1 = ch.handle_channel_data(wave_info)?
+    assert s1.outgoing.len() == 0
+    assert s1.event is .WaveInfo { timestamp: 0x1234, format_no: 0, block_no: 7 }
+
+    let wave_data = build_channel_data([0, 0, 0, 0, 0x55, 0x66, 0x77, 0x88])
+    let s2 = ch.handle_channel_data(wave_data)?
+    assert s2.event is .WaveData { data, timestamp, block_no, .. }
+        && timestamp == 0x1234
+        && block_no == 7
+        && data.view_of().eq([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
+    assert s2.outgoing.len() == 1
+    let want_confirm: [u8; 16] = [
+        8, 0, 0, 0, 3, 0, 0, 0,
+        MSG_WAVE_CONFIRM, 0, 4, 0,
+        0x34, 0x12, 7, 0,
+    ]
+    assert s2.outgoing[0].view_of().eq(want_confirm)
+
+    // Training confirmation echoes timestamp and pack_size.
+    let tr_pdu = build_channel_pdu(MSG_TRAINING, [0x78, 0x56, 0x10, 0x00, 0xAA, 0xBB])
+    let s3 = ch.handle_channel_data(tr_pdu)?
+    assert s3.event is .Training { timestamp: 0x5678, pack_size: 16 }
+    assert s3.outgoing.len() == 1
+
+    // Volume update.
+    let vol_pdu = build_channel_pdu(MSG_SET_VOLUME, [0x00, 0x80, 0xFF, 0x7F])
+    let s4 = ch.handle_channel_data(vol_pdu)?
+    assert s4.event is .Volume { left: 0x8000, right: 0x7FFF }
+    let (vl, vr) = ch.volume()
+    assert vl == 0x8000 && vr == 0x7FFF
+
+    // Server formats >= v6 produces ClientFormats + QualityMode replies.
+    let fmts_body = ClientFormatsPdu {
+        flags: 0,
+        volume: 0xFFFFFFFF,
+        pitch: 0x00010000,
+        dgram_port: 0,
+        last_block_confirmed: 0,
+        version: 6,
+        pad: 0,
+        formats: [
+            Format {
+                format_tag: FORMAT_MP3,
+                channels: 2,
+                samples_per_sec: 44100,
+                avg_bytes_per_sec: 16000,
+                block_align: 1,
+                bits_per_sample: 0,
+                extra_data: [],
+            },
+            Format {
+                format_tag: FORMAT_PCM,
+                channels: 2,
+                samples_per_sec: 44100,
+                avg_bytes_per_sec: 176400,
+                block_align: 4,
+                bits_per_sample: 16,
+                extra_data: [],
+            },
+        ],
+    }.encode()
+    let ch2 = Channel.new()
+    ch2.set_prefer_pcm(true)
+    let sf = ch2.handle_channel_data(build_channel_pdu(MSG_FORMATS, fmts_body))?
+    assert sf.outgoing.len() == 2
+    assert sf.event is .ServerFormats { version: 6, selected_index, formats }
+        && selected_index == .Some(0)
+        && formats.len() == 1
+        && formats[0].format_tag == FORMAT_PCM
+}

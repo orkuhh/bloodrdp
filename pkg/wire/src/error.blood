@@ -1,0 +1,73 @@
+namespace wire
+
+/// Classifies transport-level I/O failures.
+@derive(Copy, Eq, Show)
+pub enum IoKind {
+    Eof
+    Closed
+    Timeout
+    BrokenPipe
+    Reset
+    Tls
+    Invalid
+    IoFailed
+}
+
+/// Transport failure returned by `Transport` operations and buffered readers.
+@derive(Eq, Show)
+pub struct TransportError {
+    pub kind: IoKind
+    pub msg: str = ""
+}
+
+pub fn TransportError.eof() -> TransportError {
+    TransportError { kind: .Eof, msg: "unexpected EOF" }
+}
+
+pub fn TransportError.closed() -> TransportError {
+    TransportError { kind: .Closed, msg: "transport closed" }
+}
+
+pub fn TransportError.timeout(msg: str) -> TransportError {
+    TransportError { kind: .Timeout, msg: msg.clone() }
+}
+
+pub fn TransportError.invalid(msg: str) -> TransportError {
+    TransportError { kind: .Invalid, msg: msg.clone() }
+}
+
+pub fn TransportError.tls(msg: str) -> TransportError {
+    TransportError { kind: .Tls, msg: msg.clone() }
+}
+
+pub fn TransportError.io_failed(msg: str) -> TransportError {
+    TransportError { kind: .IoFailed, msg: msg.clone() }
+}
+
+/// Failure returned by custom peer certificate verification.
+@derive(Eq, Show)
+pub struct VerifyError {
+    pub msg: str
+}
+
+pub fn VerifyError.new(msg: str) -> VerifyError {
+    VerifyError { msg: msg.clone() }
+}
+
+/// Failure returned when framebuffer dimensions violate safety bounds.
+@derive(Eq, Show)
+pub struct DimensionError {
+    pub width: u64
+    pub height: u64
+    pub msg: str
+}
+
+/// Failure returned when wire framing or security headers are malformed.
+@derive(Eq, Show)
+pub struct FormatError {
+    pub msg: str
+}
+
+pub fn FormatError.new(msg: str) -> FormatError {
+    FormatError { msg: msg.clone() }
+}

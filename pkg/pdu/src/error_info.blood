@@ -1,0 +1,104 @@
+namespace pdu
+
+/// `TS_SET_ERROR_INFO_PDU` payload (MS-RDPBCGR 2.2.5.1.1).
+@derive(Copy, Eq)
+pub struct ErrorInfoPDUData {
+    pub error_info: u32 = 0
+}
+
+pub fn ErrorInfoPDUData.serialize_into(p: ErrorInfoPDUData, mut out: std.bytes.Bytes) {
+    out.push_u32_le(p.error_info)
+}
+
+pub fn ErrorInfoPDUData.serialize(p: ErrorInfoPDUData) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    p.serialize_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn ErrorInfoPDUData.deserialize(data: [u8]) -> (ErrorInfoPDUData, u64) fails { Error } {
+    check_remaining(data, 0, 4, "ErrorInfoPDUData")?
+    (ErrorInfoPDUData { error_info: std.bytes.load_u32_le(data, 0) }, 4)
+}
+
+/// Returns the MS-RDPBCGR 2.2.5.1.1 description for `code`, or `""` when unknown.
+pub fn error_info_description(code: u32) -> str {
+    match code {
+        0x00000000 => "ERRINFO_NONE: no error",
+        0x00000001 => "ERRINFO_RPC_INITIATED_DISCONNECT: disconnection initiated by administrative tool",
+        0x00000002 => "ERRINFO_RPC_INITIATED_LOGOFF: logoff initiated by administrative tool",
+        0x00000003 => "ERRINFO_IDLE_TIMEOUT: idle session limit reached",
+        0x00000004 => "ERRINFO_LOGON_TIMEOUT: active session limit reached",
+        0x00000005 => "ERRINFO_DISCONNECTED_BY_OTHERCONNECTION: replaced by another connection",
+        0x00000006 => "ERRINFO_OUT_OF_MEMORY: server out of memory",
+        0x00000007 => "ERRINFO_SERVER_DENIED_CONNECTION: server denied connection",
+        0x00000009 => "ERRINFO_SERVER_INSUFFICIENT_PRIVILEGES: insufficient privileges",
+        0x0000000A => "ERRINFO_SERVER_FRESH_CREDENTIALS_REQUIRED: fresh credentials required",
+        0x0000000B => "ERRINFO_RPC_INITIATED_DISCONNECT_BYUSER: disconnection initiated by user",
+        0x0000000C => "ERRINFO_LOGOFF_BY_USER: logoff initiated by user",
+        0x0000000F => "ERRINFO_CLOSE_STACK_ON_DRIVER_NOT_READY: display driver not ready",
+        0x00000010 => "ERRINFO_SERVER_DWM_CRASH: server DWM process terminated unexpectedly",
+        0x00000011 => "ERRINFO_CLOSE_STACK_ON_DRIVER_FAILURE: display driver failed to start",
+        0x00000012 => "ERRINFO_CLOSE_STACK_ON_DRIVER_IFACE_FAILURE: display driver interface failure",
+        0x00000017 => "ERRINFO_SERVER_WINLOGON_CRASH: server Winlogon process terminated unexpectedly",
+        0x00000018 => "ERRINFO_SERVER_CSRSS_CRASH: server CSRSS process terminated unexpectedly",
+        0x00000100 => "ERRINFO_LICENSE_INTERNAL: internal licensing error",
+        0x00000101 => "ERRINFO_LICENSE_NO_LICENSE_SERVER: no license server found",
+        0x00000102 => "ERRINFO_LICENSE_NO_LICENSE: no client access licenses available",
+        0x00000103 => "ERRINFO_LICENSE_BAD_CLIENT_MSG: invalid licensing message from client",
+        0x00000104 => "ERRINFO_LICENSE_HWID_DOESNT_MATCH_LICENSE: hardware ID does not match license",
+        0x00000105 => "ERRINFO_LICENSE_BAD_CLIENT_LICENSE: invalid client license format",
+        0x00000106 => "ERRINFO_LICENSE_CANT_FINISH_PROTOCOL: licensing protocol interrupted",
+        0x00000107 => "ERRINFO_LICENSE_CLIENT_ENDED_PROTOCOL: client ended licensing protocol",
+        0x00000108 => "ERRINFO_LICENSE_BAD_CLIENT_ENCRYPTION: invalid client licensing encryption",
+        0x00000109 => "ERRINFO_LICENSE_CANT_UPGRADE_LICENSE: cannot upgrade client license",
+        0x0000010A => "ERRINFO_LICENSE_NO_REMOTE_CONNECTIONS: remote connections not allowed",
+        0x00000400 => "ERRINFO_CB_DESTINATION_NOT_FOUND: connection broker destination not found",
+        0x00000402 => "ERRINFO_CB_LOADING_DESTINATION: connection broker loading destination",
+        0x00000404 => "ERRINFO_CB_REDIRECTING_TO_DESTINATION: connection broker redirection failed",
+        0x00000405 => "ERRINFO_CB_SESSION_ONLINE_VM_WAKE: connection broker VM wake failed",
+        0x00000406 => "ERRINFO_CB_SESSION_ONLINE_VM_BOOT: connection broker VM boot failed",
+        0x00000407 => "ERRINFO_CB_SESSION_ONLINE_VM_NO_DNS: connection broker VM IP lookup failed",
+        0x00000408 => "ERRINFO_CB_DESTINATION_POOL_NOT_FREE: connection broker destination pool not free",
+        0x000010C9 => "ERRINFO_UNKNOWNPDUTYPE2: unknown Share Data Header pduType2",
+        0x000010CA => "ERRINFO_UNKNOWNPDUTYPE: unknown Share Control Header pduType",
+        0x000010CB => "ERRINFO_DATAPDUSEQUENCE: data PDU received out of sequence",
+        0x000010CD => "ERRINFO_CONTROLPDUSEQUENCE: control PDU received out of sequence",
+        0x000010CE => "ERRINFO_INVALIDCONTROLPDUACTION: invalid control PDU action",
+        0x000010CF => "ERRINFO_INVALIDINPUTPDUTYPE: invalid input PDU event type",
+        0x000010D0 => "ERRINFO_INVALIDINPUTPDUMOUSE: invalid mouse input PDU",
+        0x000010D1 => "ERRINFO_INVALIDREFRESHRECTPDU: invalid refresh rect PDU",
+        0x000010D2 => "ERRINFO_CREATEUSERDATAFAILED: server failed to create user data",
+        0x000010D3 => "ERRINFO_CONNECTFAILED: server connection failed",
+        0x000010D4 => "ERRINFO_CONFIRMACTIVEHASWRONGSHAREID: confirm active PDU has wrong share ID",
+        0x000010D5 => "ERRINFO_CONFIRMACTIVEWRONGORIGINATOR: confirm active PDU has wrong originator",
+        0x0000112A => "ERRINFO_VCDECOMPRESSEDREASSEMBLEFAILED: virtual channel decompression reassembly failed",
+        0x0000112B => "ERRINFO_VCDATATOOLONG: virtual channel data exceeds chunk size",
+        0x0000112C => "ERRINFO_BAD_FRAME_ACK_DATA: insufficient frame acknowledge data",
+        0x0000112D => "ERRINFO_GRAPHICSMODENOTSUPPORTED: requested graphics mode not supported",
+        0x0000112E => "ERRINFO_GRAPHICSSUBSYSTEMRESETFAILED: graphics subsystem reset failed",
+        0x0000112F => "ERRINFO_GRAPHICSSUBSYSTEMFAILED: graphics subsystem failed",
+        0x00001192 => "ERRINFO_DECRYPT_FAILED: RDP decryption failed",
+        _ => "",
+    }
+}
+
+/// Formats `p.error_info` as `0x%08x` plus its description when known.
+pub fn ErrorInfoPDUData.message(p: ErrorInfoPDUData) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str("0x")
+    out.push_hex(p.error_info.to_u64(), 8, .Lower)
+    let desc = error_info_description(p.error_info)
+    if desc.len() > 0 {
+        out.push_str(" (")
+        out.push_str(desc)
+        out.push_byte(')')
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+impl std.Show for ErrorInfoPDUData {
+    fn show(p: ErrorInfoPDUData, mut s: str) {
+        s.push(p.message())
+    }
+}

@@ -1,0 +1,93 @@
+namespace wire
+
+test "utf16_le ascii bmp and surrogate pairs" {
+    let enc = encode_utf16_le("A")
+    assert enc.len() == 2
+    assert enc[0] == 0x41 && enc[1] == 0x00
+    assert decode_utf16_le(enc) == "A"
+
+    let s = "Hello, 世界! 🚀"
+    let u16 = encode_utf16_le(s)
+    assert decode_utf16_le(u16) == s
+}
+
+test "security header wrap and unwrap" {
+    let payload: [u8; 3] = [1, 2, 3]
+    let wrapped = wrap_security_flag(0x0040, payload)
+    assert wrapped.len() == 7
+    assert wrapped[0] == 0x40 && wrapped[1] == 0x00 && wrapped[2] == 0x00 && wrapped[3] == 0x00
+    let (flag, off) = unwrap_security_flag(wrapped)?
+    assert flag == 0x0040 && off == 4
+
+    let short_ok = try {
+        let _ = unwrap_security_flag(b"\x01\x02")?
+        false
+    } catch {
+        FormatError { .. } => true
+    }
+    assert short_ok
+}
+
+test "framebuffer dimension validation bounds" {
+    assert validate_framebuffer_dimensions(1, 1)? == 4
+    assert validate_framebuffer_dimensions(1920, 1080)? == 1920 * 1080 * 4
+    assert validate_framebuffer_dimensions(8192, 8192)? == MAX_FRAMEBUFFER_BYTES
+
+    let zero_w = try { let _ = validate_framebuffer_dimensions(0, 100)?; false } catch { DimensionError { .. } => true }
+    let zero_h = try { let _ = validate_framebuffer_dimensions(100, 0)?; false } catch { DimensionError { .. } => true }
+    let too_w = try { let _ = validate_framebuffer_dimensions(8193, 1)?; false } catch { DimensionError { .. } => true }
+    let too_h = try { let _ = validate_framebuffer_dimensions(1, 8193)?; false } catch { DimensionError { .. } => true }
+    let huge = try { let _ = validate_framebuffer_dimensions(std.u64.MAX, std.u64.MAX)?; false } catch { DimensionError { .. } => true }
+    assert zero_w && zero_h && too_w && too_h && huge
+}
+
+test "mem pipe fragmented reads and writes" {
+    let pipe = Shared.new_mutex(MemPipe.from_rx(b"hello world"))
+    defer Shared.release_mutex(move pipe)
+    Shared.with_mutex(pipe) { mut p => p.max_chunk = 3 }
+
+    provide { Transport.Memory(pipe.share()) } {
+        let r = ByteBufReader.new()
+        assert r.peek_byte()? == 'h'
+        assert r.read_u8()? == 'h'
+        let out = std.bytes.Bytes.new()
+        r.read_exact_into(mut out, 10)?
+        assert out.to_str()? == "ello world"
+        assert r.total_bytes_in() == 11
+
+        Transport.send_all(b"reply")?
+        Transport.close()
+        let closed_err = try {
+            Transport.send_all(b"again")?
+            false
+        } catch {
+            TransportError { kind, .. } => kind == .Closed
+        }
+        assert closed_err
+    }
+
+    let sent = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+    assert sent.len() == 5 && sent[0] == 'r' && sent[4] == 'y'
+}
+
+test "cert verifier defaults" {
+    provide { CertVerifier.RejectAll } {
+        let rejected = try {
+            CertVerifier.verify(b"\x30\x00", [], "host")?
+            false
+        } catch {
+            VerifyError { .. } => true
+        }
+        assert rejected
+    }
+    provide { CertVerifier.AllowAll } {
+        CertVerifier.verify(b"\x30\x00", [], "host")?
+        let empty_rejected = try {
+            CertVerifier.verify(b"", [], "host")?
+            false
+        } catch {
+            VerifyError { .. } => true
+        }
+        assert empty_rejected
+    }
+}

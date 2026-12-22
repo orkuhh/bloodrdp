@@ -1,0 +1,697 @@
+namespace rdp
+
+/// Transport encryption state held by `Client`.
+/// Structurally linear when upgraded to `Tls` because `tls_rdp.TlsSession` holds `Option<tls.Session>`.
+pub enum SessionSlot {
+    Plain
+    Tls(tls_rdp.TlsSession)
+}
+
+/// Reassembly state for one registered static virtual channel.
+pub struct StaticChannelState {
+    pub name: str
+    pub buf: std.bytes.Bytes
+    pub total: u64 = 0
+    pub active: bool = false
+}
+
+priv struct PartialDynamicMessage {
+    priv buf: std.bytes.Bytes
+    priv total: u64
+}
+
+/// State for DRDYNVC dynamic virtual channels (MS-RDPEDISP, MS-RDPEGFX, and custom channels).
+pub struct DisplayControlState {
+    pub enabled: bool = false
+    pub drdynvc_channel_id: u16 = 0
+    pub disp_channel_id: u32 = 0
+    pub caps: Option<rdpedisp.CapsPdu> = .None
+    pub ready: bool = false
+    pub pending_width: u32 = 0
+    pub pending_height: u32 = 0
+    pub has_pending: bool = false
+    pub gfx_channel_id: u32 = 0
+    pub gfx_opened_once: bool = false
+    pub gfx_reasm: std.bytes.Bytes
+    pub gfx_total: u64 = 0
+    pub gfx_active: bool = false
+    pub custom_registered: Set<str>
+    pub custom_by_id: Map<u32, str>
+    pub custom_by_name: Map<str, u32>
+    priv partial: Map<u32, PartialDynamicMessage>
+}
+
+pub fn DisplayControlState.new() -> DisplayControlState {
+    DisplayControlState {
+        gfx_reasm: std.bytes.Bytes.new(),
+        custom_registered: Set.new(),
+        custom_by_id: Map.new(),
+        custom_by_name: Map.new(),
+        partial: Map.new(),
+    }
+}
+
+/// State for the MS-RDPEGFX graphics pipeline and its ZGFX decompression history.
+pub struct GraphicsState {
+    pub enabled: bool = false
+    pub zgfx: codec_zgfx.Decompressor
+    pub out_buf: std.bytes.Bytes
+    pub buf_pool: Vec<Vec<u8>>
+}
+
+@derive(Copy)
+priv struct AutodetectState {
+    priv active: bool = false
+    priv start_ns: u64 = 0
+    priv start_bytes: u64 = 0
+    priv payload_bytes: u64 = 0
+}
+
+/// RDP client owning session state, compression histories, virtual channels, and optional TLS state.
+/// Structurally linear via `tls: SessionSlot`; consume with `defer Client.close(move client)`
+/// (or `Client.abort(move client)` when no transport I/O is desired).
+pub struct Client {
+    pub config: ClientConfig
+    pub dial_addr: str
+    pub dial_host: str
+    pub init_err: Option<Error> = .None
+    pub closed: bool = false
+    pub connect_started: bool = false
+    pub tls: SessionSlot = .Plain
+
+    // Unified plaintext stream coalescing buffer & wire byte counter.
+    pub rx_plain: std.bytes.Bytes
+    pub rx_pos: u64 = 0
+    pub bytes_in: u64 = 0
+    pub tx_buf: std.bytes.Bytes
+    pub pkt_buf: std.bytes.Bytes
+    pub recv_buf: std.bytes.Bytes
+
+    // Negotiated session properties.
+    pub desktop_width: u16 = 0
+    pub desktop_height: u16 = 0
+    pub color_depth: u64 = 32
+    pub selected_protocol: pdu.NegotiationProtocol = pdu.NegotiationProtocol.ssl()
+    pub server_negotiation_flags: pdu.NegotiationResponseFlag = pdu.NegotiationResponseFlag { bits: 0 }
+    pub server_capability_sets: Vec<pdu.CapabilitySet> = []
+    pub channels: Vec<str> = []
+    pub channel_id_map: Map<str, u16>
+    pub skip_channel_join: bool = false
+    pub share_id: u32 = 0
+    pub user_id: u16 = 0
+    pub last_error_info_code: u32 = 0
+    pub rtt_ns: u64 = 0
+    pub pdus_read: u64 = 0
+    pub server_vc_chunk_size: u64 = CHANNEL_CHUNK_LENGTH
+
+    // Auto-detect network metrics.
+    priv ad: AutodetectState
+    pub metrics: NetMetrics = NetMetrics {}
+
+    // Separate MPPC histories: `bulk` for fast-path + slow-path updates, `channel_bulk` for static VCs.
+    pub bulk: mppc.Decompressor
+    pub channel_bulk: mppc.Decompressor
+    pub fp_out_buf: std.bytes.Bytes
+    pub slow_out_buf: std.bytes.Bytes
+    pub slow_fp_buf: std.bytes.Bytes
+
+    // Static virtual channels, RDPSND audio, DRDYNVC display control, and EGFX graphics.
+    pub static_channels: Map<str, StaticChannelState>
+    pub static_by_id: Map<u16, str>
+    pub rdpsnd_ch: u16 = 0
+    pub audio: Option<audio.Channel> = .None
+    pub display_control: DisplayControlState
+    pub graphics: Option<GraphicsState> = .None
+
+    // Closure-free FIFO event queue (`events_pos` avoids O(n) front shifts).
+    pub events: Vec<Event> = []
+    pub events_pos: u64 = 0
+}
+
+priv fn add_unique_channel(mut list: Vec<str>, name: str) {
+    for existing in list {
+        if existing == name {
+            return
+        }
+    }
+    list.push(name.clone())
+}
+
+/// Creates a new `Client` from `config` without dialing or performing network I/O.
+/// Configuration validation errors are stored and surfaced by `Client.connect`.
+pub fn Client.new(move config: ClientConfig) -> Client {
+    let init_err: Option<Error> = .None
+    let dial_addr = ""
+    let dial_host = ""
+    if config.addr.trim().is_empty() {
+        init_err = .Some(Error.InvalidConfig { msg: "rdp: empty server address" })
+    } else {
+        let (a, h) = normalize_rdp_addr(config.addr)
+        dial_addr = a
+        dial_host = h
+    }
+
+    let desktop_width: u16 = 0
+    let desktop_height: u16 = 0
+    match (try validate_framebuffer_dimensions(config.width, config.height)) {
+        .Ok(_) => {
+            desktop_width = config.width.to_u16()
+            desktop_height = config.height.to_u16()
+        }
+        .Err(err) => {
+            if init_err.is_none() {
+                init_err = .Some(Error.InvalidDimensions(err))
+            }
+        }
+    }
+
+    let channels: Vec<str> = []
+    let static_channels: Map<str, StaticChannelState> = Map.new()
+    for ch in config.static_channels {
+        add_unique_channel(mut channels, ch)
+        static_channels.insert(ch.clone(), StaticChannelState {
+            name: ch.clone(),
+            buf: std.bytes.Bytes.new(),
+        })
+    }
+
+    let dc = DisplayControlState.new()
+    for dyn_name in config.dynamic_channels {
+        if dyn_name.is_empty() {
+            if init_err.is_none() {
+                init_err = .Some(Error.InvalidConfig { msg: "dynamic channel name must not be empty" })
+            }
+        } else if dyn_name == rdpedisp.CHANNEL_NAME || dyn_name == GRAPHICS_CHANNEL_NAME {
+            if init_err.is_none() {
+                init_err = .Some(Error.InvalidConfig { msg: "dynamic channel '$dyn_name' is reserved" })
+            }
+        } else {
+            let _ = dc.custom_registered.insert(dyn_name.clone())
+        }
+    }
+
+    if config.enable_display_control || config.enable_graphics || config.dynamic_channels.len() > 0 {
+        dc.enabled = true
+        add_unique_channel(mut channels, drdynvc.CHANNEL_NAME)
+        if !static_channels.contains(drdynvc.CHANNEL_NAME) {
+            static_channels.insert(drdynvc.CHANNEL_NAME.clone(), StaticChannelState {
+                name: drdynvc.CHANNEL_NAME.clone(),
+                buf: std.bytes.Bytes.new(),
+            })
+        }
+    }
+
+    let audio_slot: Option<audio.Channel> = if config.enable_audio {
+        add_unique_channel(mut channels, audio.CHANNEL_RDPSND)
+        let ch = audio.Channel.new()
+        ch.set_prefer_pcm(config.audio_prefer_pcm)
+        ch.set_enabled(true)
+        .Some(ch)
+    } else {
+        .None
+    }
+
+    let graphics_slot: Option<GraphicsState> = if config.enable_graphics {
+        .Some(GraphicsState {
+            enabled: true,
+            zgfx: codec_zgfx.Decompressor.new(),
+            out_buf: std.bytes.Bytes.new(),
+            buf_pool: [],
+        })
+    } else {
+        .None
+    }
+
+    let selected_protocol = if config.use_nla {
+        pdu.NegotiationProtocol.hybrid()
+    } else {
+        pdu.NegotiationProtocol.ssl()
+    }
+    let color_depth = config.color_depth
+
+    Client {
+        config,
+        dial_addr,
+        dial_host,
+        init_err,
+        rx_plain: std.bytes.Bytes.with_capacity(READ_BUFFER_SIZE),
+        tx_buf: std.bytes.Bytes.with_capacity(256),
+        pkt_buf: std.bytes.Bytes.with_capacity(1024),
+        recv_buf: std.bytes.Bytes.with_capacity(READ_BUFFER_SIZE),
+        desktop_width,
+        desktop_height,
+        color_depth,
+        selected_protocol,
+        channels,
+        channel_id_map: Map.new(),
+        ad: AutodetectState {},
+        bulk: mppc.Decompressor.new(),
+        channel_bulk: mppc.Decompressor.new(),
+        fp_out_buf: std.bytes.Bytes.new(),
+        slow_out_buf: std.bytes.Bytes.new(),
+        slow_fp_buf: std.bytes.Bytes.new(),
+        static_channels,
+        static_by_id: Map.new(),
+        audio: audio_slot,
+        display_control: dc,
+        graphics: graphics_slot,
+    }
+}
+
+/// Returns the negotiated remote desktop dimensions `(width, height)`.
+pub fn Client.desktop_size(c: Client) -> (u16, u16) {
+    (c.desktop_width, c.desktop_height)
+}
+
+/// Returns the last `ERRINFO_*` code reported by the server (`0` if none).
+pub fn Client.last_error_info(c: Client) -> u32 {
+    c.last_error_info_code
+}
+
+/// Returns the latest auto-detected network characteristics reported by the server.
+pub fn Client.net_metrics(c: Client) -> NetMetrics {
+    c.metrics
+}
+
+/// Reports whether this client has been closed.
+pub fn Client.is_closed(c: Client) -> bool {
+    c.closed
+}
+
+/// Returns the effective static virtual channel chunk size clamped to `1600..=MAX_VC_CHUNK_SIZE`.
+pub fn Client.vc_chunk_size(c: Client) -> u64 {
+    if c.server_vc_chunk_size < CHANNEL_CHUNK_LENGTH {
+        CHANNEL_CHUNK_LENGTH
+    } else if c.server_vc_chunk_size > pdu.MAX_VC_CHUNK_SIZE.to_u64() {
+        pdu.MAX_VC_CHUNK_SIZE.to_u64()
+    } else {
+        c.server_vc_chunk_size
+    }
+}
+
+/// Returns the currently selected RDPSND audio format, if audio is enabled and negotiated.
+pub fn Client.audio_selected_format(c: Client) -> Option<audio.Format> {
+    if c.audio is .Some(ch) { ch.selected_format() } else { .None }
+}
+
+/// Returns the current RDPSND `(left, right)` volume gain (`0x0000..=0xFFFF`).
+pub fn Client.audio_volume(c: Client) -> (u16, u16) {
+    if c.audio is .Some(ch) { ch.volume() } else { (0xFFFF, 0xFFFF) }
+}
+
+/// Reports whether RDPSND audio redirection is currently enabled.
+pub fn Client.audio_enabled(c: Client) -> bool {
+    if c.audio is .Some(ch) { ch.is_enabled() } else { false }
+}
+
+/// Sets whether RDPSND prefers PCM-only formats over compressed AAC/MP3.
+pub fn Client.set_audio_prefer_pcm(mut c: Client, prefer: bool) {
+    let slot = std.mem.replace(mut c.audio, .None)
+    if move slot is .Some(ch) {
+        ch.set_prefer_pcm(prefer)
+        c.audio = .Some(ch)
+    }
+}
+
+/// Enables or disables the RDPSND audio handler.
+pub fn Client.set_audio_enabled(mut c: Client, enabled: bool) {
+    let slot = std.mem.replace(mut c.audio, .None)
+    if move slot is .Some(ch) {
+        ch.set_enabled(enabled)
+        c.audio = .Some(ch)
+    }
+}
+
+/// Reports whether MS-RDPEDISP display control has received server capabilities and is ready.
+pub fn Client.display_control_ready(c: Client) -> bool {
+    c.display_control.ready
+}
+
+/// Returns the active EGFX dynamic channel ID (`0` when closed).
+pub fn Client.graphics_channel_id(c: Client) -> u32 {
+    c.display_control.gfx_channel_id
+}
+
+/// Enqueues a typed event for retrieval via `pop_event`, `drain_events`, or `next_event`.
+priv fn push_event(mut c: Client, move ev: Event) {
+    c.events.push(ev)
+}
+
+/// Pops the next queued event in FIFO order without shifting the queue buffer.
+pub fn Client.pop_event(mut c: Client) -> Option<Event> {
+    if c.events_pos >= c.events.len() {
+        return .None
+    }
+    let ev = std.mem.replace(mut c.events[c.events_pos], .GraphicsOpened)
+    c.events_pos += 1
+    if c.events_pos >= c.events.len() {
+        c.events.clear()
+        c.events_pos = 0
+    }
+    .Some(ev)
+}
+
+/// Returns and clears all queued events in FIFO order.
+pub fn Client.drain_events(mut c: Client) -> Vec<Event> {
+    if c.events_pos >= c.events.len() {
+        return []
+    }
+    let out: Vec<Event> = []
+    while c.pop_event() is .Some(ev) {
+        out.push(ev)
+    }
+    out
+}
+
+/// Idempotently closes TLS (best-effort `close_notify`), wipes client password/TX buffers,
+/// and closes the underlying transport.
+pub fn Client.close_in_place(mut c: Client) needs { wire.Transport } {
+    std.text.zeroize(mut c.config.password)
+    c.pkt_buf.zeroize()
+    c.tx_buf.zeroize()
+    if c.closed {
+        let slot = std.mem.replace(mut c.tls, .Plain)
+        match move slot {
+            .Tls(sess) => sess.abort()
+            .Plain => ()
+        }
+        return
+    }
+    c.closed = true
+    let slot = std.mem.replace(mut c.tls, .Plain)
+    match move slot {
+        .Tls(sess) => sess.close_notify()
+        .Plain => ()
+    }
+    wire.Transport.close()
+}
+
+/// Sends a best-effort MS-RDPBCGR `ShutdownRequestPDU` when a session is active, then closes.
+pub fn Client.disconnect(mut c: Client) needs { wire.Transport } fails { Error } {
+    let send_err: Option<Error> = .None
+    if !c.closed && c.user_id != 0 && c.share_id != 0 {
+        if c.channel_id_map.get_cloned("global") is .Some(global_ch) && global_ch != 0 {
+            match (try pdu.ShutdownRequestPDU {}.serialize_pdu(c.share_id, c.user_id)) {
+                .Ok(pkt) => {
+                    if (try c.send_mcs(global_ch, pkt)) is .Err(err) {
+                        send_err = .Some(err)
+                    }
+                }
+                .Err(err) => {
+                    send_err = .Some(Error.Pdu(err))
+                }
+            }
+        }
+    }
+    c.close_in_place()
+    if move send_err is .Some(err) {
+        fail err
+    }
+}
+
+/// Consumes `client`, wipes client password/TX buffers, sends a best-effort TLS `close_notify`,
+/// and closes the transport if open.
+pub fn Client.close(move client: Client) needs { wire.Transport } {
+    let Client { config, tls, pkt_buf, tx_buf, closed, .. } = client
+    std.text.zeroize(mut config.password)
+    pkt_buf.zeroize()
+    tx_buf.zeroize()
+    match move tls {
+        .Tls(sess) => sess.close_notify()
+        .Plain => ()
+    }
+    if !closed {
+        wire.Transport.close()
+    }
+}
+
+/// Consumes `client` and wipes password, TX buffers, and TLS key material without transport I/O.
+pub fn Client.abort(move client: Client) {
+    let Client { config, tls, pkt_buf, tx_buf, .. } = client
+    std.text.zeroize(mut config.password)
+    pkt_buf.zeroize()
+    tx_buf.zeroize()
+    match move tls {
+        .Tls(sess) => sess.abort()
+        .Plain => ()
+    }
+}
+
+// Unified plaintext stream I/O routed transparently through `wire.Transport` or `tls_rdp.TlsSession`.
+
+pub fn Client.bytes_consumed(c: Client) -> u64 {
+    let buffered = c.rx_plain.len() - c.rx_pos
+    if buffered >= c.bytes_in { 0 } else { c.bytes_in - buffered }
+}
+
+priv fn Client.ensure_plain(mut c: Client, need: u64) needs { wire.Transport } fails { Error } {
+    if c.closed {
+        fail Error.Closed
+    }
+    if c.rx_plain.len() - c.rx_pos >= need {
+        return
+    }
+    if c.rx_pos > 0 {
+        if c.rx_pos >= c.rx_plain.len() {
+            c.rx_plain.clear()
+            c.rx_pos = 0
+        } else {
+            c.rx_plain.consume(c.rx_pos)
+            c.rx_pos = 0
+        }
+    }
+    while c.rx_plain.len() < need {
+        let missing = need - c.rx_plain.len()
+        let ask = if missing > READ_BUFFER_SIZE { missing } else { READ_BUFFER_SIZE }
+        let slot = std.mem.replace(mut c.tls, .Plain)
+        let n = match move slot {
+            .Plain => {
+                match (try wire.Transport.recv_upto(mut c.rx_plain, ask)) {
+                    .Ok(got) => got
+                    .Err(err) => fail Error.Transport(err)
+                }
+            }
+            .Tls(sess) => {
+                let res = try sess.recv_upto(mut c.rx_plain, ask)
+                let prev = std.mem.replace(mut c.tls, .Tls(sess))
+                match move prev {
+                    .Tls(old) => old.abort()
+                    .Plain => ()
+                }
+                match res {
+                    .Ok(got) => got
+                    .Err(err) => fail Error.Tls(err)
+                }
+            }
+        }
+        if n == 0 {
+            fail Error.Transport(wire.TransportError.eof())
+        }
+        c.bytes_in += n
+    }
+}
+
+pub fn Client.peek_byte_plain(mut c: Client) -> u8 needs { wire.Transport } fails { Error } {
+    c.ensure_plain(1)?
+    c.rx_plain.byte(c.rx_pos)
+}
+
+pub fn Client.read_exact_plain_into(mut c: Client, mut dst: std.bytes.Bytes, n: u64)
+    needs { wire.Transport }
+    fails { Error } {
+    if n == 0 { return }
+    c.ensure_plain(n)?
+    dst.push_bytes(c.rx_plain.view_range(c.rx_pos, c.rx_pos + n))
+    c.rx_pos += n
+    if c.rx_pos >= c.rx_plain.len() {
+        c.rx_plain.clear()
+        c.rx_pos = 0
+    }
+}
+
+pub fn Client.read_exact_plain_buf(mut c: Client, mut dst: [u8])
+    needs { wire.Transport }
+    fails { Error } {
+    let n = dst.len()
+    if n == 0 { return }
+    c.ensure_plain(n)?
+    let _ = std.slice.copy_bytes(mut dst, c.rx_plain.view_range(c.rx_pos, c.rx_pos + n))
+    c.rx_pos += n
+    if c.rx_pos >= c.rx_plain.len() {
+        c.rx_plain.clear()
+        c.rx_pos = 0
+    }
+}
+
+pub fn Client.write_all_plain(mut c: Client, data: [u8])
+    needs { wire.Transport }
+    fails { Error } {
+    if c.closed {
+        fail Error.Closed
+    }
+    if data.len() == 0 { return }
+    let slot = std.mem.replace(mut c.tls, .Plain)
+    match move slot {
+        .Plain => {
+            if (try wire.Transport.send_all(data)) is .Err(err) {
+                fail Error.Transport(err)
+            }
+        }
+        .Tls(sess) => {
+            let res = try sess.send_all(data)
+            let prev = std.mem.replace(mut c.tls, .Tls(sess))
+            match move prev {
+                .Tls(old) => old.abort()
+                .Plain => ()
+            }
+            if res is .Err(err) {
+                fail Error.Tls(err)
+            }
+        }
+    }
+}
+
+// Unified TPKT / X.224 / MCS / Fast-Path framing over the unified plain stream.
+
+pub fn Client.receive_protocol(mut c: Client) -> ProtocolCode
+    needs { wire.Transport }
+    fails { Error } {
+    ProtocolCode { value: c.peek_byte_plain()? }
+}
+
+pub fn Client.receive_tpkt_into(mut c: Client, mut out: std.bytes.Bytes)
+    needs { wire.Transport }
+    fails { Error } {
+    let hdr: [u8; 4] = [0; 4]
+    c.read_exact_plain_buf(mut hdr)?
+    let payload_len = match (try tpkt.parse_header(hdr)) {
+        .Ok(n) => n
+        .Err(err) => fail Error.Tpkt(err)
+    }
+    out.clear()
+    c.read_exact_plain_into(mut out, payload_len)?
+}
+
+pub fn Client.send_tpkt_chunks(mut c: Client, header: [u8], payload: [u8])
+    needs { wire.Transport }
+    fails { Error } {
+    c.pkt_buf.clear()
+    if (try tpkt.encode_chunks_into(header, payload, mut c.pkt_buf)) is .Err(err) {
+        fail Error.Tpkt(err)
+    }
+    c.write_all_plain(c.pkt_buf.view_of())?
+}
+
+pub fn Client.send_tpkt_fixed_headers(
+    mut c: Client,
+    h1: [u8],
+    h2: [u8],
+    h3: [u8],
+    payload: [u8],
+) needs { wire.Transport } fails { Error } {
+    c.pkt_buf.clear()
+    if (try tpkt.encode_fixed_headers_into(h1, h2, h3, payload, mut c.pkt_buf)) is .Err(err) {
+        fail Error.Tpkt(err)
+    }
+    c.write_all_plain(c.pkt_buf.view_of())?
+}
+
+pub fn Client.send_x224_data(mut c: Client, user_data: [u8])
+    needs { wire.Transport }
+    fails { Error } {
+    c.send_tpkt_chunks(x224.DATA_HEADER_BYTES, user_data)?
+}
+
+pub fn Client.receive_x224_data_range(mut c: Client) -> (u64, u64)
+    needs { wire.Transport }
+    fails { Error } {
+    let rx = std.mem.replace(mut c.recv_buf, std.bytes.Bytes.new())
+    let r = try c.receive_tpkt_into(mut rx)
+    c.recv_buf = rx
+    if r is .Err(err) {
+        fail err
+    }
+    match (try x224.decode_data_header(c.recv_buf.view_of())) {
+        .Ok((_, off)) => (off, c.recv_buf.len())
+        .Err(err) => fail Error.X224(err)
+    }
+}
+
+pub fn Client.send_mcs(mut c: Client, channel_id: u16, payload: [u8])
+    needs { wire.Transport }
+    fails { Error } {
+    let mcs_hdr = std.bytes.Bytes.with_capacity(8)
+    if (try mcs.encode_send_data_header_into(c.user_id, channel_id, payload.len(), mut mcs_hdr)) is .Err(err) {
+        fail Error.Mcs(err)
+    }
+    c.send_tpkt_fixed_headers(x224.DATA_HEADER_BYTES, mcs_hdr.view_of(), b"", payload)?
+}
+
+pub fn Client.send_svc_chunk(
+    mut c: Client,
+    channel_id: u16,
+    total_len: u32,
+    flags: u32,
+    prefix: [u8],
+    payload: [u8],
+) needs { wire.Transport } fails { Error } {
+    if prefix.len() > 10 {
+        fail Error.InvalidInput { msg: "SVC prefix exceeds 10 bytes: ${prefix.len()}" }
+    }
+    let pdu_len = 8 + prefix.len() + payload.len()
+    let mcs_hdr = std.bytes.Bytes.with_capacity(8)
+    if (try mcs.encode_send_data_header_into(c.user_id, channel_id, pdu_len, mut mcs_hdr)) is .Err(err) {
+        fail Error.Mcs(err)
+    }
+    let svc_hdr: [u8; 18] = [
+        total_len.to_u8(),
+        (total_len >> 8).to_u8(),
+        (total_len >> 16).to_u8(),
+        (total_len >> 24).to_u8(),
+        flags.to_u8(),
+        (flags >> 8).to_u8(),
+        (flags >> 16).to_u8(),
+        (flags >> 24).to_u8(),
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    for i in 0..prefix.len() {
+        svc_hdr[8 + i] = prefix[i]
+    }
+    let extra_len = 8 + prefix.len()
+    c.send_tpkt_fixed_headers(x224.DATA_HEADER_BYTES, mcs_hdr.view_of(), svc_hdr[0..extra_len], payload)?
+}
+
+pub fn Client.receive_mcs_into(mut c: Client, mut out: std.bytes.Bytes) -> u16
+    needs { wire.Transport }
+    fails { Error } {
+    let (off, end) = c.receive_x224_data_range()?
+    let pkt = c.recv_buf.view_range(off, end)
+    let (ch, p_off, p_len) = match (try mcs.decode_send_data_indication(pkt)) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Mcs(err)
+    }
+    out.clear()
+    if p_len > 0 {
+        out.push_bytes(pkt[p_off..(p_off + p_len)])
+    }
+    ch
+}
+
+pub fn Client.receive_fastpath_into(mut c: Client, mut out: std.bytes.Bytes)
+    needs { wire.Transport }
+    fails { Error } {
+    let hdr_buf: [u8; 3] = [0; 3]
+    c.read_exact_plain_buf(mut hdr_buf[0..2])?
+    let hdr_len: u64 = if (hdr_buf[1] & 0x80) != 0 {
+        c.read_exact_plain_buf(mut hdr_buf[2..3])?
+        3
+    } else {
+        2
+    }
+    let hdr = match (try fastpath.deserialize_update_pdu_header(hdr_buf[0..hdr_len])) {
+        .Ok(h) => h
+        .Err(err) => fail Error.FastPath(err)
+    }
+    out.clear()
+    c.read_exact_plain_into(mut out, hdr.payload_len)?
+}

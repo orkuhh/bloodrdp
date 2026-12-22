@@ -1,0 +1,184 @@
+namespace codec_progressive
+
+/// Subband descriptor in a 4096-coefficient component buffer and its index in `codec_rfx.Quant`.
+@derive(Copy)
+pub struct Band {
+    pub off: u64
+    pub len: u64
+    pub q: u64
+}
+
+/// Wire nibble positions in `codec_rfx.Quant` in FreeRDP `progressive.c` order.
+pub const Q_LL3: u64 = 0
+pub const Q_HL3: u64 = 1
+pub const Q_LH3: u64 = 2
+pub const Q_HH3: u64 = 3
+pub const Q_HL2: u64 = 4
+pub const Q_LH2: u64 = 5
+pub const Q_HH2: u64 = 6
+pub const Q_HL1: u64 = 7
+pub const Q_LH1: u64 = 8
+pub const Q_HH1: u64 = 9
+
+/// Reduce-extrapolate subband layout (`MS-RDPEGFX 3.2.8.1.2.3`), HL1 first through LL3 last.
+pub const BANDS_EXTRAPOLATE: [Band; 10] = [
+    Band { off: 0, len: 1023, q: Q_HL1 },
+    Band { off: 1023, len: 1023, q: Q_LH1 },
+    Band { off: 2046, len: 961, q: Q_HH1 },
+    Band { off: 3007, len: 272, q: Q_HL2 },
+    Band { off: 3279, len: 272, q: Q_LH2 },
+    Band { off: 3551, len: 256, q: Q_HH2 },
+    Band { off: 3807, len: 72, q: Q_HL3 },
+    Band { off: 3879, len: 72, q: Q_LH3 },
+    Band { off: 3951, len: 64, q: Q_HH3 },
+    Band { off: 4015, len: 81, q: Q_LL3 },
+]
+
+/// Classic RemoteFX subband layout (`MS-RDPRFX 3.1.8.1.7`), HL1 first through LL3 last.
+pub const BANDS_CLASSIC: [Band; 10] = [
+    Band { off: 0, len: 1024, q: Q_HL1 },
+    Band { off: 1024, len: 1024, q: Q_LH1 },
+    Band { off: 2048, len: 1024, q: Q_HH1 },
+    Band { off: 3072, len: 256, q: Q_HL2 },
+    Band { off: 3328, len: 256, q: Q_LH2 },
+    Band { off: 3584, len: 256, q: Q_HH2 },
+    Band { off: 3840, len: 64, q: Q_HL3 },
+    Band { off: 3904, len: 64, q: Q_LH3 },
+    Band { off: 3968, len: 64, q: Q_HH3 },
+    Band { off: 4032, len: 64, q: Q_LL3 },
+]
+
+/// Undoes the three-level reduce-extrapolate inverse DWT in place (`MS-RDPEGFX 3.2.8.1.2.3`).
+pub fn inverse_dwt_extrapolate(mut buf: [i16], mut tmp: [i16])
+    requires buf.len() >= TILE_PIXELS && tmp.len() >= TILE_PIXELS
+{
+    idwt_block_extrapolate(mut buf[3807..TILE_PIXELS], mut tmp[0..TILE_PIXELS], 3)
+    idwt_block_extrapolate(mut buf[3007..TILE_PIXELS], mut tmp[0..TILE_PIXELS], 2)
+    idwt_block_extrapolate(mut buf[0..TILE_PIXELS], mut tmp[0..TILE_PIXELS], 1)
+}
+
+/// Decodes one level (`1`, `2`, or `3`) of the reduce-extrapolate 2D DWT.
+pub fn idwt_block_extrapolate(mut buf: [i16], mut tmp: [i16], level: u64) {
+    if level == 0 || level > 3 {
+        return
+    }
+    let n_l = (64u64 >> level) + 1
+    let n_h: u64 = if level == 1 {
+        31
+    } else {
+        (64u64 + (1u64 << (level - 1))) >> level
+    }
+    let step = n_l + n_h
+    let n_hl = n_h * n_l
+    let n_hh = n_h * n_h
+    let n_ll = n_l * n_l
+    let tot = step * step
+    if buf.len() < tot || tmp.len() < tot {
+        return
+    }
+
+    let l_len = n_l * step
+    let hl_end = n_hl
+    let lh_end = 2 * n_hl
+    let hh_end = lh_end + n_hh
+    let ll_end = hh_end + n_ll
+
+    // Horizontal: LL + HL -> L, LH + HH -> H.
+    idwt_horiz_ex_simd(buf[hh_end..ll_end], buf[0..hl_end], mut tmp[0..l_len], n_l, n_l, n_h)
+    idwt_horiz_ex_simd(buf[hl_end..lh_end], buf[lh_end..hh_end], mut tmp[l_len..tot], n_h, n_l, n_h)
+
+    // Vertical: L + H -> next level's LL at buf[0..tot].
+    idwt_vertical_extrapolate(tmp[0..l_len], tmp[l_len..tot], mut buf[0..tot], n_l, n_h, step)
+}
+
+/// Performs the row-major vertical reduce-extrapolate IDWT pass matching C truncation and clamping.
+pub fn idwt_vertical_extrapolate(
+    l: [i16],
+    h: [i16],
+    mut out: [i16],
+    n_l: u64,
+    n_h: u64,
+    step: u64,
+) {
+    if n_h == 0 || step == 0 {
+        return
+    }
+    if step >= 16 {
+        let vec_cols = step & ~15u64
+        idwt_vertical_ex_mid_simd(l, h, mut out, n_h, step, vec_cols)
+        if vec_cols < step {
+            for x in vec_cols..step {
+                out[x] = clamp16(l[x].to_i32() - h[x].to_i32())
+            }
+            for j in 0..(n_h - 1) {
+                let l_off = (j + 1) * step
+                let hp_off = j * step
+                let hc_off = (j + 1) * step
+                let pe_off = (2 * j) * step
+                let odd_off = (2 * j + 1) * step
+                let ne_off = (2 * j + 2) * step
+                for x in vec_cols..step {
+                    let hp = h[hp_off + x].to_i32()
+                    let hc = h[hc_off + x].to_i32()
+                    let x2 = clamp16(l[l_off + x].to_i32() - trunc_div2(hp + hc))
+                    out[odd_off + x] = clamp16(trunc_div2(out[pe_off + x].to_i32() + x2.to_i32()) + 2 * hp)
+                    out[ne_off + x] = x2
+                }
+            }
+        }
+    } else {
+        for x in 0..step {
+            out[x] = clamp16(l[x].to_i32() - h[x].to_i32())
+        }
+        for j in 0..(n_h - 1) {
+            let l_off = (j + 1) * step
+            let hp_off = j * step
+            let hc_off = (j + 1) * step
+            let pe_off = (2 * j) * step
+            let odd_off = (2 * j + 1) * step
+            let ne_off = (2 * j + 2) * step
+            for x in 0..step {
+                let hp = h[hp_off + x].to_i32()
+                let hc = h[hc_off + x].to_i32()
+                let x2 = clamp16(l[l_off + x].to_i32() - trunc_div2(hp + hc))
+                out[odd_off + x] = clamp16(trunc_div2(out[pe_off + x].to_i32() + x2.to_i32()) + 2 * hp)
+                out[ne_off + x] = x2
+            }
+        }
+    }
+
+    let base = 2 * (n_h - 1)
+    let pe_off = base * step
+    let hl_off = (n_h - 1) * step
+    if n_l <= n_h {
+        let odd_off = (base + 1) * step
+        for x in 0..step {
+            out[odd_off + x] = clamp16(out[pe_off + x].to_i32() + 2 * h[hl_off + x].to_i32())
+        }
+        return
+    }
+    if n_l == n_h + 1 {
+        let l_last_off = n_h * step
+        let odd_off = (base + 1) * step
+        let even_off = (base + 2) * step
+        for x in 0..step {
+            let hl = h[hl_off + x].to_i32()
+            let x0 = clamp16(l[l_last_off + x].to_i32() - hl)
+            out[odd_off + x] = clamp16(trunc_div2(x0.to_i32() + out[pe_off + x].to_i32()) + 2 * hl)
+            out[even_off + x] = x0
+        }
+        return
+    }
+    let l_pen_off = n_h * step
+    let l_last_off = (n_h + 1) * step
+    let odd1_off = (base + 1) * step
+    let even_off = (base + 2) * step
+    let odd2_off = (base + 3) * step
+    for x in 0..step {
+        let hl = h[hl_off + x].to_i32()
+        let x0 = clamp16(l[l_pen_off + x].to_i32() - trunc_div2(hl))
+        out[odd1_off + x] = clamp16(trunc_div2(x0.to_i32() + out[pe_off + x].to_i32()) + 2 * hl)
+        out[even_off + x] = x0
+        out[odd2_off + x] = clamp16(trunc_div2(x0.to_i32() + l[l_last_off + x].to_i32()))
+    }
+}

@@ -1,0 +1,167 @@
+namespace mppc
+
+priv fn bench_build_ui_like(n: u64, seed: u64) -> Vec<u8> {
+    let s = seed
+    let out = std.bytes.Bytes.with_capacity(n)
+    while out.len() < n {
+        let mode = bench_rng(mut s) & 3
+        if mode == 0 {
+            let b0 = (bench_rng(mut s) >> 32).to_u8()
+            let b1 = (bench_rng(mut s) >> 32).to_u8()
+            let b2 = (bench_rng(mut s) >> 32).to_u8()
+            let reps = 4 + ((bench_rng(mut s) >> 32) % 200)
+            for _ in 0..reps {
+                if out.len() >= n { break }
+                out.push_byte(b0)
+                if out.len() < n { out.push_byte(b1) }
+                if out.len() < n { out.push_byte(b2) }
+                if out.len() < n { out.push_byte(0xFF) }
+            }
+        } else if mode == 1 && out.len() > 64 {
+            let span = if out.len() - 1 < 60000 { out.len() - 1 } else { 60000 }
+            let src_idx = out.len() - 1 - ((bench_rng(mut s) >> 32) % span)
+            let l = 4 + ((bench_rng(mut s) >> 32) % 500)
+            for k in 0..l {
+                if out.len() >= n || src_idx + k >= out.len() { break }
+                let ch = out.byte(src_idx + k)
+                out.push_byte(ch)
+            }
+        } else {
+            let cnt = 1 + ((bench_rng(mut s) >> 32) % 40)
+            for _ in 0..cnt {
+                if out.len() >= n { break }
+                out.push_byte((bench_rng(mut s) >> 32).to_u8())
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@overflow(wrap)
+priv fn bench_rng(mut state: u64) -> u64 {
+    state = state * 6364136223846793005u64 + 1442695040888963407u64
+    state
+}
+
+priv fn bench_put_bits(mut out: std.bytes.Bytes, mut acc: u64, mut nacc: u64, v: u32, n: u64) {
+    let i = n
+    while i > 0 {
+        i -= 1
+        acc = (acc << 1) | ((v >> i.to_u32()) & 1).to_u64()
+        nacc += 1
+        if nacc == 8 {
+            out.push_byte(acc.to_u8())
+            acc = 0
+            nacc = 0
+        }
+    }
+}
+
+priv fn bench_encode_64k(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let acc: u64 = 0
+    let nacc: u64 = 0
+    let head: Map<u32, u64> = Map.new()
+    let i: u64 = 0
+    while i < src.len() {
+        let best_len: u64 = 0
+        let best_off: u64 = 0
+        if i + 3 <= src.len() {
+            let k = src[i].to_u32() | (src[i + 1].to_u32() << 8) | (src[i + 2].to_u32() << 16)
+            if head.get_view(k) is .Some(j) {
+                let off = i - j
+                if off > 0 && off < 65536 {
+                    let n: u64 = 0
+                    while i + n < src.len() && src[j + n] == src[i + n] && n < 65535 {
+                        n += 1
+                    }
+                    if n >= 3 {
+                        best_len = n
+                        best_off = off
+                    }
+                }
+            }
+            head.insert(k, i)
+        }
+        if best_len < 3 {
+            let c = src[i]
+            if c < 0x80 {
+                bench_put_bits(mut out, mut acc, mut nacc, c.to_u32(), 8)
+            } else {
+                bench_put_bits(mut out, mut acc, mut nacc, 0b10, 2)
+                bench_put_bits(mut out, mut acc, mut nacc, (c & 0x7F).to_u32(), 7)
+            }
+            i += 1
+            continue
+        }
+        if best_off < 64 {
+            bench_put_bits(mut out, mut acc, mut nacc, 0b11111, 5)
+            bench_put_bits(mut out, mut acc, mut nacc, best_off.to_u32(), 6)
+        } else if best_off < 320 {
+            bench_put_bits(mut out, mut acc, mut nacc, 0b11110, 5)
+            bench_put_bits(mut out, mut acc, mut nacc, (best_off - 64).to_u32(), 8)
+        } else if best_off < 2368 {
+            bench_put_bits(mut out, mut acc, mut nacc, 0b1110, 4)
+            bench_put_bits(mut out, mut acc, mut nacc, (best_off - 320).to_u32(), 11)
+        } else {
+            bench_put_bits(mut out, mut acc, mut nacc, 0b110, 3)
+            bench_put_bits(mut out, mut acc, mut nacc, (best_off - 2368).to_u32(), 16)
+        }
+        let n = best_len
+        if n == 3 {
+            bench_put_bits(mut out, mut acc, mut nacc, 0, 1)
+        } else {
+            let k: u64 = 0
+            while (1u64 << (k + 2)) <= n {
+                k += 1
+            }
+            for _ in 0..k {
+                bench_put_bits(mut out, mut acc, mut nacc, 1, 1)
+            }
+            bench_put_bits(mut out, mut acc, mut nacc, 0, 1)
+            bench_put_bits(mut out, mut acc, mut nacc, (n - (1u64 << (k + 1))).to_u32(), k + 1)
+        }
+        i += n
+    }
+    if nacc > 0 {
+        out.push_byte((acc << (8 - nacc)).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Benchmarks decompressing a 60 KB UI-like payload with MPPC 64K into a reused buffer.
+pub fn bench_mppc_ui_like(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_build_ui_like(60000, 1)
+    let enc = bench_encode_64k(src)
+    let d = Decompressor.new()
+    let out = std.bytes.Bytes.with_capacity(60000)
+    let flags = PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K
+    b.set_bytes_per_iter(src.len())
+    let total: u64 = 0
+    while b.step() {
+        out.clear()
+        let n = d.decompress_into(enc, flags, mut out) ?? 0
+        total = total.wrapping_add(n)
+    }
+    total
+}
+
+/// Benchmarks decompressing a repeated 64-byte match run with MPPC 64K.
+pub fn bench_mppc_rle_64k(mut b: std.perf.Bencher) -> u64 {
+    let src = std.bytes.Bytes.with_capacity(60000)
+    for i in 0..60000 {
+        src.push_byte((i & 3).to_u8())
+    }
+    let enc = bench_encode_64k(src)
+    let d = Decompressor.new()
+    let out = std.bytes.Bytes.with_capacity(60000)
+    let flags = PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K
+    b.set_bytes_per_iter(src.len())
+    let total: u64 = 0
+    while b.step() {
+        out.clear()
+        let n = d.decompress_into(enc, flags, mut out) ?? 0
+        total = total.wrapping_add(n)
+    }
+    total
+}

@@ -1,0 +1,1292 @@
+namespace codec
+
+// RLE compression order codes (MS-RDPBCGR 2.2.9.1.1.3.1.2.4).
+pub const REGULAR_BG_RUN: u32 = 0x0
+pub const REGULAR_FG_RUN: u32 = 0x1
+pub const REGULAR_FG_BG_IMAGE: u32 = 0x2
+pub const REGULAR_COLOR_RUN: u32 = 0x3
+pub const REGULAR_COLOR_IMAGE: u32 = 0x4
+pub const MEGA_MEGA_BG_RUN: u32 = 0xF0
+pub const MEGA_MEGA_FG_RUN: u32 = 0xF1
+pub const MEGA_MEGA_FG_BG_IMAGE: u32 = 0xF2
+pub const MEGA_MEGA_COLOR_RUN: u32 = 0xF3
+pub const MEGA_MEGA_COLOR_IMAGE: u32 = 0xF4
+pub const MEGA_MEGA_SET_FG_RUN: u32 = 0xF6
+pub const MEGA_MEGA_SET_FG_BG_IMAGE: u32 = 0xF7
+pub const MEGA_MEGA_DITHERED_RUN: u32 = 0xF8
+pub const LITE_SET_FG_FG_RUN: u32 = 0xC
+pub const LITE_SET_FG_FG_BG_IMAGE: u32 = 0xD
+pub const LITE_DITHERED_RUN: u32 = 0xE
+pub const SPECIAL_FG_BG1: u32 = 0xF9
+pub const SPECIAL_FG_BG2: u32 = 0xFA
+pub const WHITE: u32 = 0xFD
+pub const BLACK: u32 = 0xFE
+
+priv const MASK_REGULAR_RUN_LENGTH: u8 = 0x1F
+priv const MASK_LITE_RUN_LENGTH: u8 = 0x0F
+priv const MASK_SPECIAL_FG_BG1: u8 = 0x03
+priv const MASK_SPECIAL_FG_BG2: u8 = 0x05
+
+/// Bit masks for foreground/background image orders.
+pub const FG_BG_BITMASKS: [u8; 8] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80]
+
+/// Extracts the RLE order code from a header byte.
+pub fn extract_code_id(order_hdr: u8) -> u32 {
+    if (order_hdr & 0xC0) != 0xC0 {
+        (order_hdr >> 5).to_u32()
+    } else if (order_hdr & 0xF0) == 0xF0 {
+        order_hdr.to_u32()
+    } else {
+        (order_hdr >> 4).to_u32()
+    }
+}
+
+/// Returns true if `code` is a regular RLE order code.
+pub fn is_regular_code(code: u32) -> bool {
+    code == REGULAR_BG_RUN ||
+        code == REGULAR_FG_RUN ||
+        code == REGULAR_COLOR_RUN ||
+        code == REGULAR_COLOR_IMAGE ||
+        code == REGULAR_FG_BG_IMAGE
+}
+
+/// Returns true if `code` is a lite RLE order code.
+pub fn is_lite_code(code: u32) -> bool {
+    code == LITE_SET_FG_FG_RUN ||
+        code == LITE_DITHERED_RUN ||
+        code == LITE_SET_FG_FG_BG_IMAGE
+}
+
+/// Returns true if `code` is a mega-mega RLE order code.
+pub fn is_mega_mega_code(code: u32) -> bool {
+    code == MEGA_MEGA_BG_RUN ||
+        code == MEGA_MEGA_FG_RUN ||
+        code == MEGA_MEGA_SET_FG_RUN ||
+        code == MEGA_MEGA_DITHERED_RUN ||
+        code == MEGA_MEGA_COLOR_RUN ||
+        code == MEGA_MEGA_FG_BG_IMAGE ||
+        code == MEGA_MEGA_SET_FG_BG_IMAGE ||
+        code == MEGA_MEGA_COLOR_IMAGE
+}
+
+priv fn safe_get_i64(src: [u8], i: i64) -> i64 {
+    if i >= 0 && i.to_u64() < src.len() {
+        src[i.to_u64()].to_i64()
+    } else {
+        0
+    }
+}
+
+/// Extracts `(run_length, next_idx)` for `code` at `idx` (handles negative/out-of-bounds indices safely).
+pub fn extract_run_length(code: u32, src: [u8], idx: i64) -> (i64, i64) {
+    if code == REGULAR_FG_BG_IMAGE {
+        let l = safe_get_i64(src, idx) & MASK_REGULAR_RUN_LENGTH.to_i64()
+        if l == 0 {
+            return (safe_get_i64(src, idx + 1) + 1, idx + 2)
+        }
+        return (l * 8, idx + 1)
+    }
+    if code == LITE_SET_FG_FG_BG_IMAGE {
+        let l = safe_get_i64(src, idx) & MASK_LITE_RUN_LENGTH.to_i64()
+        if l == 0 {
+            return (safe_get_i64(src, idx + 1) + 1, idx + 2)
+        }
+        return (l * 8, idx + 1)
+    }
+    if is_regular_code(code) {
+        let l = safe_get_i64(src, idx) & MASK_REGULAR_RUN_LENGTH.to_i64()
+        if l == 0 {
+            return (safe_get_i64(src, idx + 1) + 32, idx + 2)
+        }
+        return (l, idx + 1)
+    }
+    if is_lite_code(code) {
+        let l = safe_get_i64(src, idx) & MASK_LITE_RUN_LENGTH.to_i64()
+        if l == 0 {
+            return (safe_get_i64(src, idx + 1) + 16, idx + 2)
+        }
+        return (l, idx + 1)
+    }
+    if is_mega_mega_code(code) {
+        let l = safe_get_i64(src, idx + 1) | (safe_get_i64(src, idx + 2) << 8)
+        return (l, idx + 3)
+    }
+    (0, idx + 1)
+}
+
+// Compact opcode IDs stored in RLE_ORDER_TABLE: op | (hdr_len << 8) | (val << 16).
+priv const RLE_OP_UNKNOWN: u32 = 0
+priv const RLE_OP_BG_RUN: u32 = 1
+priv const RLE_OP_FG_RUN: u32 = 2
+priv const RLE_OP_SET_FG_RUN: u32 = 3
+priv const RLE_OP_DITHER: u32 = 4
+priv const RLE_OP_COLOR_RUN: u32 = 5
+priv const RLE_OP_COLOR_IMG: u32 = 6
+priv const RLE_OP_FG_BG: u32 = 7
+priv const RLE_OP_SET_FG_BG: u32 = 8
+priv const RLE_OP_SPEC_FG_BG1: u32 = 9
+priv const RLE_OP_SPEC_FG_BG2: u32 = 10
+priv const RLE_OP_WHITE: u32 = 11
+priv const RLE_OP_BLACK: u32 = 12
+
+priv const RLE_ORDER_TABLE: [u32; 256] = [
+    0x200201, 0x010101, 0x020101, 0x030101, 0x040101, 0x050101, 0x060101, 0x070101,
+    0x080101, 0x090101, 0x0A0101, 0x0B0101, 0x0C0101, 0x0D0101, 0x0E0101, 0x0F0101,
+    0x100101, 0x110101, 0x120101, 0x130101, 0x140101, 0x150101, 0x160101, 0x170101,
+    0x180101, 0x190101, 0x1A0101, 0x1B0101, 0x1C0101, 0x1D0101, 0x1E0101, 0x1F0101,
+    0x200202, 0x010102, 0x020102, 0x030102, 0x040102, 0x050102, 0x060102, 0x070102,
+    0x080102, 0x090102, 0x0A0102, 0x0B0102, 0x0C0102, 0x0D0102, 0x0E0102, 0x0F0102,
+    0x100102, 0x110102, 0x120102, 0x130102, 0x140102, 0x150102, 0x160102, 0x170102,
+    0x180102, 0x190102, 0x1A0102, 0x1B0102, 0x1C0102, 0x1D0102, 0x1E0102, 0x1F0102,
+    0x010207, 0x080107, 0x100107, 0x180107, 0x200107, 0x280107, 0x300107, 0x380107,
+    0x400107, 0x480107, 0x500107, 0x580107, 0x600107, 0x680107, 0x700107, 0x780107,
+    0x800107, 0x880107, 0x900107, 0x980107, 0xA00107, 0xA80107, 0xB00107, 0xB80107,
+    0xC00107, 0xC80107, 0xD00107, 0xD80107, 0xE00107, 0xE80107, 0xF00107, 0xF80107,
+    0x200205, 0x010105, 0x020105, 0x030105, 0x040105, 0x050105, 0x060105, 0x070105,
+    0x080105, 0x090105, 0x0A0105, 0x0B0105, 0x0C0105, 0x0D0105, 0x0E0105, 0x0F0105,
+    0x100105, 0x110105, 0x120105, 0x130105, 0x140105, 0x150105, 0x160105, 0x170105,
+    0x180105, 0x190105, 0x1A0105, 0x1B0105, 0x1C0105, 0x1D0105, 0x1E0105, 0x1F0105,
+    0x200206, 0x010106, 0x020106, 0x030106, 0x040106, 0x050106, 0x060106, 0x070106,
+    0x080106, 0x090106, 0x0A0106, 0x0B0106, 0x0C0106, 0x0D0106, 0x0E0106, 0x0F0106,
+    0x100106, 0x110106, 0x120106, 0x130106, 0x140106, 0x150106, 0x160106, 0x170106,
+    0x180106, 0x190106, 0x1A0106, 0x1B0106, 0x1C0106, 0x1D0106, 0x1E0106, 0x1F0106,
+    0x000100, 0x000100, 0x000100, 0x000100, 0x000100, 0x000100, 0x000100, 0x000100,
+    0x000100, 0x000100, 0x000100, 0x000100, 0x000100, 0x000100, 0x000100, 0x000100,
+    0x000100, 0x000100, 0x000100, 0x000100, 0x000100, 0x000100, 0x000100, 0x000100,
+    0x000100, 0x000100, 0x000100, 0x000100, 0x000100, 0x000100, 0x000100, 0x000100,
+    0x100203, 0x010103, 0x020103, 0x030103, 0x040103, 0x050103, 0x060103, 0x070103,
+    0x080103, 0x090103, 0x0A0103, 0x0B0103, 0x0C0103, 0x0D0103, 0x0E0103, 0x0F0103,
+    0x010208, 0x080108, 0x100108, 0x180108, 0x200108, 0x280108, 0x300108, 0x380108,
+    0x400108, 0x480108, 0x500108, 0x580108, 0x600108, 0x680108, 0x700108, 0x780108,
+    0x100204, 0x010104, 0x020104, 0x030104, 0x040104, 0x050104, 0x060104, 0x070104,
+    0x080104, 0x090104, 0x0A0104, 0x0B0104, 0x0C0104, 0x0D0104, 0x0E0104, 0x0F0104,
+    0x000301, 0x000302, 0x000307, 0x000305, 0x000306, 0x000100, 0x000303, 0x000308,
+    0x000304, 0x000109, 0x00010A, 0x000100, 0x000100, 0x00010B, 0x00010C, 0x000100,
+]
+
+priv const FG_BG_MASK8: [u32; 16] = [
+    0x00000000, 0x000000FF, 0x0000FF00, 0x0000FFFF,
+    0x00FF0000, 0x00FF00FF, 0x00FFFF00, 0x00FFFFFF,
+    0xFF000000, 0xFF0000FF, 0xFF00FF00, 0xFF00FFFF,
+    0xFFFF0000, 0xFFFF00FF, 0xFFFFFF00, 0xFFFFFFFF,
+]
+
+priv const FG_BG_MASK16: [u64; 16] = [
+    0x0000000000000000, 0x000000000000FFFF, 0x00000000FFFF0000, 0x00000000FFFFFFFF,
+    0x0000FFFF00000000, 0x0000FFFF0000FFFF, 0x0000FFFFFFFF0000, 0x0000FFFFFFFFFFFF,
+    0xFFFF000000000000, 0xFFFF00000000FFFF, 0xFFFF0000FFFF0000, 0xFFFF0000FFFFFFFF,
+    0xFFFFFFFF00000000, 0xFFFFFFFF0000FFFF, 0xFFFFFFFFFFFF0000, 0xFFFFFFFFFFFFFFFF,
+]
+
+priv const FG_BG_MASK24_0: [u64; 8] = [
+    0x0000000000000000, 0x0000000000FFFFFF, 0x0000FFFFFF000000, 0x0000FFFFFFFFFFFF,
+    0xFFFF000000000000, 0xFFFF000000FFFFFF, 0xFFFFFFFFFF000000, 0xFFFFFFFFFFFFFFFF,
+]
+
+priv const FG_BG_MASK24_1: [u64; 16] = [
+    0x0000000000000000, 0x00000000000000FF, 0x00000000FFFFFF00, 0x00000000FFFFFFFF,
+    0x00FFFFFF00000000, 0x00FFFFFF000000FF, 0x00FFFFFFFFFFFF00, 0x00FFFFFFFFFFFFFF,
+    0xFF00000000000000, 0xFF000000000000FF, 0xFF000000FFFFFF00, 0xFF000000FFFFFFFF,
+    0xFFFFFFFF00000000, 0xFFFFFFFF000000FF, 0xFFFFFFFFFFFFFF00, 0xFFFFFFFFFFFFFFFF,
+]
+
+priv const FG_BG_MASK24_2: [u64; 8] = [
+    0x0000000000000000, 0x000000000000FFFF, 0x000000FFFFFF0000, 0x000000FFFFFFFFFF,
+    0xFFFFFF0000000000, 0xFFFFFF000000FFFF, 0xFFFFFFFFFFFF0000, 0xFFFFFFFFFFFFFFFF,
+]
+
+priv const FG_BG_MASK32: [u64; 4] = [
+    0x0000000000000000, 0x00000000FFFFFFFF, 0xFFFFFFFF00000000, 0xFFFFFFFFFFFFFFFF,
+]
+
+priv fn pack24x8(p: u32) -> (u64, u64, u64) {
+    let p24 = (p & 0xFFFFFF).to_u64()
+    let w0 = p24 | (p24 << 24) | (p24 << 48)
+    let w1 = (p24 >> 16) | (p24 << 8) | (p24 << 32) | (p24 << 56)
+    let w2 = (p24 >> 8) | (p24 << 16) | (p24 << 40)
+    (w0, w1, w2)
+}
+
+priv fn rle_copy_prev_row(mut dest: [u8], d: u64, row_delta: u64, rem: u64) -> u64 {
+    if rem <= row_delta {
+        let s = d - row_delta
+        let i: u64 = 0
+        while i + 8 <= rem {
+            write_u64_le_slice(mut dest, d + i, read_u64_le_slice(dest, s + i))
+            i += 8
+        }
+        while i < rem {
+            dest[d + i] = dest[s + i]
+            i += 1
+        }
+        return d + rem
+    }
+    let cur = d
+    let left = rem
+    while left > 0 {
+        let chunk = if left < row_delta { left } else { row_delta }
+        let s = cur - row_delta
+        let i: u64 = 0
+        while i + 8 <= chunk {
+            write_u64_le_slice(mut dest, cur + i, read_u64_le_slice(dest, s + i))
+            i += 8
+        }
+        while i < chunk {
+            dest[cur + i] = dest[s + i]
+            i += 1
+        }
+        cur += chunk
+        left -= chunk
+    }
+    cur
+}
+
+priv fn rle_clear_range(mut dest: [u8], from: u64, count: u64) {
+    let i: u64 = 0
+    while i + 8 <= count {
+        write_u64_le_slice(mut dest, from + i, 0)
+        i += 8
+    }
+    while i < count {
+        dest[from + i] = 0
+        i += 1
+    }
+}
+
+priv fn rle_copy_from_src(mut dest: [u8], d: u64, src: [u8], s: u64, count: u64) {
+    let i: u64 = 0
+    while i + 8 <= count {
+        write_u64_le_slice(mut dest, d + i, read_u64_le_slice(src, s + i))
+        i += 8
+    }
+    while i < count {
+        dest[d + i] = src[s + i]
+        i += 1
+    }
+}
+
+priv fn rle_read_header(src: [u8], mut s: u64) -> (u32, i64, bool) {
+    let e = RLE_ORDER_TABLE[src[s].to_u64()]
+    let op = e & 0xFF
+    let hdr_len = (e >> 8) & 0xFF
+    let val = (e >> 16) & 0xFF
+    if hdr_len == 1 {
+        s += 1
+        (op, val.to_i64(), true)
+    } else if hdr_len == 2 {
+        if src.len() - s < 2 {
+            return (0, 0, false)
+        }
+        let n = src[s + 1].to_i64() + val.to_i64()
+        s += 2
+        (op, n, true)
+    } else {
+        if src.len() - s < 3 {
+            return (0, 0, false)
+        }
+        let n = src[s + 1].to_i64() | (src[s + 2].to_i64() << 8)
+        s += 3
+        (op, n, true)
+    }
+}
+
+priv fn rle_fgbg1(
+    mut dest: [u8],
+    d: u64,
+    dest_limit: u64,
+    row_delta: u64,
+    mask: u8,
+    fg: u8,
+    fg32: u32,
+    n_in: i64,
+    first: bool,
+) -> u64 {
+    if n_in >= 8 && d + 8 <= dest_limit {
+        let m0 = FG_BG_MASK8[(mask & 0x0F).to_u64()] & fg32
+        let m1 = FG_BG_MASK8[(mask >> 4).to_u64()] & fg32
+        if first {
+            write_u32_le_slice(mut dest, d, m0)
+            write_u32_le_slice(mut dest, d + 4, m1)
+            return d + 8
+        }
+        if row_delta >= 4 {
+            let p0 = read_u32_le_slice(dest, d - row_delta)
+            write_u32_le_slice(mut dest, d, p0 ^ m0)
+            let p1 = read_u32_le_slice(dest, d - row_delta + 4)
+            write_u32_le_slice(mut dest, d + 4, p1 ^ m1)
+            return d + 8
+        }
+    }
+    let n: u64 = if n_in <= 0 { 0 } else if n_in > 8 { 8 } else { n_in.to_u64() }
+    if n > dest_limit - d { n = dest_limit - d }
+    let cur = d
+    if first {
+        for b in 0..n {
+            dest[cur] = if (mask & (1u8 << b.to_u8())) != 0 { fg } else { 0 }
+            cur += 1
+        }
+    } else {
+        for b in 0..n {
+            let p = dest[cur - row_delta]
+            dest[cur] = if (mask & (1u8 << b.to_u8())) != 0 { p ^ fg } else { p }
+            cur += 1
+        }
+    }
+    cur
+}
+
+priv fn rle_decode1(src: [u8], mut dest: [u8], row_delta: u64, white: u8) -> (u64, bool) {
+    let dest_limit = dest.len()
+    let s: u64 = 0
+    let d: u64 = 0
+    let fg: u8 = white
+    let fg32: u32 = fg.to_u32() * 0x01010101
+    let insert_fg = false
+    let first = true
+    while s < src.len() && d < dest_limit {
+        if first && d >= row_delta {
+            first = false
+            insert_fg = false
+        }
+        let (op, n, ok) = rle_read_header(src, mut s)
+        if !ok { return (d, false) }
+        if op == RLE_OP_BG_RUN {
+            if insert_fg && d < dest_limit {
+                dest[d] = if first { fg } else { dest[d - row_delta] ^ fg }
+                d += 1
+                n -= 1
+            }
+            if n > 0 {
+                let avail = dest_limit - d
+                let nu = n.to_u64()
+                let rem = if nu < avail { nu } else { avail }
+                if first {
+                    rle_clear_range(mut dest, d, rem)
+                    d += rem
+                } else if row_delta == 0 {
+                    d += rem
+                } else {
+                    d = rle_copy_prev_row(mut dest, d, row_delta, rem)
+                }
+            }
+            insert_fg = true
+        } else {
+            if op == RLE_OP_SET_FG_RUN {
+                if s >= src.len() { return (d, false) }
+                fg = src[s]
+                fg32 = fg.to_u32() * 0x01010101
+                s += 1
+            }
+            if op == RLE_OP_SET_FG_RUN || op == RLE_OP_FG_RUN {
+                if n > 0 {
+                    let avail = dest_limit - d
+                    let nu = n.to_u64()
+                    let rem = if nu < avail { nu } else { avail }
+                    let end = d + rem
+                    let w = fg32.to_u64() | (fg32.to_u64() << 32)
+                    if first {
+                        while d + 8 <= end {
+                            write_u64_le_slice(mut dest, d, w)
+                            d += 8
+                        }
+                        while d < end {
+                            dest[d] = fg
+                            d += 1
+                        }
+                    } else if row_delta >= 8 {
+                        while d + 8 <= end {
+                            write_u64_le_slice(mut dest, d, read_u64_le_slice(dest, d - row_delta) ^ w)
+                            d += 8
+                        }
+                        while d < end {
+                            dest[d] = dest[d - row_delta] ^ fg
+                            d += 1
+                        }
+                    } else {
+                        while d < end {
+                            dest[d] = dest[d - row_delta] ^ fg
+                            d += 1
+                        }
+                    }
+                }
+            } else if op == RLE_OP_DITHER {
+                if src.len() - s < 2 { return (d, false) }
+                let a = src[s]
+                let b = src[s + 1]
+                s += 2
+                if n > 0 {
+                    let avail = (dest_limit - d) >> 1
+                    let nu = n.to_u64()
+                    let pairs = if nu < avail { nu } else { avail }
+                    let end = d + pairs * 2
+                    if pairs >= 4 {
+                        let ab16 = a.to_u64() | (b.to_u64() << 8)
+                        let w = ab16 | (ab16 << 16) | (ab16 << 32) | (ab16 << 48)
+                        while d + 8 <= end {
+                            write_u64_le_slice(mut dest, d, w)
+                            d += 8
+                        }
+                    }
+                    while d < end {
+                        dest[d] = a
+                        dest[d + 1] = b
+                        d += 2
+                    }
+                }
+            } else if op == RLE_OP_COLOR_RUN {
+                if s >= src.len() { return (d, false) }
+                let p = src[s]
+                s += 1
+                if n > 0 {
+                    let avail = dest_limit - d
+                    let nu = n.to_u64()
+                    let rem = if nu < avail { nu } else { avail }
+                    let end = d + rem
+                    if rem >= 8 {
+                        let w = p.to_u64().wrapping_mul(0x0101010101010101)
+                        while d + 8 <= end {
+                            write_u64_le_slice(mut dest, d, w)
+                            d += 8
+                        }
+                    }
+                    while d < end {
+                        dest[d] = p
+                        d += 1
+                    }
+                }
+            } else if op == RLE_OP_COLOR_IMG {
+                let nu = if n > 0 { n.to_u64() } else { 0 }
+                if src.len() - s < nu { return (d, false) }
+                let avail = dest_limit - d
+                let m = if nu < avail { nu } else { avail }
+                rle_copy_from_src(mut dest, d, src, s, m)
+                d += m
+                s += nu
+            } else if op == RLE_OP_SET_FG_BG || op == RLE_OP_FG_BG {
+                if op == RLE_OP_SET_FG_BG {
+                    if s >= src.len() { return (d, false) }
+                    fg = src[s]
+                    fg32 = fg.to_u32() * 0x01010101
+                    s += 1
+                }
+                let mask_bytes: u64 = if n > 0 { (n.to_u64() + 7) >> 3 } else { 0 }
+                if src.len() - s < mask_bytes { return (d, false) }
+                while n > 0 && d < dest_limit {
+                    d = rle_fgbg1(mut dest, d, dest_limit, row_delta, src[s], fg, fg32, n, first)
+                    s += 1
+                    n -= 8
+                }
+            } else if op == RLE_OP_SPEC_FG_BG1 {
+                d = rle_fgbg1(mut dest, d, dest_limit, row_delta, MASK_SPECIAL_FG_BG1, fg, fg32, 8, first)
+            } else if op == RLE_OP_SPEC_FG_BG2 {
+                d = rle_fgbg1(mut dest, d, dest_limit, row_delta, MASK_SPECIAL_FG_BG2, fg, fg32, 8, first)
+            } else if op == RLE_OP_WHITE {
+                if d < dest_limit {
+                    dest[d] = white
+                    d += 1
+                }
+            } else if op == RLE_OP_BLACK {
+                if d < dest_limit {
+                    dest[d] = 0
+                    d += 1
+                }
+            }
+            insert_fg = false
+        }
+    }
+    (d, true)
+}
+
+priv fn rle_fgbg2(
+    mut dest: [u8],
+    d: u64,
+    dest_limit: u64,
+    row_delta: u64,
+    mask: u8,
+    fg: u16,
+    fg64: u64,
+    n_in: i64,
+    first: bool,
+) -> u64 {
+    if n_in >= 8 && d + 16 <= dest_limit {
+        let m0 = FG_BG_MASK16[(mask & 0x0F).to_u64()] & fg64
+        let m1 = FG_BG_MASK16[(mask >> 4).to_u64()] & fg64
+        if first {
+            write_u64_le_slice(mut dest, d, m0)
+            write_u64_le_slice(mut dest, d + 8, m1)
+            return d + 16
+        }
+        if row_delta >= 8 {
+            let p0 = read_u64_le_slice(dest, d - row_delta)
+            write_u64_le_slice(mut dest, d, p0 ^ m0)
+            let p1 = read_u64_le_slice(dest, d - row_delta + 8)
+            write_u64_le_slice(mut dest, d + 8, p1 ^ m1)
+            return d + 16
+        }
+    }
+    let n: u64 = if n_in <= 0 { 0 } else if n_in > 8 { 8 } else { n_in.to_u64() }
+    let rem_pix = (dest_limit - d) >> 1
+    if n > rem_pix { n = rem_pix }
+    let cur = d
+    if first {
+        for b in 0..n {
+            let p: u16 = if (mask & (1u8 << b.to_u8())) != 0 { fg } else { 0 }
+            dest[cur] = p.to_u8()
+            dest[cur + 1] = (p >> 8).to_u8()
+            cur += 2
+        }
+    } else {
+        for b in 0..n {
+            let p = read_u16_le_slice(dest, cur - row_delta)
+            if (mask & (1u8 << b.to_u8())) != 0 { p ^= fg }
+            dest[cur] = p.to_u8()
+            dest[cur + 1] = (p >> 8).to_u8()
+            cur += 2
+        }
+    }
+    cur
+}
+
+priv fn rle_decode2(src: [u8], mut dest: [u8], row_delta: u64, white: u16) -> (u64, bool) {
+    let dest_limit = dest.len() & (std.u64.MAX - 1)
+    let s: u64 = 0
+    let d: u64 = 0
+    let fg: u16 = white
+    let fg64: u64 = fg.to_u64() * 0x0001000100010001
+    let insert_fg = false
+    let first = true
+    while s < src.len() && d < dest_limit {
+        if first && d >= row_delta {
+            first = false
+            insert_fg = false
+        }
+        let (op, n, ok) = rle_read_header(src, mut s)
+        if !ok { return (d, false) }
+        if op == RLE_OP_BG_RUN {
+            if insert_fg && d < dest_limit {
+                let p = if first { fg } else { read_u16_le_slice(dest, d - row_delta) ^ fg }
+                dest[d] = p.to_u8()
+                dest[d + 1] = (p >> 8).to_u8()
+                d += 2
+                n -= 1
+            }
+            if n > 0 {
+                let avail = dest_limit - d
+                let nb = n.to_u64() * 2
+                let rem = if nb < avail { nb } else { avail }
+                if first {
+                    rle_clear_range(mut dest, d, rem)
+                    d += rem
+                } else if row_delta == 0 {
+                    d += rem
+                } else if row_delta >= 2 {
+                    d = rle_copy_prev_row(mut dest, d, row_delta, rem)
+                } else {
+                    let end = d + rem
+                    while d < end {
+                        let p0 = dest[d - row_delta]
+                        let p1 = dest[d - row_delta + 1]
+                        dest[d] = p0
+                        dest[d + 1] = p1
+                        d += 2
+                    }
+                }
+            }
+            insert_fg = true
+        } else {
+            if op == RLE_OP_SET_FG_RUN {
+                if src.len() - s < 2 { return (d, false) }
+                fg = read_u16_le_slice(src, s)
+                fg64 = fg.to_u64() * 0x0001000100010001
+                s += 2
+            }
+            if op == RLE_OP_SET_FG_RUN || op == RLE_OP_FG_RUN {
+                if n > 0 {
+                    let avail = dest_limit - d
+                    let nb = n.to_u64() * 2
+                    let rem = if nb < avail { nb } else { avail }
+                    let end = d + rem
+                    if first {
+                        while d + 8 <= end {
+                            write_u64_le_slice(mut dest, d, fg64)
+                            d += 8
+                        }
+                        let b0 = fg.to_u8()
+                        let b1 = (fg >> 8).to_u8()
+                        while d < end {
+                            dest[d] = b0
+                            dest[d + 1] = b1
+                            d += 2
+                        }
+                    } else if row_delta >= 8 {
+                        while d + 8 <= end {
+                            write_u64_le_slice(mut dest, d, read_u64_le_slice(dest, d - row_delta) ^ fg64)
+                            d += 8
+                        }
+                        while d < end {
+                            let p = read_u16_le_slice(dest, d - row_delta) ^ fg
+                            dest[d] = p.to_u8()
+                            dest[d + 1] = (p >> 8).to_u8()
+                            d += 2
+                        }
+                    } else {
+                        while d < end {
+                            let p = read_u16_le_slice(dest, d - row_delta) ^ fg
+                            dest[d] = p.to_u8()
+                            dest[d + 1] = (p >> 8).to_u8()
+                            d += 2
+                        }
+                    }
+                }
+            } else if op == RLE_OP_DITHER {
+                if src.len() - s < 4 { return (d, false) }
+                let ab = read_u32_le_slice(src, s)
+                s += 4
+                if n > 0 {
+                    let avail = (dest_limit - d) >> 2
+                    let nu = n.to_u64()
+                    let pairs = if nu < avail { nu } else { avail }
+                    let end = d + pairs * 4
+                    if pairs >= 2 {
+                        let ab64 = ab.to_u64() | (ab.to_u64() << 32)
+                        while d + 8 <= end {
+                            write_u64_le_slice(mut dest, d, ab64)
+                            d += 8
+                        }
+                    }
+                    while d < end {
+                        write_u32_le_slice(mut dest, d, ab)
+                        d += 4
+                    }
+                }
+            } else if op == RLE_OP_COLOR_RUN {
+                if src.len() - s < 2 { return (d, false) }
+                let b0 = src[s]
+                let b1 = src[s + 1]
+                s += 2
+                if n > 0 {
+                    let avail = dest_limit - d
+                    let nb = n.to_u64() * 2
+                    let rem = if nb < avail { nb } else { avail }
+                    let end = d + rem
+                    if rem >= 8 {
+                        let p16 = b0.to_u64() | (b1.to_u64() << 8)
+                        let w = p16 * 0x0001000100010001
+                        while d + 8 <= end {
+                            write_u64_le_slice(mut dest, d, w)
+                            d += 8
+                        }
+                    }
+                    while d < end {
+                        dest[d] = b0
+                        dest[d + 1] = b1
+                        d += 2
+                    }
+                }
+            } else if op == RLE_OP_COLOR_IMG {
+                let nb = if n > 0 { n.to_u64() * 2 } else { 0 }
+                if src.len() - s < nb { return (d, false) }
+                let avail = dest_limit - d
+                let m = if nb < avail { nb } else { avail }
+                rle_copy_from_src(mut dest, d, src, s, m)
+                d += m
+                s += nb
+            } else if op == RLE_OP_SET_FG_BG || op == RLE_OP_FG_BG {
+                if op == RLE_OP_SET_FG_BG {
+                    if src.len() - s < 2 { return (d, false) }
+                    fg = read_u16_le_slice(src, s)
+                    fg64 = fg.to_u64() * 0x0001000100010001
+                    s += 2
+                }
+                let mask_bytes: u64 = if n > 0 { (n.to_u64() + 7) >> 3 } else { 0 }
+                if src.len() - s < mask_bytes { return (d, false) }
+                while n > 0 && d < dest_limit {
+                    d = rle_fgbg2(mut dest, d, dest_limit, row_delta, src[s], fg, fg64, n, first)
+                    s += 1
+                    n -= 8
+                }
+            } else if op == RLE_OP_SPEC_FG_BG1 {
+                d = rle_fgbg2(mut dest, d, dest_limit, row_delta, MASK_SPECIAL_FG_BG1, fg, fg64, 8, first)
+            } else if op == RLE_OP_SPEC_FG_BG2 {
+                d = rle_fgbg2(mut dest, d, dest_limit, row_delta, MASK_SPECIAL_FG_BG2, fg, fg64, 8, first)
+            } else if op == RLE_OP_WHITE {
+                if d < dest_limit {
+                    dest[d] = white.to_u8()
+                    dest[d + 1] = (white >> 8).to_u8()
+                    d += 2
+                }
+            } else if op == RLE_OP_BLACK {
+                if d < dest_limit {
+                    dest[d] = 0
+                    dest[d + 1] = 0
+                    d += 2
+                }
+            }
+            insert_fg = false
+        }
+    }
+    (d, true)
+}
+
+priv fn rle_fgbg3(
+    mut dest: [u8],
+    d: u64,
+    dest_limit: u64,
+    row_delta: u64,
+    mask: u8,
+    fg: u32,
+    fg_w0: u64,
+    fg_w1: u64,
+    fg_w2: u64,
+    n_in: i64,
+    first: bool,
+) -> u64 {
+    if n_in >= 8 && d + 24 <= dest_limit {
+        let x0 = FG_BG_MASK24_0[(mask & 7).to_u64()] & fg_w0
+        let x1 = FG_BG_MASK24_1[((mask >> 2) & 15).to_u64()] & fg_w1
+        let x2 = FG_BG_MASK24_2[(mask >> 5).to_u64()] & fg_w2
+        if first {
+            write_u64_le_slice(mut dest, d, x0)
+            write_u64_le_slice(mut dest, d + 8, x1)
+            write_u64_le_slice(mut dest, d + 16, x2)
+            return d + 24
+        }
+        if row_delta >= 8 {
+            let p0 = read_u64_le_slice(dest, d - row_delta)
+            write_u64_le_slice(mut dest, d, p0 ^ x0)
+            let p1 = read_u64_le_slice(dest, d - row_delta + 8)
+            write_u64_le_slice(mut dest, d + 8, p1 ^ x1)
+            let p2 = read_u64_le_slice(dest, d - row_delta + 16)
+            write_u64_le_slice(mut dest, d + 16, p2 ^ x2)
+            return d + 24
+        }
+    }
+    let n: u64 = if n_in <= 0 { 0 } else if n_in > 8 { 8 } else { n_in.to_u64() }
+    let fb0 = fg.to_u8()
+    let fb1 = (fg >> 8).to_u8()
+    let fb2 = (fg >> 16).to_u8()
+    let cur = d
+    if first {
+        for b in 0..n {
+            if cur >= dest_limit { break }
+            if (mask & (1u8 << b.to_u8())) != 0 {
+                dest[cur] = fb0
+                dest[cur + 1] = fb1
+                dest[cur + 2] = fb2
+            } else {
+                dest[cur] = 0
+                dest[cur + 1] = 0
+                dest[cur + 2] = 0
+            }
+            cur += 3
+        }
+    } else {
+        for b in 0..n {
+            if cur >= dest_limit { break }
+            let p0 = dest[cur - row_delta]
+            let p1 = dest[cur - row_delta + 1]
+            let p2 = dest[cur - row_delta + 2]
+            if (mask & (1u8 << b.to_u8())) != 0 {
+                dest[cur] = p0 ^ fb0
+                dest[cur + 1] = p1 ^ fb1
+                dest[cur + 2] = p2 ^ fb2
+            } else {
+                dest[cur] = p0
+                dest[cur + 1] = p1
+                dest[cur + 2] = p2
+            }
+            cur += 3
+        }
+    }
+    cur
+}
+
+priv fn rle_decode3(src: [u8], mut dest: [u8], row_delta: u64, white: u32) -> (u64, bool) {
+    let dest_limit = (dest.len() / 3) * 3
+    let s: u64 = 0
+    let d: u64 = 0
+    let fg: u32 = white & 0xFFFFFF
+    let (fg_w0, fg_w1, fg_w2) = pack24x8(fg)
+    let insert_fg = false
+    let first = true
+    while s < src.len() && d < dest_limit {
+        if first && d >= row_delta {
+            first = false
+            insert_fg = false
+        }
+        let (op, n, ok) = rle_read_header(src, mut s)
+        if !ok { return (d, false) }
+        if op == RLE_OP_BG_RUN {
+            if insert_fg && d < dest_limit {
+                let fb0 = fg.to_u8()
+                let fb1 = (fg >> 8).to_u8()
+                let fb2 = (fg >> 16).to_u8()
+                if first {
+                    dest[d] = fb0
+                    dest[d + 1] = fb1
+                    dest[d + 2] = fb2
+                } else {
+                    let p0 = dest[d - row_delta]
+                    let p1 = dest[d - row_delta + 1]
+                    let p2 = dest[d - row_delta + 2]
+                    dest[d] = p0 ^ fb0
+                    dest[d + 1] = p1 ^ fb1
+                    dest[d + 2] = p2 ^ fb2
+                }
+                d += 3
+                n -= 1
+            }
+            if n > 0 {
+                let avail = dest_limit - d
+                let nb = n.to_u64() * 3
+                let rem = if nb < avail { nb } else { avail }
+                if first {
+                    rle_clear_range(mut dest, d, rem)
+                    d += rem
+                } else if row_delta == 0 {
+                    d += rem
+                } else if row_delta >= 3 {
+                    d = rle_copy_prev_row(mut dest, d, row_delta, rem)
+                } else {
+                    let end = d + rem
+                    while d < end {
+                        let p0 = dest[d - row_delta]
+                        let p1 = dest[d - row_delta + 1]
+                        let p2 = dest[d - row_delta + 2]
+                        dest[d] = p0
+                        dest[d + 1] = p1
+                        dest[d + 2] = p2
+                        d += 3
+                    }
+                }
+            }
+            insert_fg = true
+        } else {
+            if op == RLE_OP_SET_FG_RUN {
+                if src.len() - s < 3 { return (d, false) }
+                fg = src[s].to_u32() | (src[s + 1].to_u32() << 8) | (src[s + 2].to_u32() << 16)
+                let (w0, w1, w2) = pack24x8(fg)
+                fg_w0 = w0
+                fg_w1 = w1
+                fg_w2 = w2
+                s += 3
+            }
+            if op == RLE_OP_SET_FG_RUN || op == RLE_OP_FG_RUN {
+                if n > 0 {
+                    let avail = dest_limit - d
+                    let nb = n.to_u64() * 3
+                    let rem = if nb < avail { nb } else { avail }
+                    let end = d + rem
+                    let fb0 = fg.to_u8()
+                    let fb1 = (fg >> 8).to_u8()
+                    let fb2 = (fg >> 16).to_u8()
+                    if first {
+                        while d + 24 <= end {
+                            write_u64_le_slice(mut dest, d, fg_w0)
+                            write_u64_le_slice(mut dest, d + 8, fg_w1)
+                            write_u64_le_slice(mut dest, d + 16, fg_w2)
+                            d += 24
+                        }
+                        while d < end {
+                            dest[d] = fb0
+                            dest[d + 1] = fb1
+                            dest[d + 2] = fb2
+                            d += 3
+                        }
+                    } else if row_delta >= 8 {
+                        while d + 24 <= end {
+                            write_u64_le_slice(mut dest, d, read_u64_le_slice(dest, d - row_delta) ^ fg_w0)
+                            write_u64_le_slice(mut dest, d + 8, read_u64_le_slice(dest, d + 8 - row_delta) ^ fg_w1)
+                            write_u64_le_slice(mut dest, d + 16, read_u64_le_slice(dest, d + 16 - row_delta) ^ fg_w2)
+                            d += 24
+                        }
+                        while d < end {
+                            dest[d] = dest[d - row_delta] ^ fb0
+                            dest[d + 1] = dest[d - row_delta + 1] ^ fb1
+                            dest[d + 2] = dest[d - row_delta + 2] ^ fb2
+                            d += 3
+                        }
+                    } else {
+                        while d < end {
+                            let p0 = dest[d - row_delta]
+                            let p1 = dest[d - row_delta + 1]
+                            let p2 = dest[d - row_delta + 2]
+                            dest[d] = p0 ^ fb0
+                            dest[d + 1] = p1 ^ fb1
+                            dest[d + 2] = p2 ^ fb2
+                            d += 3
+                        }
+                    }
+                }
+            } else if op == RLE_OP_DITHER {
+                if src.len() - s < 6 { return (d, false) }
+                let a0 = src[s]
+                let a1 = src[s + 1]
+                let a2 = src[s + 2]
+                let b0 = src[s + 3]
+                let b1 = src[s + 4]
+                let b2 = src[s + 5]
+                s += 6
+                if n >= 4 && d + 24 <= dest_limit {
+                    let ab = a0.to_u64() |
+                        (a1.to_u64() << 8) |
+                        (a2.to_u64() << 16) |
+                        (b0.to_u64() << 24) |
+                        (b1.to_u64() << 32) |
+                        (b2.to_u64() << 40)
+                    let w0 = ab | (ab << 48)
+                    let w1 = (ab >> 16) | (ab << 32)
+                    let w2 = (ab >> 32) | (ab << 16)
+                    while n >= 4 && d + 24 <= dest_limit {
+                        write_u64_le_slice(mut dest, d, w0)
+                        write_u64_le_slice(mut dest, d + 8, w1)
+                        write_u64_le_slice(mut dest, d + 16, w2)
+                        d += 24
+                        n -= 4
+                    }
+                }
+                while n > 0 && d + 6 <= dest_limit {
+                    dest[d] = a0
+                    dest[d + 1] = a1
+                    dest[d + 2] = a2
+                    dest[d + 3] = b0
+                    dest[d + 4] = b1
+                    dest[d + 5] = b2
+                    d += 6
+                    n -= 1
+                }
+            } else if op == RLE_OP_COLOR_RUN {
+                if src.len() - s < 3 { return (d, false) }
+                let b0 = src[s]
+                let b1 = src[s + 1]
+                let b2 = src[s + 2]
+                s += 3
+                if n > 0 {
+                    let avail = dest_limit - d
+                    let nb = n.to_u64() * 3
+                    let rem = if nb < avail { nb } else { avail }
+                    let end = d + rem
+                    if rem >= 24 {
+                        let px = b0.to_u32() | (b1.to_u32() << 8) | (b2.to_u32() << 16)
+                        let (w0, w1, w2) = pack24x8(px)
+                        while d + 24 <= end {
+                            write_u64_le_slice(mut dest, d, w0)
+                            write_u64_le_slice(mut dest, d + 8, w1)
+                            write_u64_le_slice(mut dest, d + 16, w2)
+                            d += 24
+                        }
+                    }
+                    while d < end {
+                        dest[d] = b0
+                        dest[d + 1] = b1
+                        dest[d + 2] = b2
+                        d += 3
+                    }
+                }
+            } else if op == RLE_OP_COLOR_IMG {
+                let nb = if n > 0 { n.to_u64() * 3 } else { 0 }
+                if src.len() - s < nb { return (d, false) }
+                let avail = dest_limit - d
+                let m = if nb < avail { nb } else { avail }
+                rle_copy_from_src(mut dest, d, src, s, m)
+                d += m
+                s += nb
+            } else if op == RLE_OP_SET_FG_BG || op == RLE_OP_FG_BG {
+                if op == RLE_OP_SET_FG_BG {
+                    if src.len() - s < 3 { return (d, false) }
+                    fg = src[s].to_u32() | (src[s + 1].to_u32() << 8) | (src[s + 2].to_u32() << 16)
+                    let (w0, w1, w2) = pack24x8(fg)
+                    fg_w0 = w0
+                    fg_w1 = w1
+                    fg_w2 = w2
+                    s += 3
+                }
+                let mask_bytes: u64 = if n > 0 { (n.to_u64() + 7) >> 3 } else { 0 }
+                if src.len() - s < mask_bytes { return (d, false) }
+                while n > 0 && d < dest_limit {
+                    d = rle_fgbg3(mut dest, d, dest_limit, row_delta, src[s], fg, fg_w0, fg_w1, fg_w2, n, first)
+                    s += 1
+                    n -= 8
+                }
+            } else if op == RLE_OP_SPEC_FG_BG1 {
+                d = rle_fgbg3(mut dest, d, dest_limit, row_delta, MASK_SPECIAL_FG_BG1, fg, fg_w0, fg_w1, fg_w2, 8, first)
+            } else if op == RLE_OP_SPEC_FG_BG2 {
+                d = rle_fgbg3(mut dest, d, dest_limit, row_delta, MASK_SPECIAL_FG_BG2, fg, fg_w0, fg_w1, fg_w2, 8, first)
+            } else if op == RLE_OP_WHITE {
+                if d < dest_limit {
+                    dest[d] = white.to_u8()
+                    dest[d + 1] = (white >> 8).to_u8()
+                    dest[d + 2] = (white >> 16).to_u8()
+                    d += 3
+                }
+            } else if op == RLE_OP_BLACK {
+                if d < dest_limit {
+                    dest[d] = 0
+                    dest[d + 1] = 0
+                    dest[d + 2] = 0
+                    d += 3
+                }
+            }
+            insert_fg = false
+        }
+    }
+    (d, true)
+}
+
+priv fn rle_fgbg4(
+    mut dest: [u8],
+    d: u64,
+    dest_limit: u64,
+    row_delta: u64,
+    mask: u8,
+    fg: u32,
+    fg64: u64,
+    n_in: i64,
+    first: bool,
+) -> u64 {
+    if n_in >= 8 && d + 32 <= dest_limit {
+        let m0 = FG_BG_MASK32[(mask & 3).to_u64()] & fg64
+        let m1 = FG_BG_MASK32[((mask >> 2) & 3).to_u64()] & fg64
+        let m2 = FG_BG_MASK32[((mask >> 4) & 3).to_u64()] & fg64
+        let m3 = FG_BG_MASK32[(mask >> 6).to_u64()] & fg64
+        if first {
+            write_u64_le_slice(mut dest, d, m0)
+            write_u64_le_slice(mut dest, d + 8, m1)
+            write_u64_le_slice(mut dest, d + 16, m2)
+            write_u64_le_slice(mut dest, d + 24, m3)
+            return d + 32
+        }
+        if row_delta >= 8 {
+            let p0 = read_u64_le_slice(dest, d - row_delta)
+            write_u64_le_slice(mut dest, d, p0 ^ m0)
+            let p1 = read_u64_le_slice(dest, d - row_delta + 8)
+            write_u64_le_slice(mut dest, d + 8, p1 ^ m1)
+            let p2 = read_u64_le_slice(dest, d - row_delta + 16)
+            write_u64_le_slice(mut dest, d + 16, p2 ^ m2)
+            let p3 = read_u64_le_slice(dest, d - row_delta + 24)
+            write_u64_le_slice(mut dest, d + 24, p3 ^ m3)
+            return d + 32
+        }
+    }
+    let n: u64 = if n_in <= 0 { 0 } else if n_in > 8 { 8 } else { n_in.to_u64() }
+    let rem_pix = (dest_limit - d) >> 2
+    if n > rem_pix { n = rem_pix }
+    let cur = d
+    if first {
+        for b in 0..n {
+            let p: u32 = if (mask & (1u8 << b.to_u8())) != 0 { fg } else { 0 }
+            write_u32_le_slice(mut dest, cur, p)
+            cur += 4
+        }
+    } else {
+        for b in 0..n {
+            let p = read_u32_le_slice(dest, cur - row_delta)
+            if (mask & (1u8 << b.to_u8())) != 0 { p ^= fg }
+            write_u32_le_slice(mut dest, cur, p)
+            cur += 4
+        }
+    }
+    cur
+}
+
+priv fn rle_decode4(src: [u8], mut dest: [u8], row_delta: u64, white: u32) -> (u64, bool) {
+    let dest_limit = dest.len() & (std.u64.MAX - 3)
+    let s: u64 = 0
+    let d: u64 = 0
+    let fg: u32 = white
+    let fg64: u64 = fg.to_u64() | (fg.to_u64() << 32)
+    let insert_fg = false
+    let first = true
+    while s < src.len() && d < dest_limit {
+        if first && d >= row_delta {
+            first = false
+            insert_fg = false
+        }
+        let (op, n, ok) = rle_read_header(src, mut s)
+        if !ok { return (d, false) }
+        if op == RLE_OP_BG_RUN {
+            if insert_fg && d < dest_limit {
+                let p = if first { fg } else { read_u32_le_slice(dest, d - row_delta) ^ fg }
+                write_u32_le_slice(mut dest, d, p)
+                d += 4
+                n -= 1
+            }
+            if n > 0 {
+                let avail = dest_limit - d
+                let nb = n.to_u64() * 4
+                let rem = if nb < avail { nb } else { avail }
+                if first {
+                    rle_clear_range(mut dest, d, rem)
+                    d += rem
+                } else if row_delta == 0 {
+                    d += rem
+                } else if row_delta >= 4 {
+                    d = rle_copy_prev_row(mut dest, d, row_delta, rem)
+                } else {
+                    let end = d + rem
+                    while d < end {
+                        write_u32_le_slice(mut dest, d, read_u32_le_slice(dest, d - row_delta))
+                        d += 4
+                    }
+                }
+            }
+            insert_fg = true
+        } else {
+            if op == RLE_OP_SET_FG_RUN {
+                if src.len() - s < 4 { return (d, false) }
+                fg = read_u32_le_slice(src, s)
+                fg64 = fg.to_u64() | (fg.to_u64() << 32)
+                s += 4
+            }
+            if op == RLE_OP_SET_FG_RUN || op == RLE_OP_FG_RUN {
+                if n > 0 {
+                    let avail = dest_limit - d
+                    let nb = n.to_u64() * 4
+                    let rem = if nb < avail { nb } else { avail }
+                    let end = d + rem
+                    if first {
+                        while d + 8 <= end {
+                            write_u64_le_slice(mut dest, d, fg64)
+                            d += 8
+                        }
+                        if d < end {
+                            write_u32_le_slice(mut dest, d, fg)
+                            d += 4
+                        }
+                    } else if row_delta >= 8 {
+                        while d + 8 <= end {
+                            write_u64_le_slice(mut dest, d, read_u64_le_slice(dest, d - row_delta) ^ fg64)
+                            d += 8
+                        }
+                        if d < end {
+                            write_u32_le_slice(mut dest, d, read_u32_le_slice(dest, d - row_delta) ^ fg)
+                            d += 4
+                        }
+                    } else {
+                        while d < end {
+                            write_u32_le_slice(mut dest, d, read_u32_le_slice(dest, d - row_delta) ^ fg)
+                            d += 4
+                        }
+                    }
+                }
+            } else if op == RLE_OP_DITHER {
+                if src.len() - s < 8 { return (d, false) }
+                let ab64 = read_u64_le_slice(src, s)
+                s += 8
+                if n > 0 {
+                    let avail = (dest_limit - d) >> 3
+                    let nu = n.to_u64()
+                    let pairs = if nu < avail { nu } else { avail }
+                    for _ in 0..pairs {
+                        write_u64_le_slice(mut dest, d, ab64)
+                        d += 8
+                    }
+                }
+            } else if op == RLE_OP_COLOR_RUN {
+                if src.len() - s < 4 { return (d, false) }
+                let p = read_u32_le_slice(src, s)
+                s += 4
+                if n > 0 {
+                    let avail = dest_limit - d
+                    let nb = n.to_u64() * 4
+                    let rem = if nb < avail { nb } else { avail }
+                    let end = d + rem
+                    let w = p.to_u64() | (p.to_u64() << 32)
+                    while d + 8 <= end {
+                        write_u64_le_slice(mut dest, d, w)
+                        d += 8
+                    }
+                    if d < end {
+                        write_u32_le_slice(mut dest, d, p)
+                        d += 4
+                    }
+                }
+            } else if op == RLE_OP_COLOR_IMG {
+                let nb = if n > 0 { n.to_u64() * 4 } else { 0 }
+                if src.len() - s < nb { return (d, false) }
+                let avail = dest_limit - d
+                let m = if nb < avail { nb } else { avail }
+                rle_copy_from_src(mut dest, d, src, s, m)
+                d += m
+                s += nb
+            } else if op == RLE_OP_SET_FG_BG || op == RLE_OP_FG_BG {
+                if op == RLE_OP_SET_FG_BG {
+                    if src.len() - s < 4 { return (d, false) }
+                    fg = read_u32_le_slice(src, s)
+                    fg64 = fg.to_u64() | (fg.to_u64() << 32)
+                    s += 4
+                }
+                let mask_bytes: u64 = if n > 0 { (n.to_u64() + 7) >> 3 } else { 0 }
+                if src.len() - s < mask_bytes { return (d, false) }
+                while n > 0 && d < dest_limit {
+                    d = rle_fgbg4(mut dest, d, dest_limit, row_delta, src[s], fg, fg64, n, first)
+                    s += 1
+                    n -= 8
+                }
+            } else if op == RLE_OP_SPEC_FG_BG1 {
+                d = rle_fgbg4(mut dest, d, dest_limit, row_delta, MASK_SPECIAL_FG_BG1, fg, fg64, 8, first)
+            } else if op == RLE_OP_SPEC_FG_BG2 {
+                d = rle_fgbg4(mut dest, d, dest_limit, row_delta, MASK_SPECIAL_FG_BG2, fg, fg64, 8, first)
+            } else if op == RLE_OP_WHITE {
+                if d < dest_limit {
+                    write_u32_le_slice(mut dest, d, white)
+                    d += 4
+                }
+            } else if op == RLE_OP_BLACK {
+                if d < dest_limit {
+                    write_u32_le_slice(mut dest, d, 0)
+                    d += 4
+                }
+            }
+            insert_fg = false
+        }
+    }
+    (d, true)
+}
+
+/// Decodes interleaved RLE bitmap data into `dest`, returning `(bytes_written, ok)`.
+/// Returns `false` if the stream ends inside an order or `bpp` is outside `1..=4`.
+pub fn rle_decode_to(src: [u8], mut dest: [u8], row_delta: u64, bpp: u64, white: u32) -> (u64, bool) {
+    if bpp == 1 {
+        rle_decode1(src, mut dest, row_delta, white.to_u8())
+    } else if bpp == 2 {
+        rle_decode2(src, mut dest, row_delta, white.to_u16())
+    } else if bpp == 3 {
+        rle_decode3(src, mut dest, row_delta, white)
+    } else if bpp == 4 {
+        rle_decode4(src, mut dest, row_delta, white)
+    } else {
+        (0, false)
+    }
+}
+
+/// Decompresses interleaved RLE bitmap data into `dest` for `bpp` bytes per pixel (`1..=4`).
+pub fn decompress_rle(src: [u8], mut dest: [u8], row_delta: u64, bpp: u64, white: u32) -> bool {
+    let (_, ok) = rle_decode_to(src, mut dest, row_delta, bpp, white)
+    ok
+}
+
+/// Decompresses 8-bit RLE-encoded bitmap data into `dest`.
+pub fn decompress_rle8(src: [u8], mut dest: [u8], row_delta: u64) -> bool {
+    decompress_rle(src, mut dest, row_delta, 1, 0xFF)
+}
+
+/// Decompresses 15-bit RLE-encoded bitmap data into `dest`.
+pub fn decompress_rle15(src: [u8], mut dest: [u8], row_delta: u64) -> bool {
+    decompress_rle(src, mut dest, row_delta, 2, 0x7FFF)
+}
+
+/// Decompresses 16-bit RLE-encoded bitmap data into `dest`.
+pub fn decompress_rle16(src: [u8], mut dest: [u8], row_delta: u64) -> bool {
+    decompress_rle(src, mut dest, row_delta, 2, 0xFFFF)
+}
+
+/// Decompresses 24-bit RLE-encoded bitmap data into `dest`.
+pub fn decompress_rle24(src: [u8], mut dest: [u8], row_delta: u64) -> bool {
+    decompress_rle(src, mut dest, row_delta, 3, 0xFFFFFF)
+}
+
+/// Decompresses 32-bit RLE-encoded bitmap data into `dest`.
+pub fn decompress_rle32(src: [u8], mut dest: [u8], row_delta: u64) -> bool {
+    decompress_rle(src, mut dest, row_delta, 4, 0xFFFFFFFF)
+}

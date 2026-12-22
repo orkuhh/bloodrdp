@@ -1,0 +1,73 @@
+namespace codec
+
+/// Sentinel constant indicating the codec package is wired in the workspace.
+pub const READY: bool = true
+
+/// Failure returned by codec decoders and security header helpers.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidDimensions { width: u64, height: u64, msg: str }
+    InvalidDestination { msg: str }
+    InvalidHeader { msg: str }
+    InvalidColorLoss { value: u8 }
+    UnsupportedSubsampling
+    TruncatedData { msg: str }
+    TooManyPixels
+    CorruptStream { msg: str }
+    Format { msg: str }
+}
+
+/// Validates framebuffer dimensions against `wire` limits (1..=8192 per side, <= 256 MiB RGBA32).
+/// Returns the exact packed RGBA32 byte count (`width * height * 4`).
+pub fn validate_dimensions(width: u64, height: u64) -> u64 fails { Error } {
+    try { wire.validate_framebuffer_dimensions(width, height)? }
+    catch {
+        wire.DimensionError { width: w, height: h, msg } => {
+            fail .InvalidDimensions { width: w, height: h, msg }
+        }
+    }
+}
+
+/// Validates framebuffer dimensions and verifies `dst_len` covers `height` rows of `width * 4`
+/// bytes laid out with row stride `dst_stride`, guarding against integer overflow.
+pub fn validate_dst(dst_len: u64, dst_stride: u64, width: u64, height: u64) -> u64 fails { Error } {
+    let rgba_len = validate_dimensions(width, height)?
+    let row_bytes = width * 4
+    if dst_stride < row_bytes {
+        fail .InvalidDestination {
+            msg: "destination stride $dst_stride smaller than row width $row_bytes",
+        }
+    }
+    if height > 1 && dst_stride > (std.u64.MAX - row_bytes) / (height - 1) {
+        fail .InvalidDestination {
+            msg: "destination stride $dst_stride overflows for height $height",
+        }
+    }
+    let needed = (height - 1) * dst_stride + row_bytes
+    if dst_len < needed {
+        fail .InvalidDestination {
+            msg: "destination buffer $dst_len smaller than required $needed bytes",
+        }
+    }
+    rgba_len
+}
+
+/// Encodes a UTF-8 string into UTF-16LE bytes (delegating to `wire.encode_utf16_le`).
+pub fn encode_utf16_le(s: str) -> Vec<u8> {
+    wire.encode_utf16_le(s)
+}
+
+/// Wraps `data` with a 4-byte RDP Basic Security Header (`flag: u16 LE`, `flagsHi: 0u16 LE`).
+pub fn wrap_security_flag(flag: u16, data: [u8]) -> Vec<u8> {
+    wire.wrap_security_flag(flag, data)
+}
+
+/// Reads and returns `(flag, header_len)` from a 4-byte RDP Basic Security Header.
+pub fn unwrap_security_flag(data: [u8]) -> (u16, u64) fails { Error } {
+    try { wire.unwrap_security_flag(data)? }
+    catch {
+        wire.FormatError { msg } => {
+            fail .Format { msg }
+        }
+    }
+}

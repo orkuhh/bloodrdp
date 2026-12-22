@@ -1,0 +1,211 @@
+namespace connect
+
+priv fn parse_u64_or(s: Option<str>, default_val: u64) -> u64 {
+    if s is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            let parsed: Option<u64> = try std.num.parse_u64(trimmed)
+            if parsed is .Some(v) {
+                return v
+            }
+        }
+    }
+    default_val
+}
+
+priv fn parse_bool_env(s: Option<str>, default_val: bool) -> bool {
+    if s is .Some(raw) {
+        let v = raw.trim()
+        if v == "1" || v == "true" || v == "TRUE" || v == "yes" {
+            return true
+        }
+        if v == "0" || v == "false" || v == "FALSE" || v == "no" {
+            return false
+        }
+    }
+    default_val
+}
+
+priv fn write_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: RDP_HOST=<host> RDP_USER=<user> RDP_PASSWORD=<password> bloodrdp-connect")
+    std.sys.Stdio.eprintln("optional: RDP_PORT=3389 RDP_WIDTH=1280 RDP_HEIGHT=720 RDP_NLA=1 RDP_INSECURE=0 RDP_MAX_EVENTS=64")
+}
+
+priv fn run_session(
+    move config: rdp.ClientConfig,
+    max_events: u64,
+) needs { wire.Transport, wire.CertVerifier, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.Log }
+    fails { rdp.Error } {
+    let client = rdp.Client.new(move config)
+    defer rdp.Client.close(move client)
+
+    client.connect()?
+    let (w, h) = client.desktop_size()
+    std.Log.info("Connected to remote desktop ${w}x${h}")
+    if (try std.sys.Stdio.write_out("connected: ${w}x${h}\n")) is .Err(err) {
+        std.Log.warn("Failed to write stdout: ${std.text.show(err)}")
+    }
+
+    for _ in 0..max_events {
+        let ev = match (try client.next_event()) {
+            .Ok(e) => e
+            .Err(err) => {
+                std.Log.warn("Event loop ended: ${err.message()}")
+                break
+            }
+        }
+        match ev {
+            .DisplayUpdate(data) => {
+                std.Log.debug("DisplayUpdate: ${data.len()} bytes")
+            }
+            .Reactivated { width, height } => {
+                std.Log.info("Session reactivated: ${width}x${height}")
+            }
+            .GraphicsOpened => {
+                std.Log.info("EGFX graphics pipeline opened")
+            }
+            .GraphicsData(pdus) => {
+                std.Log.debug("EGFX GraphicsData: ${pdus.len()} bytes")
+                client.recycle_graphics_buf(move pdus)
+            }
+            .GraphicsClosed => {
+                std.Log.info("EGFX graphics pipeline closed")
+            }
+            .DisplayControlReady => {
+                std.Log.info("MS-RDPEDISP display control ready")
+            }
+            .AudioFormats(formats) => {
+                std.Log.info("RDPSND negotiated ${formats.len()} format(s)")
+            }
+            .AudioWave { data, timestamp, .. } => {
+                std.Log.debug("RDPSND AudioWave ts=$timestamp len=${data.len()}")
+            }
+            .AudioVolume { left, right } => {
+                std.Log.debug("RDPSND AudioVolume left=$left right=$right")
+            }
+            .AudioClose => {
+                std.Log.info("RDPSND closed by server")
+            }
+            .StaticChannelData { name, data } => {
+                std.Log.debug("Static channel $name: ${data.len()} bytes")
+            }
+            .DynamicChannelOpened { name, channel_id } => {
+                std.Log.info("Dynamic channel opened: $name (id=$channel_id)")
+            }
+            .DynamicChannelData { name, channel_id, data } => {
+                std.Log.debug("Dynamic channel $name (id=$channel_id): ${data.len()} bytes")
+            }
+            .DynamicChannelClosed { name, channel_id } => {
+                std.Log.info("Dynamic channel closed: $name (id=$channel_id)")
+            }
+            .NetMetricsUpdated(m) => {
+                std.Log.info("NetMetrics: base_rtt=${m.base_rtt_ns}ns rtt=${m.rtt_ns}ns bw=${m.bandwidth_kbps}kbps")
+            }
+        }
+    }
+
+    if (try client.disconnect()) is .Err(err) {
+        std.Log.warn("Disconnect warning: ${err.message()}")
+    }
+}
+
+priv layer StderrLog: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool {
+        level.severity() >= std.log.Level.Info.severity()
+    }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        if level.severity() >= std.log.Level.Info.severity() {
+            std.sys.Stdio.eprintln("[${level.as_str()}] $msg")
+        }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+    fn end_span(move _open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = _open.into_parts()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let host_opt = std.sys.Env.var("RDP_HOST")
+        let user_opt = std.sys.Env.var("RDP_USER")
+        let pass_opt = std.sys.Env.var("RDP_PASSWORD")
+        let .Some(host) = host_opt else {
+            write_usage()
+            return 1u8
+        }
+        let .Some(user) = user_opt else {
+            write_usage()
+            return 1u8
+        }
+        let .Some(password) = pass_opt else {
+            write_usage()
+            return 1u8
+        }
+        if host.trim().is_empty() || user.trim().is_empty() {
+            write_usage()
+            return 1u8
+        }
+
+        let port_opt = std.sys.Env.var("RDP_PORT")
+        let addr: str = if port_opt is .Some(p) {
+            let trimmed_p = p.trim()
+            if trimmed_p.is_empty() {
+                host.clone()
+            } else if host.contains(":") && !host.starts_with("[") {
+                "[$host]:$trimmed_p"
+            } else {
+                "$host:$trimmed_p"
+            }
+        } else {
+            host.clone()
+        }
+        let width = parse_u64_or(std.sys.Env.var("RDP_WIDTH"), 1280)
+        let height = parse_u64_or(std.sys.Env.var("RDP_HEIGHT"), 720)
+        let use_nla = parse_bool_env(std.sys.Env.var("RDP_NLA"), true)
+        let insecure = parse_bool_env(std.sys.Env.var("RDP_INSECURE"), false)
+        let max_events = parse_u64_or(std.sys.Env.var("RDP_MAX_EVENTS"), 64)
+
+        let config = rdp.ClientConfig.new(addr, user, password, width, height, 32)
+            .with_use_nla(use_nla)
+            .with_tls_config(insecure, "")
+            .with_display_control(true)
+            .with_graphics(true)
+            .with_audio(true)
+
+        let (dial_addr, _) = rdp.normalize_rdp_addr(addr)
+        let conn = try {
+            rdp.TcpConn.connect(dial_addr, 10_000)?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("connect failed: ${err.msg}")
+                return 1u8
+            }
+        }
+
+        if insecure {
+            let res = provide { wire.Transport.Tcp(move conn), wire.CertVerifier.AllowAll, StderrLog } {
+                try run_session(move config, max_events)
+            }
+            match res {
+                .Ok(_) => 0u8
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("rdp error: ${err.message()}")
+                    1u8
+                }
+            }
+        } else {
+            let res = provide { wire.Transport.Tcp(move conn), wire.CertVerifier.RejectAll, StderrLog } {
+                try run_session(move config, max_events)
+            }
+            match res {
+                .Ok(_) => 0u8
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("rdp error: ${err.message()}")
+                    1u8
+                }
+            }
+        }
+    }
+}

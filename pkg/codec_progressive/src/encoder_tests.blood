@@ -1,0 +1,701 @@
+namespace codec_progressive
+
+// Test-side encoders ported from codec/progressive/encode_test.go.
+// There are no public MS-RDPEGFX progressive test vectors (Microsoft samples are NDA-only),
+// so these encoders generate valid streams for round-trip and convergence verification.
+
+@derive(Copy)
+priv struct TestRng {
+    priv state: u64
+}
+
+priv fn new_test_rng(seed: u64) -> TestRng {
+    let s = seed ^ 0x9E3779B97F4A7C15
+    if s == 0 {
+        TestRng { state: 1 }
+    } else {
+        TestRng { state: s }
+    }
+}
+
+@overflow(wrap)
+priv fn rng_next_u64(mut r: TestRng) -> u64 {
+    let x = r.state
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    r.state = x
+    x
+}
+
+priv fn rng_intn(mut r: TestRng, bound: u64) -> u64 {
+    if bound == 0 {
+        0
+    } else {
+        rng_next_u64(mut r) % bound
+    }
+}
+
+priv fn rng_i16(mut r: TestRng) -> i16 {
+    (rng_next_u64(mut r) & 0xFFFF).to_u16().to_i16()
+}
+
+priv struct SurfaceBuf {
+    priv w: u64
+    priv h: u64
+    priv stride: u64
+    priv pix: Vec<u8>
+}
+
+priv fn new_surface_buf(w: u64, h: u64) -> SurfaceBuf {
+    let stride = w * 4
+    let n = h * stride
+    let b = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..(w * h) {
+        b.push_byte(1)
+        b.push_byte(2)
+        b.push_byte(3)
+        b.push_byte(4)
+    }
+    SurfaceBuf { w, h, stride, pix: std.bytes.Bytes.into_vec(move b) }
+}
+
+priv fn pixel_eq(s: SurfaceBuf, x: u64, y: u64, r: u8, g: u8, b: u8, a: u8) -> bool {
+    let off = y * s.stride + x * 4
+    s.pix[off] == r && s.pix[off + 1] == g && s.pix[off + 2] == b && s.pix[off + 3] == a
+}
+
+priv fn push_block(mut out: std.bytes.Bytes, typ: u16, body: [u8]) {
+    out.push_u16_le(typ)
+    out.push_u32_le((6 + body.len()).to_u32())
+    out.push_bytes(body)
+}
+
+priv fn build_sync_block(mut out: std.bytes.Bytes) {
+    let b = std.bytes.Bytes.with_capacity(6)
+    b.push_u32_le(SYNC_MAGIC)
+    b.push_u16_le(SYNC_VERSION)
+    push_block(mut out, BLOCK_SYNC, b.view_of())
+}
+
+priv fn build_context_block(mut out: std.bytes.Bytes, flags: u8) {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_byte(0)
+    b.push_u16_le(64)
+    b.push_byte(flags)
+    push_block(mut out, BLOCK_CONTEXT, b.view_of())
+}
+
+priv fn build_frame_begin_block(mut out: std.bytes.Bytes, idx: u32, regions: u16) {
+    let b = std.bytes.Bytes.with_capacity(6)
+    b.push_u32_le(idx)
+    b.push_u16_le(regions)
+    push_block(mut out, BLOCK_FRAME_BEGIN, b.view_of())
+}
+
+priv fn build_frame_end_block(mut out: std.bytes.Bytes) {
+    let empty: [u8; 0] = []
+    push_block(mut out, BLOCK_FRAME_END, empty)
+}
+
+priv fn push_packed_quant(mut out: std.bytes.Bytes, q: codec_rfx.Quant) {
+    for i in 0..5u64 {
+        out.push_byte((q.values[2 * i] & 0x0F) | (q.values[2 * i + 1] << 4))
+    }
+}
+
+priv fn uniform_quant(v: u8) -> codec_rfx.Quant {
+    codec_rfx.Quant { values: [v; 10] }
+}
+
+priv fn build_simple_tile(
+    qi: [u8; 3],
+    x: u16,
+    y: u16,
+    flags: u8,
+    y_data: [u8],
+    cb_data: [u8],
+    cr_data: [u8],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16 + y_data.len() + cb_data.len() + cr_data.len())
+    b.push_byte(qi[0])
+    b.push_byte(qi[1])
+    b.push_byte(qi[2])
+    b.push_u16_le(x)
+    b.push_u16_le(y)
+    b.push_byte(flags)
+    b.push_u16_le(y_data.len().to_u16())
+    b.push_u16_le(cb_data.len().to_u16())
+    b.push_u16_le(cr_data.len().to_u16())
+    b.push_u16_le(0)
+    b.push_bytes(y_data)
+    b.push_bytes(cb_data)
+    b.push_bytes(cr_data)
+    let out = std.bytes.Bytes.with_capacity(6 + b.len())
+    push_block(mut out, BLOCK_TILE_SIMPLE, b.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_first_tile(
+    qi: [u8; 3],
+    x: u16,
+    y: u16,
+    flags: u8,
+    quality: u8,
+    y_data: [u8],
+    cb_data: [u8],
+    cr_data: [u8],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(17 + y_data.len() + cb_data.len() + cr_data.len())
+    b.push_byte(qi[0])
+    b.push_byte(qi[1])
+    b.push_byte(qi[2])
+    b.push_u16_le(x)
+    b.push_u16_le(y)
+    b.push_byte(flags)
+    b.push_byte(quality)
+    b.push_u16_le(y_data.len().to_u16())
+    b.push_u16_le(cb_data.len().to_u16())
+    b.push_u16_le(cr_data.len().to_u16())
+    b.push_u16_le(0)
+    b.push_bytes(y_data)
+    b.push_bytes(cb_data)
+    b.push_bytes(cr_data)
+    let out = std.bytes.Bytes.with_capacity(6 + b.len())
+    push_block(mut out, BLOCK_TILE_FIRST, b.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_upgrade_tile(
+    qi: [u8; 3],
+    x: u16,
+    y: u16,
+    quality: u8,
+    y_srl: [u8],
+    y_raw: [u8],
+    cb_srl: [u8],
+    cb_raw: [u8],
+    cr_srl: [u8],
+    cr_raw: [u8],
+) -> Vec<u8> {
+    let payload = y_srl.len() + y_raw.len() + cb_srl.len() + cb_raw.len() + cr_srl.len() + cr_raw.len()
+    let b = std.bytes.Bytes.with_capacity(20 + payload)
+    b.push_byte(qi[0])
+    b.push_byte(qi[1])
+    b.push_byte(qi[2])
+    b.push_u16_le(x)
+    b.push_u16_le(y)
+    b.push_byte(quality)
+    b.push_u16_le(y_srl.len().to_u16())
+    b.push_u16_le(y_raw.len().to_u16())
+    b.push_u16_le(cb_srl.len().to_u16())
+    b.push_u16_le(cb_raw.len().to_u16())
+    b.push_u16_le(cr_srl.len().to_u16())
+    b.push_u16_le(cr_raw.len().to_u16())
+    b.push_bytes(y_srl)
+    b.push_bytes(y_raw)
+    b.push_bytes(cb_srl)
+    b.push_bytes(cb_raw)
+    b.push_bytes(cr_srl)
+    b.push_bytes(cr_raw)
+    let out = std.bytes.Bytes.with_capacity(6 + b.len())
+    push_block(mut out, BLOCK_TILE_UPGRADE, b.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_region_block(
+    rects: [Rect],
+    quants: [codec_rfx.Quant],
+    progs: [ProgQuant],
+    flags: u8,
+    tiles: [Vec<u8>],
+) -> Vec<u8> {
+    let tiles_bytes = std.bytes.Bytes.new()
+    for i in 0..tiles.len() {
+        tiles_bytes.push_bytes(tiles[i].view_of())
+    }
+    let body_cap = 12 + rects.len() * 8 + quants.len() * 5 + progs.len() * 16 + tiles_bytes.len()
+    let b = std.bytes.Bytes.with_capacity(body_cap)
+    b.push_byte(64)
+    b.push_u16_le(rects.len().to_u16())
+    b.push_byte(quants.len().to_u8())
+    b.push_byte(progs.len().to_u8())
+    b.push_byte(flags)
+    b.push_u16_le(tiles.len().to_u16())
+    b.push_u32_le(tiles_bytes.len().to_u32())
+    for i in 0..rects.len() {
+        b.push_u16_le(rects[i].x.to_u16())
+        b.push_u16_le(rects[i].y.to_u16())
+        b.push_u16_le(rects[i].width.to_u16())
+        b.push_u16_le(rects[i].height.to_u16())
+    }
+    for i in 0..quants.len() {
+        push_packed_quant(mut b, quants[i])
+    }
+    for i in 0..progs.len() {
+        b.push_byte(progs[i].quality)
+        push_packed_quant(mut b, progs[i].q[0])
+        push_packed_quant(mut b, progs[i].q[1])
+        push_packed_quant(mut b, progs[i].q[2])
+    }
+    b.push_bytes(tiles_bytes.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(6 + b.len())
+    push_block(mut out, BLOCK_REGION, b.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_message(region_bytes: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40 + region_bytes.len())
+    build_sync_block(mut out)
+    build_context_block(mut out, FLAG_SUBBAND_DIFFING)
+    build_frame_begin_block(mut out, 1, 1)
+    out.push_bytes(region_bytes)
+    build_frame_end_block(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_message_regions(regions: [Vec<u8>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    build_sync_block(mut out)
+    build_context_block(mut out, FLAG_SUBBAND_DIFFING)
+    build_frame_begin_block(mut out, 1, regions.len().to_u16())
+    for i in 0..regions.len() {
+        out.push_bytes(regions[i].view_of())
+    }
+    build_frame_end_block(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct BitWriter {
+    priv out: std.bytes.Bytes
+    priv acc: u8
+    priv nacc: u64
+}
+
+priv fn new_bit_writer() -> BitWriter {
+    BitWriter { out: std.bytes.Bytes.new(), acc: 0, nacc: 0 }
+}
+
+priv fn bw_put(mut w: BitWriter, n: u64, v: u32) {
+    let rem = n
+    while rem > 0 {
+        let bit = ((v >> (rem - 1).to_u32()) & 1).to_u8()
+        w.acc = (w.acc << 1) | bit
+        w.nacc += 1
+        if w.nacc == 8 {
+            w.out.push_byte(w.acc)
+            w.acc = 0
+            w.nacc = 0
+        }
+        rem -= 1
+    }
+}
+
+priv fn bw_finish(move w: BitWriter) -> Vec<u8> {
+    if w.nacc > 0 {
+        w.out.push_byte(w.acc << (8 - w.nacc).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move w.out)
+}
+
+priv fn rlgr_update_param(mut p: u32, delta: i32) -> u32 {
+    let v = p.to_i32() + delta
+    if v < 0 {
+        p = 0
+    } else if v > 80 {
+        p = 80
+    } else {
+        p = v.to_u32()
+    }
+    p >> 3
+}
+
+priv fn rlgr_code_gr(mut w: BitWriter, mut krp: u32, val: u32) {
+    let kr = krp >> 3
+    let vk = val >> kr
+    for _ in 0..vk {
+        bw_put(mut w, 1, 1)
+    }
+    bw_put(mut w, 1, 0)
+    if kr > 0 {
+        bw_put(mut w, kr.to_u64(), val & ((1u32 << kr) - 1))
+    }
+    if vk == 0 {
+        let _ = rlgr_update_param(mut krp, -2)
+    } else if vk > 1 {
+        let _ = rlgr_update_param(mut krp, vk.to_i32())
+    }
+}
+
+priv fn rlgr1_encode(data: [i16]) -> Vec<u8> {
+    let w = new_bit_writer()
+    let k: u32 = 1
+    let kp: u32 = 8
+    let krp: u32 = 8
+    let i: u64 = 0
+    while i < data.len() {
+        if k != 0 {
+            let zeros: u32 = 0
+            let val: i16 = data[i]
+            i += 1
+            while val == 0 && i < data.len() {
+                zeros += 1
+                val = data[i]
+                i += 1
+            }
+            if val == 0 && i == data.len() {
+                zeros += 1
+            }
+            while zeros >= (1u32 << k) {
+                bw_put(mut w, 1, 0)
+                zeros -= 1u32 << k
+                k = rlgr_update_param(mut kp, 4)
+            }
+            bw_put(mut w, 1, 1)
+            bw_put(mut w, k.to_u64(), zeros)
+            let mag: u32 = if val < 0 {
+                bw_put(mut w, 1, 1)
+                (-val.to_i32()).to_u32()
+            } else {
+                bw_put(mut w, 1, 0)
+                val.to_i32().to_u32()
+            }
+            if mag > 0 {
+                mag -= 1
+            }
+            rlgr_code_gr(mut w, mut krp, mag)
+            k = rlgr_update_param(mut kp, -6)
+        } else {
+            let v = data[i].to_i32()
+            i += 1
+            let mapped: u32 = if v >= 0 {
+                (2 * v).to_u32()
+            } else {
+                (-2 * v - 1).to_u32()
+            }
+            rlgr_code_gr(mut w, mut krp, mapped)
+            if mapped != 0 {
+                k = rlgr_update_param(mut kp, -3)
+            } else {
+                k = rlgr_update_param(mut kp, 3)
+            }
+        }
+    }
+    bw_finish(move w)
+}
+
+@overflow(wrap)
+priv fn encode_component(c: [i16], extrapolate: bool) -> Vec<u8> {
+    let ll3 = if extrapolate { BANDS_EXTRAPOLATE[9] } else { BANDS_CLASSIC[9] }
+    let d = zero_i16_vec(c.len())
+    let _ = std.slice.copy_from(mut d.slice_mut(0, c.len()), c)
+    let i = ll3.off + ll3.len - 1
+    while i > ll3.off {
+        d[i] = d[i] - d[i - 1]
+        i -= 1
+    }
+    rlgr1_encode(d.view_of())
+}
+
+priv fn trunc_shift_i16(v: i16, p: u8) -> i16 {
+    if p == 0 {
+        return v
+    }
+    let sh = p.to_i32()
+    if v < 0 {
+        (-((-v.to_i32()) >> sh)).to_i16()
+    } else {
+        (v.to_i32() >> sh).to_i16()
+    }
+}
+
+@derive(Copy)
+priv struct SrlItem {
+    priv v: i16
+    priv nb: u64
+}
+
+priv struct ProgressiveCoder {
+    priv target: Vec<i16>
+    priv sent: Vec<i16>
+    priv prev: codec_rfx.Quant
+}
+
+priv fn new_progressive_coder(move target: Vec<i16>) -> ProgressiveCoder {
+    ProgressiveCoder {
+        target,
+        sent: zero_i16_vec(TILE_PIXELS),
+        prev: ZERO_QUANT,
+    }
+}
+
+priv fn coder_first(mut e: ProgressiveCoder, p: codec_rfx.Quant) -> Vec<u8> {
+    for i in 0..10u64 {
+        let bd = BANDS_EXTRAPOLATE[i]
+        let pv = p.values[bd.q]
+        for j in bd.off..(bd.off + bd.len) {
+            if i == 9 {
+                e.sent[j] = if pv == 0 { e.target[j] } else { (e.target[j].to_i32() >> pv.to_i32()).to_i16() }
+            } else {
+                e.sent[j] = trunc_shift_i16(e.target[j], pv)
+            }
+        }
+    }
+    e.prev = p
+    encode_component(e.sent.view_of(), true)
+}
+
+priv fn coder_upgrade(mut e: ProgressiveCoder, p: codec_rfx.Quant) -> (Vec<u8>, Vec<u8>) {
+    let items: Vec<SrlItem> = []
+    let rw = new_bit_writer()
+    for i in 0..10u64 {
+        let bd = BANDS_EXTRAPOLATE[i]
+        let pv = p.values[bd.q]
+        let nb = (e.prev.values[bd.q] - pv).to_u64()
+        if nb == 0 {
+            continue
+        }
+        let mask: u32 = (1u32 << nb.to_u32()) - 1
+        for j in bd.off..(bd.off + bd.len) {
+            let t = e.target[j]
+            if i == 9 {
+                let shifted = if pv == 0 { t.to_i32() } else { t.to_i32() >> pv.to_i32() }
+                bw_put(mut rw, nb, shifted.to_u32() & mask)
+                continue
+            }
+            if e.sent[j] != 0 {
+                let mag: i32 = if t < 0 { -t.to_i32() } else { t.to_i32() }
+                let shifted = if pv == 0 { mag } else { mag >> pv.to_i32() }
+                bw_put(mut rw, nb, shifted.to_u32() & mask)
+                continue
+            }
+            let v = trunc_shift_i16(t, pv)
+            items.push(SrlItem { v, nb })
+            e.sent[j] = v
+        }
+    }
+    e.prev = p
+
+    let sw = new_bit_writer()
+    let kp: u32 = 8
+    let i: u64 = 0
+    while i < items.len() {
+        let k = (kp >> 3).to_u64()
+        let r: u64 = 0
+        while i + r < items.len() && items[i + r].v == 0 {
+            r += 1
+        }
+        if r >= (1u64 << k) {
+            bw_put(mut sw, 1, 0)
+            i += 1u64 << k
+            kp = if kp + 4 > 80 { 80 } else { kp + 4 }
+            continue
+        }
+        bw_put(mut sw, 1, 1)
+        bw_put(mut sw, k, r.to_u32())
+        i += r
+        if i == items.len() {
+            break
+        }
+        let it = items[i]
+        let mag = it.v.to_i32()
+        if mag < 0 {
+            bw_put(mut sw, 1, 1)
+            mag = -mag
+        } else {
+            bw_put(mut sw, 1, 0)
+        }
+        kp = if kp < 6 { 0 } else { kp - 6 }
+        if it.nb > 1 {
+            let limit = (1i32 << it.nb.to_i32()) - 1
+            let m: i32 = 1
+            while m < mag {
+                bw_put(mut sw, 1, 0)
+                m += 1
+            }
+            if mag < limit {
+                bw_put(mut sw, 1, 1)
+            }
+        }
+        i += 1
+    }
+    (bw_finish(move sw), bw_finish(move rw))
+}
+
+priv fn forward_line(x: [i32], n_l: u64, n_h: u64) -> (Vec<i32>, Vec<i32>) {
+    let low = Vec.with_capacity<i32>(n_l)
+    let high = Vec.with_capacity<i32>(n_h)
+    for _ in 0..n_l { low.push(0) }
+    for _ in 0..n_h { high.push(0) }
+    for j in 0..n_h {
+        high[j] = trunc_div2(x[2 * j + 1] - trunc_div2(x[2 * j] + x[2 * j + 2]))
+    }
+    low[0] = x[0] + high[0]
+    for j in 1..n_h {
+        low[j] = x[2 * j] + trunc_div2(high[j - 1] + high[j])
+    }
+    if n_l == n_h + 1 {
+        low[n_h] = x[2 * n_h] + high[n_h - 1]
+    } else {
+        low[n_h] = x[2 * n_h] + trunc_div2(high[n_h - 1])
+        low[n_h + 1] = 2 * x[2 * n_h + 1] - x[2 * n_h]
+    }
+    (low, high)
+}
+
+priv fn forward_dwt_extrapolate(pix: [i32]) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(TILE_PIXELS)
+    for _ in 0..TILE_PIXELS { out.push(0) }
+    let cur = Vec.with_capacity<i32>(TILE_PIXELS)
+    for i in 0..TILE_PIXELS { cur.push(pix[i]) }
+    let n: u64 = 64
+    let offs: [u64; 3] = [0, 3007, 3807]
+
+    for level in 1u64..=3u64 {
+        let n_l = (64u64 >> level) + 1
+        let n_h: u64 = if level == 1 { 31 } else { (64u64 + (1u64 << (level - 1))) >> level }
+        let l_rows = Vec.with_capacity<i32>(n_l * n)
+        let h_rows = Vec.with_capacity<i32>(n_h * n)
+        for _ in 0..(n_l * n) { l_rows.push(0) }
+        for _ in 0..(n_h * n) { h_rows.push(0) }
+        let col = Vec.with_capacity<i32>(n)
+        for _ in 0..n { col.push(0) }
+
+        for x in 0..n {
+            for y in 0..n {
+                col[y] = cur[y * n + x]
+            }
+            let (lo, hi) = forward_line(col.view_of(), n_l, n_h)
+            for y in 0..n_l { l_rows[y * n + x] = lo[y] }
+            for y in 0..n_h { h_rows[y * n + x] = hi[y] }
+        }
+
+        let off = offs[level - 1]
+        let lh_off = off + n_h * n_l
+        let hh_off = off + 2 * n_h * n_l
+        let ll = Vec.with_capacity<i32>(n_l * n_l)
+        for _ in 0..(n_l * n_l) { ll.push(0) }
+
+        for y in 0..n_l {
+            let (lo, hi) = forward_line(l_rows.view_of()[y * n..(y + 1) * n], n_l, n_h)
+            for x in 0..n_l { ll[y * n_l + x] = lo[x] }
+            for x in 0..n_h { out[off + y * n_h + x] = hi[x] }
+        }
+        for y in 0..n_h {
+            let (lo, hi) = forward_line(h_rows.view_of()[y * n..(y + 1) * n], n_l, n_h)
+            for x in 0..n_l { out[lh_off + y * n_l + x] = lo[x] }
+            for x in 0..n_h { out[hh_off + y * n_h + x] = hi[x] }
+        }
+        if level == 3 {
+            let ll_off = hh_off + n_h * n_h
+            for i in 0..(n_l * n_l) { out[ll_off + i] = ll[i] }
+        }
+        cur = ll
+        n = n_l
+    }
+    out
+}
+
+priv fn rand_coeffs(mut rng: TestRng, layout: [Band; 10], amp: i32) -> Vec<i16> {
+    let c = zero_i16_vec(TILE_PIXELS)
+    for i in 0..10u64 {
+        let bd = layout[i]
+        let a = if i == 9 {
+            amp * 2
+        } else {
+            amp >> (2 - (i / 3).to_i32())
+        }
+        let span = (2 * a + 1).to_u64()
+        for j in bd.off..(bd.off + bd.len) {
+            if rng_intn(mut rng, 3) == 0 {
+                continue
+            }
+            c[j] = (rng_intn(mut rng, span).to_i32() - a).to_i16()
+        }
+    }
+    c
+}
+
+priv struct UpgradeSequence {
+    priv quants: Vec<codec_rfx.Quant>
+    priv progs: Vec<ProgQuant>
+    priv simple: Vec<u8>
+    priv passes: Vec<Vec<u8>>
+    priv x: u16
+    priv y: u16
+    priv flags: u8
+}
+
+priv fn new_upgrade_sequence(mut rng: TestRng, x: u16, y: u16, flags: u8) -> UpgradeSequence {
+    let q_vals: [u8; 10] = [0; 10]
+    for i in 0..10u64 {
+        q_vals[i] = (6 + rng_intn(mut rng, 3)).to_u8()
+    }
+    let quants: Vec<codec_rfx.Quant> = [codec_rfx.Quant { values: q_vals }]
+
+    let n_pass: u64 = 3
+    let cur: [codec_rfx.Quant; 3] = [ZERO_QUANT; 3]
+    for c in 0..3u64 {
+        let vals: [u8; 10] = [0; 10]
+        for i in 0..10u64 {
+            vals[i] = rng_intn(mut rng, 4).to_u8()
+        }
+        cur[c] = codec_rfx.Quant { values: vals }
+    }
+    let progs: Vec<ProgQuant> = []
+    for p in 0..n_pass {
+        progs.push(ProgQuant { quality: (p * 30).to_u8(), q: cur })
+        for c in 0..3u64 {
+            let vals = cur[c].values
+            for i in 0..10u64 {
+                if vals[i] > 0 {
+                    vals[i] -= rng_intn(mut rng, vals[i].to_u64() + 1).to_u8()
+                }
+            }
+            cur[c] = codec_rfx.Quant { values: vals }
+        }
+    }
+
+    let c0 = new_progressive_coder(rand_coeffs(mut rng, BANDS_EXTRAPOLATE, 120))
+    let c1 = new_progressive_coder(rand_coeffs(mut rng, BANDS_EXTRAPOLATE, 120))
+    let c2 = new_progressive_coder(rand_coeffs(mut rng, BANDS_EXTRAPOLATE, 120))
+    let s0 = encode_component(c0.target.view_of(), true)
+    let s1 = encode_component(c1.target.view_of(), true)
+    let s2 = encode_component(c2.target.view_of(), true)
+    let f0 = coder_first(mut c0, progs[0].q[0])
+    let f1 = coder_first(mut c1, progs[0].q[1])
+    let f2 = coder_first(mut c2, progs[0].q[2])
+
+    let qi: [u8; 3] = [0, 0, 0]
+    let simple = build_simple_tile(qi, x, y, flags, s0, s1, s2)
+    let passes: Vec<Vec<u8>> = [build_first_tile(qi, x, y, flags, 0, f0, f1, f2)]
+
+    for p in 1..=n_pass {
+        let quality: u8 = if p < n_pass { p.to_u8() } else { 0xFF }
+        let pq = if p < n_pass { progs[p].q } else { FULL_QUALITY.q }
+        let (u0_s, u0_r) = coder_upgrade(mut c0, pq[0])
+        let (u1_s, u1_r) = coder_upgrade(mut c1, pq[1])
+        let (u2_s, u2_r) = coder_upgrade(mut c2, pq[2])
+        passes.push(build_upgrade_tile(qi, x, y, quality, u0_s, u0_r, u1_s, u1_r, u2_s, u2_r))
+    }
+
+    UpgradeSequence { quants, progs, simple, passes, x, y, flags }
+}
+
+priv fn coder_copy_vec(xs: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(xs.len())
+    b.push_bytes(xs)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn seq_region(u: UpgradeSequence, tiles: [Vec<u8>]) -> Vec<u8> {
+    let rects: [Rect; 1] = [Rect { x: 0, y: 0, width: 4096, height: 4096 }]
+    build_region_block(rects, u.quants.view_of(), u.progs.view_of(), FLAG_DWT_REDUCE_EXTRAPOLATE, tiles)
+}
+
+priv fn solid_tile(x: u16, y: u16) -> Vec<u8> {
+    let z = zero_i16_vec(TILE_PIXELS)
+    let enc = encode_component(z.view_of(), true)
+    build_simple_tile([0, 0, 0], x, y, 0, enc, enc, enc)
+}

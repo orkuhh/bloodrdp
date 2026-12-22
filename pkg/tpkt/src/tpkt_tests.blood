@@ -1,0 +1,146 @@
+namespace tpkt
+
+test "protocol send and receive round-trip" {
+    let pipe = Shared.new_mutex(wire.MemPipe.new())
+    defer Shared.release_mutex(move pipe)
+
+    let sender = Protocol.new()
+    let receiver = Protocol.new()
+    let payload: [u8; 4] = [0x01, 0x02, 0x03, 0x04]
+
+    provide { wire.Transport.Memory(pipe.share()) } {
+        sender.send(payload)?
+        let sent = Shared.with_mutex(pipe) { mut m => m.take_tx() }
+        assert sent.view_of().eq([0x03, 0x00, 0x00, 0x08, 0x01, 0x02, 0x03, 0x04])
+
+        Shared.with_mutex(pipe) { mut m => m.push_rx(sent) }
+        let got = receiver.receive_bytes()?
+        assert got.eq(payload)
+
+        // Reader path also returns exact payload.
+        Shared.with_mutex(pipe) { mut m => m.push_rx(sent) }
+        let r = wire.ByteBufReader.new()
+        let got2 = receiver.receive_from_reader(mut r)?
+        assert got2.eq(payload)
+    }
+}
+
+test "send_chunks rejects oversized payload without writing" {
+    let pipe = Shared.new_mutex(wire.MemPipe.new())
+    defer Shared.release_mutex(move pipe)
+    let p = Protocol.new()
+    let big = std.bytes.Bytes.zeroed(0xFFFA)
+    let hdr: [u8; 2] = [0x01, 0x02]
+
+    provide { wire.Transport.Memory(pipe.share()) } {
+        assert (try p.send_chunks(hdr, big)) is .Err(.PacketTooLarge { .. })
+    }
+    let tx_len = Shared.with_mutex(pipe) { m => m.tx_view().len() }
+    assert tx_len == 0
+}
+
+test "parse_header rejects invalid version and short lengths" {
+    assert (try parse_header([0x04, 0x00, 0x00, 0x04])) is .Err(.InvalidVersion { got: 0x04 })
+    assert (try parse_header([0x03, 0x00])) is .Err(.ShortPacket { length: 2 })
+
+    for bad_len in 0u8..4u8 {
+        let res = try parse_header([0x03, 0x00, 0x00, bad_len])
+        assert res is .Err(.ShortPacket { length }) && length == bad_len.to_u16()
+    }
+
+    let pipe = Shared.new_mutex(wire.MemPipe.from_rx([0x04, 0x00, 0x00, 0x04]))
+    defer Shared.release_mutex(move pipe)
+    let p = Protocol.new()
+    provide { wire.Transport.Memory(pipe.share()) } {
+        assert (try p.receive_bytes()) is .Err(.InvalidVersion { got: 0x04 })
+    }
+}
+
+test "send_fixed_headers enforces slot bounds" {
+    let pipe = Shared.new_mutex(wire.MemPipe.new())
+    defer Shared.release_mutex(move pipe)
+    let p = Protocol.new()
+    let too_h1: [u8; 4] = [0, 0, 0, 0]
+    let too_h2: [u8; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let too_h3 = std.bytes.Bytes.zeroed(19)
+
+    provide { wire.Transport.Memory(pipe.share()) } {
+        assert (try p.send_fixed_headers(too_h1, b"", b"", b"")) is .Err(.InvalidHeaderLengths { .. })
+        assert (try p.send_fixed_headers(b"", too_h2, b"", b"")) is .Err(.InvalidHeaderLengths { .. })
+        assert (try p.send_fixed_headers(b"", b"", too_h3, b"")) is .Err(.InvalidHeaderLengths { .. })
+
+        p.send_fixed_headers([0x02, 0xF0, 0x80], [0x64], [0xAA, 0xBB], [0xCC])?
+    }
+    let tx = Shared.with_mutex(pipe) { mut m => m.take_tx() }
+    assert tx.view_of().eq([0x03, 0x00, 0x00, 0x0B, 0x02, 0xF0, 0x80, 0x64, 0xAA, 0xBB, 0xCC])
+}
+
+test "arbitrary fragmentation reassembles exact payloads" {
+    verify.property(verify.TrialOptions { trials: 100, name: "tpkt_fragmentation_reassembly" }) { mut t =>
+        let payload = t.bytes(2048)
+        let chunk = t.uint_span(1, 17)
+        let frame = std.bytes.Bytes.with_capacity(HEADER_LEN + payload.len())
+        let enc_ok = match (try encode_into(payload, mut frame)) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if !enc_ok {
+            false
+        } else {
+            let pipe = Shared.new_mutex(wire.MemPipe.from_rx(frame))
+            defer Shared.release_mutex(move pipe)
+            Shared.with_mutex(pipe) { mut m => m.max_chunk = chunk }
+            let receiver = Protocol.new()
+            provide { wire.Transport.Memory(pipe.share()) } {
+                let direct_ok = match (try receiver.receive_bytes()) {
+                    .Ok(got) => got.eq(payload),
+                    .Err(_) => false,
+                }
+                Shared.with_mutex(pipe) { mut m => m.push_rx(frame) }
+                let r = wire.ByteBufReader.new()
+                let reader_ok = match (try receiver.receive_from_reader(mut r)) {
+                    .Ok(got) => got.eq(payload),
+                    .Err(_) => false,
+                }
+                direct_ok && reader_ok
+            }
+        }
+    }
+    assert true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_steady_state(
+    mut p: Protocol,
+    mut r: wire.ByteBufReader,
+    payload: [u8],
+    frame: [u8],
+) -> bool {
+    let ok = true
+    for _ in 0..8 {
+        p.tx_buf.clear()
+        let enc_ok = match (try encode_into(payload, mut p.tx_buf)) {
+            .Ok(_) => p.tx_buf.view_of().eq(frame),
+            .Err(_) => false,
+        }
+        if !enc_ok { ok = false }
+
+        r.clear()
+        r.feed(frame)
+        let rx_ok = match (try parse_header(r.rx.view_range(0, HEADER_LEN))) {
+            .Ok(hdr_len) => hdr_len == payload.len() && r.rx.view_range(HEADER_LEN, HEADER_LEN + hdr_len).eq(payload),
+            .Err(_) => false,
+        }
+        if !rx_ok { ok = false }
+    }
+    ok
+}
+
+test "steady-state encode and parse allocate zero heap bytes" {
+    let payload = std.bytes.Bytes.zeroed(1024)
+    let frame = std.bytes.Bytes.with_capacity(1028)
+    encode_into(payload, mut frame)?
+    let p = Protocol.with_capacity(2048, 2048)
+    let r = wire.ByteBufReader.with_capacity(2048)
+    assert run_zero_alloc_steady_state(mut p, mut r, payload, frame)
+}

@@ -1,0 +1,737 @@
+namespace rdp
+
+priv fn wrap_tpkt_frame(payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4 + payload.len())
+    let _ = try tpkt.encode_into(payload, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wrap_x224_data_frame(payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(7 + payload.len())
+    let _ = try tpkt.encode_chunks_into(x224.DATA_HEADER_BYTES, payload, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wrap_mcs_indication(ch_id: u16, payload: [u8]) -> Vec<u8> {
+    let mcs_pkt = std.bytes.Bytes.with_capacity(8 + payload.len())
+    mcs_pkt.push_byte(mcs.APP_SEND_DATA_INDICATION << 2)
+    mcs_pkt.push_u16_be(0) // initiator - 1001
+    mcs_pkt.push_u16_be(ch_id)
+    mcs_pkt.push_byte(0x70)
+    if payload.len() > 0x7F {
+        mcs_pkt.push_u16_be(payload.len().to_u16() | 0x8000)
+    } else {
+        mcs_pkt.push_byte(payload.len().to_u8())
+    }
+    if payload.len() > 0 {
+        mcs_pkt.push_bytes(payload)
+    }
+    wrap_x224_data_frame(mcs_pkt.view_of())
+}
+
+priv fn build_x224_cc_neg_rsp(flags: u8, proto: u32) -> Vec<u8> {
+    let cc = std.bytes.Bytes.with_capacity(15)
+    cc.push_bytes([0x0E, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00])
+    cc.push_byte(0x02) // TYPE_RDP_NEG_RSP
+    cc.push_byte(flags)
+    cc.push_u16_le(8)
+    cc.push_u32_le(proto)
+    wrap_tpkt_frame(cc.view_of())
+}
+
+priv fn build_x224_cc_neg_fail(code: u32) -> Vec<u8> {
+    let cc = std.bytes.Bytes.with_capacity(15)
+    cc.push_bytes([0x0E, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00])
+    cc.push_byte(0x03) // TYPE_RDP_NEG_FAILURE
+    cc.push_byte(0)
+    cc.push_u16_le(8)
+    cc.push_u32_le(code)
+    wrap_tpkt_frame(cc.view_of())
+}
+
+priv fn build_server_user_data_wire(early_caps: u32, channel_ids: [u16]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // SC_CORE (0x0C01), len=16
+    out.push_u16_le(pdu.SC_CORE)
+    out.push_u16_le(16)
+    out.push_u32_le(0x00080004)
+    out.push_u32_le(2)
+    out.push_u32_le(early_caps)
+    // SC_NET (0x0C03)
+    let pad: u64 = if (channel_ids.len() % 2) == 1 { 2 } else { 0 }
+    let net_len = (8 + channel_ids.len() * 2 + pad).to_u16()
+    out.push_u16_le(pdu.SC_NET)
+    out.push_u16_le(net_len)
+    out.push_u16_le(1003) // MCSChannelId = global
+    out.push_u16_le(channel_ids.len().to_u16())
+    for cid in channel_ids {
+        out.push_u16_le(cid)
+    }
+    if pad == 2 {
+        out.push_u16_le(0)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_mcs_connect_response_wire(user_data: [u8]) -> Vec<u8> {
+    let connect_data = std.bytes.Bytes.new()
+    encoding.per_write_choice_into(0x14, mut connect_data)
+    encoding.per_write_integer16_into(1001, 1001, mut connect_data)
+    encoding.per_write_integer_into(1, mut connect_data)
+    connect_data.push_byte(0x01) // result enum
+    encoding.per_write_number_of_set_into(1, mut connect_data)
+    encoding.per_write_choice_into(0xC0, mut connect_data)
+    encoding.per_write_octet_stream_into(gcc.H221_SC_KEY, 4, mut connect_data)
+    encoding.per_write_length_into(user_data.len().to_u16(), mut connect_data)
+    connect_data.push_bytes(user_data)
+
+    let full_gcc = std.bytes.Bytes.new()
+    encoding.per_write_choice_into(0x00, mut full_gcc)
+    encoding.per_write_object_identifier_into(gcc.T124_02_98_OID, mut full_gcc)
+    encoding.per_write_length_into(connect_data.len().to_u16(), mut full_gcc)
+    full_gcc.push_bytes(connect_data.view_of())
+
+    let mcs_body = std.bytes.Bytes.new()
+    mcs_body.push_bytes([0x0A, 0x01, 0x00]) // result = rt-successful (0)
+    encoding.ber_write_integer_into(0, mut mcs_body)
+    let dp = std.bytes.Bytes.new()
+    mcs.DomainParameters.target_default().encode_into(mut dp)
+    let _ = try encoding.ber_write_sequence_into(dp.view_of(), mut mcs_body)
+    let _ = try encoding.ber_write_octet_string_into(full_gcc.view_of(), mut mcs_body)
+
+    let out = std.bytes.Bytes.new()
+    let _ = try encoding.ber_write_application_tag_into(mcs.CONNECT_RESPONSE, mcs_body.len(), mut out)
+    out.push_bytes(mcs_body.view_of())
+    wrap_x224_data_frame(out.view_of())
+}
+
+priv fn build_attach_user_confirm_wire(user_id: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    encoding.per_write_choice_into(mcs.APP_ATTACH_USER_CONFIRM << 2, mut out)
+    out.push_byte(mcs.RT_SUCCESSFUL)
+    encoding.per_write_integer16_into(user_id, mcs.USER_ID_BASE, mut out)
+    wrap_x224_data_frame(out.view_of())
+}
+
+priv fn build_channel_join_confirm_wire(user_id: u16, ch_id: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    encoding.per_write_choice_into(mcs.APP_CHANNEL_JOIN_CONFIRM << 2, mut out)
+    out.push_byte(mcs.RT_SUCCESSFUL)
+    encoding.per_write_integer16_into(user_id, mcs.USER_ID_BASE, mut out)
+    encoding.per_write_integer16_into(ch_id, 0, mut out)
+    encoding.per_write_integer16_into(ch_id, 0, mut out)
+    wrap_x224_data_frame(out.view_of())
+}
+
+priv fn build_demand_active_wire(share_id: u32, w: u16, h: u16, vc_chunk: u32, suppress: u8) -> Vec<u8> {
+    let gen = pdu.GeneralCapabilitySet.default_client()
+    gen.suppress_output_support = suppress
+    let bmp = pdu.BitmapCapabilitySet.new(w, h)
+    let vc = pdu.VirtualChannelCapabilitySet { flags: 0, vc_chunk_size: vc_chunk }
+    let caps_buf = std.bytes.Bytes.new()
+    let _ = try pdu.CapabilitySet.General(gen).serialize_into(mut caps_buf)
+    let _ = try pdu.CapabilitySet.Bitmap(bmp).serialize_into(mut caps_buf)
+    let _ = try pdu.CapabilitySet.VirtualChannel(vc).serialize_into(mut caps_buf)
+    let src_desc = b"RDP\x00"
+    let out = std.bytes.Bytes.new()
+    pdu.ShareControlHeader {
+        total_length: (18 + src_desc.len() + caps_buf.len()).to_u16(),
+        pdu_type: .DemandActive,
+        pdu_source: 1002,
+    }.serialize_into(mut out)
+    out.push_u32_le(share_id)
+    out.push_u16_le(src_desc.len().to_u16())
+    out.push_u16_le((4 + caps_buf.len()).to_u16())
+    out.push_bytes(src_desc)
+    out.push_u16_le(3)
+    out.push_u16_le(0)
+    out.push_bytes(caps_buf.view_of())
+    out.push_u32_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_finalization_replies(share_id: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let sync = pdu.new_synchronize_pdu(share_id, 1002).serialize() ?? []
+    out.push_bytes(wrap_mcs_indication(1003, sync))
+    let coop = pdu.new_control_pdu(share_id, 1002, .Cooperate).serialize() ?? []
+    out.push_bytes(wrap_mcs_indication(1003, coop))
+    let grant = pdu.new_control_pdu(share_id, 1002, .GrantedControl).serialize() ?? []
+    out.push_bytes(wrap_mcs_indication(1003, grant))
+    let fm_body: [u8; 8] = [0; 8]
+    let fm = pdu.wrap_share_data_pdu(share_id, 1002, .FontMap, fm_body) ?? []
+    out.push_bytes(wrap_mcs_indication(1003, fm))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_deactivate_all_wire(share_id: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12)
+    pdu.ShareControlHeader { total_length: 12, pdu_type: .DeactivateAll, pdu_source: 1002 }.serialize_into(mut out)
+    out.push_u32_le(share_id)
+    out.push_u16_le(0)
+    wrap_mcs_indication(1003, out.view_of())
+}
+
+priv fn build_fastpath_frame(payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(3 + payload.len())
+    let total = 2 + payload.len()
+    out.push_byte(0x00)
+    if total <= 0x7F {
+        out.push_byte(total.to_u8())
+    } else {
+        let ext = 3 + payload.len()
+        out.push_byte(0x80 | (ext >> 8).to_u8())
+        out.push_byte((ext & 0xFF).to_u8())
+    }
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "connection_initiation rejects plaintext downgrade and NLA downgrade" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.Log.Null, wire.CertVerifier.RejectAll } {
+        // Requesting TLS and receiving plaintext RDP (0).
+        let pipe1 = Shared.new(Mutex.new(wire.MemPipe.from_rx(build_x224_cc_neg_rsp(0, pdu.PROTOCOL_RDP))))
+        provide { wire.Transport.Memory(move pipe1) } {
+            let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+            defer Client.close(move c)
+            let res = try c.connection_initiation()
+            assert res is .Err(.ProtocolDowngrade { .. })
+        }
+
+        // Requesting NLA and receiving plain TLS (0x01) must fail downgrade check
+        // AND must have requested PROTOCOL_SSL | PROTOCOL_HYBRID on the wire.
+        let pipe2 = Shared.new(Mutex.new(wire.MemPipe.from_rx(build_x224_cc_neg_rsp(0, pdu.PROTOCOL_SSL))))
+        defer Shared.release_mutex(move pipe2)
+        provide { wire.Transport.Memory(pipe2.share()) } {
+            let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32).with_use_nla(true))
+            defer Client.close(move c)
+            let res = try c.connection_initiation()
+            assert res is .Err(.ProtocolDowngrade { .. })
+            let tx = Shared.with_mutex(pipe2) { mut p => p.take_tx() }
+            assert tx.len() >= 8
+            let req_proto = std.bytes.load_u32_le(tx, tx.len() - 4)
+            assert req_proto == (pdu.PROTOCOL_SSL | pdu.PROTOCOL_HYBRID)
+        }
+
+        // Requesting unencrypted standard RDP directly is rejected before I/O.
+        let pipe3 = Shared.new(Mutex.new(wire.MemPipe.new()))
+        provide { wire.Transport.Memory(move pipe3) } {
+            let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+            defer Client.close(move c)
+            c.selected_protocol = pdu.NegotiationProtocol.rdp()
+            assert (try c.connection_initiation()) is .Err(.ProtocolDowngrade { .. })
+        }
+
+        // Negotiation failure codes map cleanly to Error.NegotiationFailed.
+        let pipe4 = Shared.new(Mutex.new(wire.MemPipe.from_rx(build_x224_cc_neg_fail(0x05))))
+        provide { wire.Transport.Memory(move pipe4) } {
+            let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+            defer Client.close(move c)
+            assert (try c.connection_initiation()) is .Err(.NegotiationFailed { code: 5, .. })
+        }
+    }
+}
+
+test "read_server_user_data rejects missing ServerNetworkData" {
+    let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+    assert (try c.read_server_user_data(b"")) is .Err(.Pdu(_))
+    Client.abort(move c)
+}
+
+test "skip channel join negotiation skips or runs pipelined joins" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.Log.Null } {
+        // Case 1: server advertises RNS_UD_SC_SKIP_CHANNELJOIN_SUPPORTED (0x08).
+        let pipe_skip = Shared.new(Mutex.new(wire.MemPipe.from_rx(build_attach_user_confirm_wire(1007))))
+        defer Shared.release_mutex(move pipe_skip)
+        provide { wire.Transport.Memory(pipe_skip.share()) } {
+            let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32).with_static_channel("cliprdr"))
+            defer Client.close(move c)
+            c.read_server_user_data(build_server_user_data_wire(0x00000008, [1004]))?
+            assert c.skip_channel_join
+            c.channel_connection()?
+            assert c.user_id == 1007
+            let tx_skip = Shared.with_mutex(pipe_skip) { mut p => p.take_tx() }
+            let frames = split_tpkt_frames(tx_skip)
+            // Only ErectDomain + AttachUserRequest (no ChannelJoinRequest!).
+            assert frames.len() == 2
+        }
+
+        // Case 2: server lacks 0x08 -> runs pipelined ChannelJoin for cliprdr, global, user.
+        let rx_join = std.bytes.Bytes.new()
+        rx_join.push_bytes(build_attach_user_confirm_wire(1007))
+        rx_join.push_bytes(build_channel_join_confirm_wire(1007, 1003))
+        rx_join.push_bytes(build_channel_join_confirm_wire(1007, 1004))
+        rx_join.push_bytes(build_channel_join_confirm_wire(1007, 1007))
+        let pipe_join = Shared.new(Mutex.new(wire.MemPipe.from_rx(rx_join.view_of())))
+        defer Shared.release_mutex(move pipe_join)
+        provide { wire.Transport.Memory(pipe_join.share()) } {
+            let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32).with_static_channel("cliprdr"))
+            defer Client.close(move c)
+            c.read_server_user_data(build_server_user_data_wire(0x00000001, [1004]))?
+            assert !c.skip_channel_join
+            c.channel_connection()?
+            let tx_join = Shared.with_mutex(pipe_join) { mut p => p.take_tx() }
+            let frames = split_tpkt_frames(tx_join)
+            // ErectDomain + AttachUserRequest + 3 ChannelJoinRequests.
+            assert frames.len() == 5
+        }
+    }
+}
+
+test "secure settings exchange sends SEC_INFO_PKT and 64K compression flag" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()) } {
+        let c = Client.new(ClientConfig.new("example.com", "CORP\\alice", "pw", 800, 600, 32))
+        defer Client.close(move c)
+        c.user_id = 1007
+        c.channel_id_map.insert("global", 1003)
+        c.selected_protocol = pdu.NegotiationProtocol.ssl()
+        c.secure_settings_exchange()?
+        let tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        let frames = split_tpkt_frames(tx)
+        assert frames.len() == 1
+        let pkt = frames[0].view_of()
+        let mcs_hdr_len: u64 = if (pkt[7 + 6] & 0x80) != 0 { 8 } else { 7 }
+        let info_off = 7 + mcs_hdr_len
+        // Matches MS-RDPBCGR / FreeRDP / xrdp: 4-byte SEC_INFO_PKT (0x0040, 0x0000) followed by codePage (0x0409).
+        assert std.bytes.load_u16_le(pkt, info_off) == pdu.SEC_INFO_PKT
+        assert std.bytes.load_u16_le(pkt, info_off + 2) == 0
+        assert std.bytes.load_u32_le(pkt, info_off + 4) == 0x0409
+        let flags = std.bytes.load_u32_le(pkt, info_off + 8)
+        assert (flags & pdu.INFO_FLAG_COMPRESSION) != 0
+        assert ((flags & pdu.COMPRESSION_TYPE_MASK) >> 9) == pdu.COMPRESSION_TYPE_64K
+    }
+}
+
+test "licensing, finalization, error info, reactivation, next_event, disconnect, and close" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.Log.Null } {
+        // Build STATUS_VALID_CLIENT licensing error alert + DemandActive + Finalization
+        // + FastPath update + DeactivateAll + new DemandActive + Finalization.
+        let rx = std.bytes.Bytes.new()
+        let alert_body = std.bytes.Bytes.new()
+        alert_body.push_u32_le(licensing.STATUS_VALID_CLIENT)
+        alert_body.push_u32_le(0)
+        alert_body.push_u16_le(0)
+        alert_body.push_u16_le(0)
+        let lic_pdu = licensing.encode_licensing_pdu(licensing.LICENSE_ERROR_ALERT, alert_body.view_of())?
+        rx.push_bytes(wrap_mcs_indication(1003, lic_pdu))
+        rx.push_bytes(wrap_mcs_indication(1003, build_demand_active_wire(0x000103EA, 1280, 720, 8192, 1)))
+        rx.push_bytes(build_finalization_replies(0x000103EA))
+        // Inbound FastPath bitmap update.
+        let fp_payload: [u8; 5] = [0x01, 0x02, 0x00, 0x01, 0x00]
+        rx.push_bytes(build_fastpath_frame(fp_payload))
+        // Server ErrorInfo PDU before DeactivateAll.
+        let ei_body = pdu.ErrorInfoPDUData { error_info: 0x0000000C }.serialize()
+        let ei_pdu = pdu.wrap_share_data_pdu(0x000103EA, 1002, .ErrorInfo, ei_body)?
+        rx.push_bytes(wrap_mcs_indication(1003, ei_pdu))
+        // DeactivateAll -> client reactivates at new size 1920x1080, share 0x00020001.
+        rx.push_bytes(build_deactivate_all_wire(0x000103EA))
+        rx.push_bytes(wrap_mcs_indication(1003, build_demand_active_wire(0x00020001, 1920, 1080, 16256, 1)))
+        rx.push_bytes(build_finalization_replies(0x00020001))
+        // Slow-path bitmap update normalized to fast-path format.
+        let slow_upd_body: [u8; 4] = [0x01, 0x00, 0xAA, 0xBB]
+        let slow_upd = pdu.wrap_share_data_pdu(0x00020001, 1002, .Update, slow_upd_body)?
+        rx.push_bytes(wrap_mcs_indication(1003, slow_upd))
+
+        let pipe = Shared.new(Mutex.new(wire.MemPipe.from_rx(rx.view_of())))
+        defer Shared.release_mutex(move pipe)
+        provide { wire.Transport.Memory(pipe.share()) } {
+            let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32))
+            defer Client.close(move c)
+            c.user_id = 1007
+            c.channel_id_map.insert("global", 1003)
+
+            c.run_licensing()?
+            c.capabilities_exchange()?
+            c.connection_finalization()?
+            assert c.desktop_size() == (1280u16, 720u16)
+            assert c.vc_chunk_size() == 8192
+
+            let u1 = c.read_update()?
+            assert !u1.reactivated && u1.data == fp_payload
+
+            let u2 = c.read_update()?
+            assert u2.reactivated
+            assert c.last_error_info() == 0x0000000C
+            assert c.desktop_size() == (1920u16, 1080u16)
+            assert c.share_id == 0x00020001
+            assert c.vc_chunk_size() == 16256
+
+            let ev_slow = c.next_event()?
+            assert ev_slow == Event.Reactivated { width: 1920, height: 1080 }
+            let ev_upd = c.next_event()?
+            assert ev_upd == Event.DisplayUpdate([0x01, 0x04, 0x00, 0x01, 0x00, 0xAA, 0xBB])
+
+            // Graceful disconnect sends ShutdownRequestPDU (0x24) and closes idempotently.
+            let _ = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+            c.disconnect()?
+            assert c.is_closed()
+            c.close_in_place()
+            let disc_tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+            let disc_frames = split_tpkt_frames(disc_tx)
+            assert disc_frames.len() == 1
+            let df = disc_frames[0].view_of()
+            let mcs_hdr_len: u64 = if (df[7 + 6] & 0x80) != 0 { 8 } else { 7 }
+            assert df[7 + mcs_hdr_len + 14] == pdu.Type2.ShutdownRequest.to_u8()
+        }
+    }
+}
+
+test "connect rejects repeat calls with AlreadyConnected" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.Log.Null, wire.CertVerifier.RejectAll } {
+        let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+        provide { wire.Transport.Memory(move pipe) } {
+            let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+            defer Client.close(move c)
+            c.connect_started = true
+            assert (try c.connect()) is .Err(.AlreadyConnected)
+        }
+    }
+}
+
+test "read_nla_message handles split reads, oversized rejection, and ServerNonce priority" {
+    let nonce: [u8; 32] = [0x42; 32]
+    let auth_info: [u8; 40] = [0x11; 40]
+    let raw = auth.encode_ts_request_with_nonce([], auth_info, b"", nonce)
+    let (got, used) = read_nla_message_from_bytes(raw, MAX_NLA_MESSAGE_SIZE)?
+    assert got == raw && used == raw.len()
+
+    // Fragmented delivery across 3-byte chunks over wire.Transport.Memory.
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.from_rx(raw)))
+    Shared.with_mutex(pipe) { mut p => p.max_chunk = 3 }
+    provide { wire.Transport.Memory(move pipe) } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+        defer Client.close(move c)
+        let msg = c.read_nla_message(MAX_NLA_MESSAGE_SIZE)?
+        assert msg == raw
+    }
+
+    // Oversized TSRequest rejected before reading body.
+    let oversized: [u8; 5] = [0x30, 0x83, 0x02, 0x00, 0x00]
+    assert (try read_nla_message_from_bytes(oversized, MAX_NLA_MESSAGE_SIZE)).is_err()
+
+    // Server-side 0x30 TSRequest credential refusal mapped via read_ts_request_error.
+    let bad_cred = auth.encode_ts_request_with_version(6, [], b"", b"", b"")
+    // Manually construct minimal DER TSRequest { [4] errorCode = 0xC000006D }.
+    let _ = bad_cred
+    let err_ts: [u8; 10] = [0x30, 0x08, 0xA4, 0x06, 0x02, 0x04, 0xC0, 0x00, 0x00, 0x6D]
+    let pipe_err = Shared.new(Mutex.new(wire.MemPipe.from_rx(err_ts)))
+    provide { wire.Transport.Memory(move pipe_err) } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+        defer Client.close(move c)
+        let mapped = c.read_ts_request_error()
+        assert mapped is .NlaRefused { code: 0xC000006D, .. }
+    }
+
+    // ServerNonce overrides clientNonce in CredSSP v5+.
+    let cn: [u8; 4] = [1, 2, 3, 4]
+    let ts_sn = auth.TsRequest { version: 6, nego_tokens: [], auth_info: [], pub_key_auth: [], error_code: 0, client_nonce: [], server_nonce: [9, 8, 7, 6] }
+    assert auth.credssp_binding_nonce(ts_sn, cn) == [9, 8, 7, 6]
+    let ts_empty = auth.TsRequest { version: 6, nego_tokens: [], auth_info: [], pub_key_auth: [], error_code: 0, client_nonce: [], server_nonce: [] }
+    assert auth.credssp_binding_nonce(ts_empty, cn) == [1, 2, 3, 4]
+}
+
+test "basic_settings_exchange parses MCS Connect Response and catches 0x30 TSRequest refusal" {
+    provide { std.Log.Null } {
+        // Normal MCS Connect Response with SkipChannelJoin enabled.
+        let srv_ud = build_server_user_data_wire(0x00000008, [1004])
+        let mcs_rsp = build_mcs_connect_response_wire(srv_ud)
+        let pipe_ok = Shared.new(Mutex.new(wire.MemPipe.from_rx(mcs_rsp)))
+        defer Shared.release_mutex(move pipe_ok)
+        provide { wire.Transport.Memory(pipe_ok.share()) } {
+            let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32).with_static_channel("cliprdr"))
+            defer Client.close(move c)
+            c.selected_protocol = pdu.NegotiationProtocol.ssl()
+            c.basic_settings_exchange()?
+            assert c.skip_channel_join
+            assert c.channel_id_map.get_cloned("global") == .Some(1003u16)
+            assert c.channel_id_map.get_cloned("cliprdr") == .Some(1004u16)
+        }
+
+        // NLA credential rejection: server answers MCS Connect Initial with DER 0x30 TSRequest.
+        let err_ts: [u8; 10] = [0x30, 0x08, 0xA4, 0x06, 0x02, 0x04, 0xC0, 0x00, 0x00, 0x6D]
+        let pipe_rej = Shared.new(Mutex.new(wire.MemPipe.from_rx(err_ts)))
+        provide { wire.Transport.Memory(move pipe_rej) } {
+            let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32).with_use_nla(true))
+            defer Client.close(move c)
+            c.selected_protocol = pdu.NegotiationProtocol.hybrid()
+            assert (try c.basic_settings_exchange()) is .Err(.NlaRefused { code: 0xC000006D, .. })
+        }
+    }
+}
+
+test "connection_finalization records ErrorInfo and ConfirmActive includes pointer and RFX caps" {
+    provide { std.sys.Clock.Fixed, std.Log.Null } {
+        // ErrorInfo during finalization stores last_error_info and fails.
+        let ei_body = pdu.ErrorInfoPDUData { error_info: 0x00000007 }.serialize()
+        let ei_pdu = pdu.wrap_share_data_pdu(0x100, 1002, .ErrorInfo, ei_body)?
+        let pipe_ei = Shared.new(Mutex.new(wire.MemPipe.from_rx(wrap_mcs_indication(1003, ei_pdu))))
+        provide { wire.Transport.Memory(move pipe_ei) } {
+            let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+            defer Client.close(move c)
+            c.user_id = 1007
+            c.share_id = 0x100
+            c.channel_id_map.insert("global", 1003)
+            assert (try c.connection_finalization()) is .Err(.Pdu(_))
+            assert c.last_error_info() == 0x00000007
+        }
+
+        // ConfirmActive advertises PointerCache=100, LargePointer (96|384), and RFX when enabled.
+        let pipe_rfx = Shared.new(Mutex.new(wire.MemPipe.new()))
+        defer Shared.release_mutex(move pipe_rfx)
+        provide { wire.Transport.Memory(pipe_rfx.share()) } {
+            let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32).with_enable_rfx(true))
+            defer Client.close(move c)
+            c.user_id = 1007
+            c.channel_id_map.insert("global", 1003)
+            c.process_demand_active(build_demand_active_wire(0x000103EA, 1280, 720, 16256, 1))?
+            let tx = Shared.with_mutex(pipe_rfx) { mut p => p.take_tx() }
+            let frames = split_tpkt_frames(tx)
+            assert frames.len() == 1
+            let f = frames[0].view_of()
+            let mcs_hdr_len: u64 = if (f[7 + 6] & 0x80) != 0 { 8 } else { 7 }
+            let off = 7 + mcs_hdr_len
+            let src_len = std.bytes.load_u16_le(f, off + 12).to_u64()
+            let cap_off = off + 16 + src_len
+            let num_caps = std.bytes.load_u16_le(f, cap_off).to_u64()
+            let pos = cap_off + 4
+            let saw_pointer = false
+            let saw_large = false
+            let saw_codecs = false
+            for _ in 0..num_caps {
+                let ctype = pdu.CapabilitySetType.from_u16(std.bytes.load_u16_le(f, pos))
+                let clen = std.bytes.load_u16_le(f, pos + 2).to_u64()
+                if ctype is .Pointer {
+                    assert std.bytes.load_u16_le(f, pos + 6) == 100
+                    assert std.bytes.load_u16_le(f, pos + 8) == 100
+                    saw_pointer = true
+                } else if ctype is .LargePointer {
+                    assert std.bytes.load_u16_le(f, pos + 4) == (pdu.LARGE_POINTER_FLAG_96X96 | pdu.LARGE_POINTER_FLAG_384X384)
+                    saw_large = true
+                } else if ctype is .BitmapCodecs {
+                    saw_codecs = true
+                }
+                pos += clen
+            }
+            assert saw_pointer && saw_large && saw_codecs
+        }
+    }
+}
+
+priv fn make_ntlm_challenge_msg(server_challenge: [u8; 8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(56)
+    out.push_bytes(b"NTLMSSP\x00")
+    out.push_u32_le(2) // MESSAGE_TYPE_CHALLENGE
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u32_le(56)
+    out.push_u32_le(auth.FLAG_NEGOTIATE_UNICODE | auth.FLAG_NEGOTIATE_NTLM | auth.FLAG_NEGOTIATE_EXTENDED_SESSION_SECURITY | auth.FLAG_NEGOTIATE_SIGN | auth.FLAG_NEGOTIATE_SEAL | auth.FLAG_NEGOTIATE_128 | auth.FLAG_NEGOTIATE_KEY_EXCH)
+    out.push_bytes(server_challenge)
+    for _ in 0..8 { out.push_byte(0) } // reserved
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u32_le(56)
+    for _ in 0..8 { out.push_byte(0) } // version
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct CredSspSrvState {
+    priv step: u64
+    priv challenge: Vec<u8>
+    priv pub_key: Vec<u8>
+    priv server_nonce: [u8; 32]
+    priv step4_override: Option<Vec<u8>>
+    priv rx_buf: std.bytes.Bytes
+    priv tx_buf: std.bytes.Bytes
+    priv tx_pos: u64
+    priv saw_creds: bool
+    priv creds_ok: bool
+    priv pka_ok: bool
+    priv srv_sec: auth.NtlmSecurity
+}
+
+priv fn make_credssp_server_nonce() -> [u8; 32] {
+    let n: [u8; 32] = [0; 32]
+    for i in 0..32 { n[i] = (0xA0 + i).to_u8() }
+    n
+}
+
+priv fn md5_key_with_magic(key: [u8; 16], magic: [u8]) -> [u8; 16] {
+    let buf = std.bytes.Bytes.with_capacity(16 + magic.len())
+    buf.push_bytes(key)
+    buf.push_bytes(magic)
+    std.crypto.md5(buf)
+}
+
+priv fn derive_test_server_sec(_challenge: [u8]) -> auth.NtlmSecurity fails { Error } {
+    // Under `std.sys.Random.Fixed`, `NtlmContext.authenticate_message` draws 24 bytes
+    // and slices `[8..24]` as the exported session key. Swap client/server keys for the server side.
+    let exp_vec = std.rand.stream_bytes(0, 24)
+    let exp_key: [u8; 16] = [0; 16]
+    for i in 0..16 { exp_key[i] = exp_vec[8 + i] }
+    let client_sign = md5_key_with_magic(exp_key, b"session key to client-to-server signing key magic constant\x00")
+    let server_sign = md5_key_with_magic(exp_key, b"session key to server-to-client signing key magic constant\x00")
+    let client_seal = md5_key_with_magic(exp_key, b"session key to client-to-server sealing key magic constant\x00")
+    let server_seal = md5_key_with_magic(exp_key, b"session key to server-to-client sealing key magic constant\x00")
+    match (try auth.NtlmSecurity.new(server_seal, client_seal, server_sign, client_sign)) {
+        .Ok(sec) => sec
+        .Err(err) => fail Error.Auth(err)
+    }
+}
+
+priv fn server_pub_key_auth_hash(pub_key: [u8], nonce: [u8]) -> Vec<u8> {
+    let magic: [u8; 38] = b"CredSSP Server-To-Client Binding Hash\x00"
+    let buf = std.bytes.Bytes.with_capacity(magic.len() + nonce.len() + pub_key.len())
+    buf.push_bytes(magic)
+    buf.push_bytes(nonce)
+    buf.push_bytes(pub_key)
+    let digest = std.crypto.sha256(buf)
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_bytes(digest)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn credssp_step2_with_nonce(ver: u32, tok: [u8], server_nonce: [u8]) -> Vec<u8> {
+    let tok_vec = std.bytes.Bytes.with_capacity(tok.len())
+    tok_vec.push_bytes(tok)
+    auth.encode_ts_request_with_version(ver, [std.bytes.Bytes.into_vec(move tok_vec)], b"", b"", server_nonce)
+}
+
+priv layer CredSspMockTransport(move st: Shared<Mutex<CredSspSrvState>>): wire.Transport {
+    fn recv_upto(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { wire.TransportError } {
+        Shared.with_mutex(st) { mut s =>
+            let avail = s.tx_buf.len() - s.tx_pos
+            if avail == 0 || max_bytes == 0 {
+                0u64
+            } else {
+                let take = if avail < max_bytes { avail } else { max_bytes }
+                into.push_bytes(s.tx_buf.view_range(s.tx_pos, s.tx_pos + take))
+                s.tx_pos += take
+                if s.tx_pos == s.tx_buf.len() {
+                    s.tx_buf.clear()
+                    s.tx_pos = 0
+                }
+                take
+            }
+        }
+    }
+
+    fn send_all(data: [u8]) fails { wire.TransportError } {
+        Shared.with_mutex(st) { mut s =>
+            s.rx_buf.push_bytes(data)
+            if (try read_nla_message_from_bytes(s.rx_buf.view_of(), MAX_NLA_MESSAGE_SIZE)) is .Ok((msg, used)) {
+                s.rx_buf.consume(used)
+                let req = match (try auth.decode_ts_request(msg)) {
+                    .Ok(r) => r
+                    .Err(err) => fail wire.TransportError.invalid(err.message())
+                }
+                if s.step == 0 {
+                    // Reply with Step 2 NTLM Challenge + serverNonce (CredSSP v6).
+                    s.step = 1
+                    let rsp2 = credssp_step2_with_nonce(6, s.challenge, s.server_nonce)
+                    s.tx_buf.push_bytes(rsp2)
+                } else if s.step == 1 {
+                    s.step = 2
+                    let expected_cli = auth.compute_client_pub_key_auth(6, s.pub_key, s.server_nonce)
+                    let dec = try s.srv_sec.unseal(req.pub_key_auth)
+                    if dec is .Ok(plain_pka) {
+                        s.pka_ok = plain_pka == expected_cli
+                    }
+                    let rsp4 = if s.step4_override is .Some(ov) {
+                        ov.clone()
+                    } else {
+                        let srv_hash = server_pub_key_auth_hash(s.pub_key, s.server_nonce)
+                        let enc_srv = s.srv_sec.gss_encrypt(srv_hash)
+                        auth.encode_ts_request_with_version(6, [], b"", enc_srv, b"")
+                    }
+                    s.tx_buf.push_bytes(rsp4)
+                } else if s.step == 2 {
+                    s.step = 3
+                    s.saw_creds = true
+                    let dec = try s.srv_sec.unseal(req.auth_info)
+                    if dec is .Ok(plain_creds) {
+                        let expected_creds = auth.encode_credentials(
+                            wire.encode_utf16_le("CORP"),
+                            wire.encode_utf16_le("alice"),
+                            wire.encode_utf16_le("secret"),
+                        )
+                        s.creds_ok = plain_creds == expected_creds
+                    }
+                }
+            }
+        }
+    }
+
+    fn close() {}
+}
+
+priv fn new_credssp_state(move override4: Option<Vec<u8>>) -> Shared<Mutex<CredSspSrvState>> fails { Error } {
+    let ch = make_ntlm_challenge_msg([1, 2, 3, 4, 5, 6, 7, 8])
+    let srv_sec = derive_test_server_sec(ch)?
+    let st = CredSspSrvState {
+        step: 0,
+        challenge: ch,
+        pub_key: [0x04, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE],
+        server_nonce: make_credssp_server_nonce(),
+        step4_override: override4,
+        rx_buf: std.bytes.Bytes.new(),
+        tx_buf: std.bytes.Bytes.new(),
+        tx_pos: 0,
+        saw_creds: false,
+        creds_ok: false,
+        pka_ok: false,
+        srv_sec,
+    }
+    Shared.new(Mutex.new(move st))
+}
+
+test "credssp v6 full NLA exchange verifies pubKeyAuth and encrypts credentials" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null } {
+        let srv = new_credssp_state(.None)?
+        defer Shared.release_mutex(move srv)
+        provide { CredSspMockTransport(srv.share()) } {
+            let c = Client.new(ClientConfig.new("example.com", "CORP\\alice", "secret", 1280, 720, 32).with_use_nla(true))
+            defer Client.close(move c)
+            c.run_credssp_exchange([0x30, 0x00], [0x04, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE])?
+        }
+        Shared.with_mutex(srv) { s =>
+            assert s.pka_ok
+            assert s.saw_creds
+            assert s.creds_ok
+            s.srv_sec.wipe()
+        }
+    }
+}
+
+test "credssp rejects missing pubKeyAuth and version downgrade before sending credentials" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null } {
+        // Missing pubKeyAuth in Step 4.
+        let empty_pka = auth.encode_ts_request_with_version(6, [], b"", b"", b"")
+        let srv1 = new_credssp_state(.Some(empty_pka))?
+        defer Shared.release_mutex(move srv1)
+        provide { CredSspMockTransport(srv1.share()) } {
+            let c = Client.new(ClientConfig.new("example.com", "CORP\\alice", "secret", 1280, 720, 32).with_use_nla(true))
+            defer Client.close(move c)
+            assert (try c.run_credssp_exchange([0x30, 0x00], [0x04, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE])) is .Err(.NlaFailed { .. })
+        }
+        Shared.with_mutex(srv1) { mut s =>
+            assert !s.saw_creds
+            s.srv_sec.wipe()
+        }
+
+        // CredSSP version downgrade in Step 4 (v6 -> v3).
+        let downgrade = auth.encode_ts_request_with_version(3, [], b"", [0x01, 0x02, 0x03], b"")
+        let srv2 = new_credssp_state(.Some(downgrade))?
+        defer Shared.release_mutex(move srv2)
+        provide { CredSspMockTransport(srv2.share()) } {
+            let c = Client.new(ClientConfig.new("example.com", "CORP\\alice", "secret", 1280, 720, 32).with_use_nla(true))
+            defer Client.close(move c)
+            assert (try c.run_credssp_exchange([0x30, 0x00], [0x04, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE])) is .Err(.Auth(_))
+        }
+        Shared.with_mutex(srv2) { mut s =>
+            assert !s.saw_creds
+            s.srv_sec.wipe()
+        }
+    }
+}

@@ -1,0 +1,359 @@
+namespace licensing
+
+/// Minimum allowed RSA modulus size in bits (MS-RDPELE proprietary certs).
+pub const MIN_RSA_BITS: u64 = 512
+
+/// Maximum allowed RSA modulus size in bits (Wave 1 DoS bound).
+pub const MAX_RSA_BITS: u64 = 16384
+
+
+/// Parsed RSA public key with big-endian modulus magnitude and public exponent.
+pub struct RsaPublicKey {
+    pub modulus_be: Vec<u8>
+    pub exponent: u64
+}
+
+/// Returns the bit length of an unsigned big-endian integer slice (0 when all zero).
+priv fn bit_len_be(be: [u8]) -> u64 {
+    let start: u64 = 0
+    while start < be.len() && be[start] == 0 {
+        start += 1
+    }
+    if start == be.len() {
+        return 0
+    }
+    let rem = be.len() - start
+    let first = be[start].to_u64()
+    let leading = std.u64.leading_zeros(first)
+    (rem - 1) * 8 + (64 - leading)
+}
+
+/// Validates an RSA public key against Wave 1 MS-RDPELE bounds:
+/// non-empty, non-zero, odd modulus of 512..=16384 bits, and odd exponent >= 3.
+pub fn validate_rsa_key(key: RsaPublicKey) fails { Error } {
+    if key.modulus_be.is_empty() {
+        fail .BadRsaKey
+    }
+    let bits = bit_len_be(key.modulus_be)
+    if bits < MIN_RSA_BITS || bits > MAX_RSA_BITS {
+        fail .BadRsaKey
+    }
+    if (key.modulus_be[key.modulus_be.len() - 1] & 1) == 0 {
+        fail .BadRsaKey
+    }
+    if key.exponent < 3 || (key.exponent & 1) == 0 {
+        fail .BadRsaKey
+    }
+}
+
+@overflow(wrap)
+priv fn wrapping_mul_u64(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+/// Computes `-n0^(-1) mod 2^64` for odd `n0` using six Newton-Raphson iterations.
+@overflow(wrap)
+priv fn mont_neg_inv(n0: u64) -> u64 {
+    let inv: u64 = 1
+    for _ in 0..6 {
+        inv = inv * (2 - n0 * inv)
+    }
+    0 - inv
+}
+
+/// Loads a big-endian byte slice into `k` little-endian `u64` limbs.
+priv fn bytes_be_to_limbs(be: [u8], k: u64) -> Vec<u64> {
+    let limbs: Vec<u64> = Vec.with_capacity<u64>(k)
+    for _ in 0..k {
+        limbs.push(0)
+    }
+    let start: u64 = 0
+    while start < be.len() && be[start] == 0 {
+        start += 1
+    }
+    let n = be.len() - start
+    let max_bytes = k * 8
+    let copy_n = if n < max_bytes { n } else { max_bytes }
+    for i in 0..copy_n {
+        let byte_val = be[be.len() - 1 - i].to_u64()
+        let limb_idx = i / 8
+        let shift = (i % 8) * 8
+        limbs[limb_idx] |= byte_val << shift
+    }
+    limbs
+}
+
+/// Encodes little-endian `u64` limbs as exactly `size` big-endian bytes.
+priv fn limbs_to_bytes_be(limbs: [u64], size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(size)
+    for i in 0..size {
+        let pos = size - 1 - i
+        let limb_idx = pos / 8
+        let b: u8 = if limb_idx < limbs.len() {
+            ((limbs[limb_idx] >> ((pos % 8) * 8)) & 0xFF).to_u8()
+        } else {
+            0
+        }
+        out.push(b)
+    }
+    out
+}
+
+/// Returns `true` if `a >= b` for equal-length little-endian limb slices.
+priv fn ge_limbs(a: [u64], b: [u64]) -> bool {
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] > b[i] {
+            return true
+        }
+        if a[i] < b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Computes `a = a - b` modulo `2^(64 * a.len())`.
+priv fn sub_limbs_in_place(mut a: [u64], b: [u64]) {
+    let borrow: u64 = 0
+    for i in 0..a.len() {
+        let (d, bw) = std.u64.sub_borrow(a[i], b[i], borrow)
+        a[i] = d
+        borrow = bw
+    }
+}
+
+/// Computes `out = a - b` modulo `2^(64 * a.len())`.
+priv fn sub_limbs(a: [u64], b: [u64], mut out: [u64]) {
+    let borrow: u64 = 0
+    for i in 0..a.len() {
+        let (d, bw) = std.u64.sub_borrow(a[i], b[i], borrow)
+        out[i] = d
+        borrow = bw
+    }
+}
+
+/// Computes `a = (2 * a) mod n`, assuming `a < n`.
+priv fn double_mod(mut a: [u64], n: [u64]) {
+    let carry: u64 = 0
+    for elem in mut a {
+        let v = elem
+        elem = (v << 1) | carry
+        carry = v >> 63
+    }
+    if carry != 0 || ge_limbs(a, n) {
+        sub_limbs_in_place(mut a, n)
+    }
+}
+
+/// Computes `a = (a + 1) mod n`, assuming `a < n`.
+priv fn add_one_mod(mut a: [u64], n: [u64]) {
+    let carry: u64 = 1
+    for elem in mut a {
+        let (s, c) = std.u64.add_carry(elem, 0, carry)
+        elem = s
+        carry = c
+        if carry == 0 {
+            break
+        }
+    }
+    if carry != 0 || ge_limbs(a, n) {
+        sub_limbs_in_place(mut a, n)
+    }
+}
+
+/// Reduces an arbitrary big-endian integer modulo `n` into `k` little-endian limbs.
+priv fn reduce_be_mod(be: [u8], n: [u64], k: u64) -> Vec<u64> {
+    let start: u64 = 0
+    while start < be.len() && be[start] == 0 {
+        start += 1
+    }
+    let rem_bytes = be.len() - start
+    if rem_bytes <= k * 8 {
+        let candidate = bytes_be_to_limbs(be[start..be.len()], k)
+        if !ge_limbs(candidate, n) {
+            return candidate
+        }
+    }
+    let acc: Vec<u64> = Vec.with_capacity<u64>(k)
+    for _ in 0..k {
+        acc.push(0)
+    }
+    for byte_idx in start..be.len() {
+        let b = be[byte_idx]
+        for bit_shift in 0..8 {
+            double_mod(mut acc, n)
+            if ((b.to_u64() >> (7 - bit_shift)) & 1) != 0 {
+                add_one_mod(mut acc, n)
+            }
+        }
+    }
+    acc
+}
+
+/// Computes `R^2 mod n` where `R = 2^(64 * k)` for odd `n >= 3` with bit length `bits`.
+priv fn compute_r2_mod(n: [u64], bits: u64, k: u64) -> Vec<u64> {
+    let r2: Vec<u64> = Vec.with_capacity<u64>(k)
+    for _ in 0..k {
+        r2.push(0)
+    }
+    // Start at 2^(bits - 1), which is strictly less than odd n >= 3.
+    let start_bit = bits - 1
+    r2[start_bit / 64] = 1u64 << (start_bit % 64)
+    let doublings = 128 * k - start_bit
+    for _ in 0..doublings {
+        double_mod(mut r2, n)
+    }
+    r2
+}
+
+/// CIOS Montgomery multiplication: `out = a * b * R^(-1) mod n`.
+/// Requires `a, b < n`, `n` odd, `n0_inv = -n[0]^(-1) mod 2^64`, and `t.len() == k + 2`.
+priv fn mont_mul(
+    a: [u64],
+    b: [u64],
+    n: [u64],
+    n0_inv: u64,
+    mut t: [u64],
+    mut out: [u64],
+) {
+    let k = n.len()
+    for idx in 0..(k + 2) {
+        t[idx] = 0
+    }
+    for i in 0..k {
+        let c: u64 = 0
+        let bi = b[i]
+        for j in 0..k {
+            let p = std.u64.mul_wide(a[j], bi)
+            let (s1, c1) = std.u64.add_carry(t[j], p.lo, 0)
+            let (s2, c2) = std.u64.add_carry(s1, c, 0)
+            t[j] = s2
+            c = p.hi + c1 + c2
+        }
+        let (tk, ck) = std.u64.add_carry(t[k], c, 0)
+        t[k] = tk
+        t[k + 1] = ck
+
+        let m = wrapping_mul_u64(t[0], n0_inv)
+        let mp0 = std.u64.mul_wide(m, n[0])
+        let (_, c_red0) = std.u64.add_carry(t[0], mp0.lo, 0)
+        let c_red: u64 = mp0.hi + c_red0
+        for j in 1..k {
+            let p = std.u64.mul_wide(m, n[j])
+            let (s1, c1) = std.u64.add_carry(t[j], p.lo, 0)
+            let (s2, c2) = std.u64.add_carry(s1, c_red, 0)
+            t[j - 1] = s2
+            c_red = p.hi + c1 + c2
+        }
+        let (tk2, ck2) = std.u64.add_carry(t[k], c_red, 0)
+        t[k - 1] = tk2
+        t[k] = t[k + 1] + ck2
+        t[k + 1] = 0
+    }
+    if t[k] != 0 || ge_limbs(t[0..k], n) {
+        sub_limbs(t[0..k], n, mut out)
+    } else {
+        for i in 0..k {
+            out[i] = t[i]
+        }
+    }
+}
+
+/// Computes `base_be^exp mod mod_be` for arbitrary-width odd moduli up to `MAX_RSA_BITS`,
+/// returning exactly `(bit_len(mod_be) + 7) / 8` big-endian bytes.
+pub fn rsa_modpow_be(base_be: [u8], exp: u64, mod_be: [u8]) -> Vec<u8> fails { Error } {
+    let bits = bit_len_be(mod_be)
+    if bits == 0 || bits > MAX_RSA_BITS {
+        fail .BadRsaKey
+    }
+    if (mod_be[mod_be.len() - 1] & 1) == 0 {
+        fail .BadRsaKey
+    }
+    let out_bytes = (bits + 7) / 8
+    // Handle trivial modulus n == 1.
+    if bits == 1 {
+        let zero: Vec<u8> = [0]
+        return zero
+    }
+    if exp == 0 {
+        let one_be: Vec<u8> = Vec.with_capacity<u8>(out_bytes)
+        for i in 0..out_bytes {
+            one_be.push(if i + 1 == out_bytes { 1 } else { 0 })
+        }
+        return one_be
+    }
+    let k = (bits + 63) / 64
+    let n = bytes_be_to_limbs(mod_be, k)
+    let n0_inv = mont_neg_inv(n[0])
+    let r2 = compute_r2_mod(n, bits, k)
+    let base = reduce_be_mod(base_be, n, k)
+
+    let t: Vec<u64> = Vec.with_capacity<u64>(k + 2)
+    for _ in 0..(k + 2) {
+        t.push(0)
+    }
+    let base_mont: Vec<u64> = Vec.with_capacity<u64>(k)
+    let acc: Vec<u64> = Vec.with_capacity<u64>(k)
+    let tmp: Vec<u64> = Vec.with_capacity<u64>(k)
+    let one: Vec<u64> = Vec.with_capacity<u64>(k)
+    for i in 0..k {
+        base_mont.push(0)
+        acc.push(0)
+        tmp.push(0)
+        one.push(if i == 0 { 1 } else { 0 })
+    }
+
+    mont_mul(base, r2, n, n0_inv, mut t, mut base_mont)
+    for i in 0..k {
+        acc[i] = base_mont[i]
+    }
+    let exp_bits = 64 - std.u64.leading_zeros(exp)
+    let shift = exp_bits - 1
+    while shift > 0 {
+        shift -= 1
+        mont_mul(acc, acc, n, n0_inv, mut t, mut tmp)
+        if ((exp >> shift) & 1) != 0 {
+            mont_mul(tmp, base_mont, n, n0_inv, mut t, mut acc)
+        } else {
+            for i in 0..k {
+                acc[i] = tmp[i]
+            }
+        }
+    }
+    // Convert back out of Montgomery form.
+    mont_mul(acc, one, n, n0_inv, mut t, mut tmp)
+    let out = limbs_to_bytes_be(tmp, out_bytes)
+    std.mem.volatile_zero_slice(mut base)
+    std.mem.volatile_zero_slice(mut base_mont)
+    std.mem.volatile_zero_slice(mut acc)
+    std.mem.volatile_zero_slice(mut tmp)
+    std.mem.volatile_zero_slice(mut t)
+    out
+}
+
+/// Encrypts little-endian `data` with raw RSA under `key` and returns the
+/// little-endian ciphertext followed by 8 bytes of zero padding (MS-RDPELE).
+pub fn rsa_encrypt_le(key: RsaPublicKey, data: [u8]) -> Vec<u8> fails { Error } {
+    validate_rsa_key(key)?
+    let base_be: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    let i = data.len()
+    while i > 0 {
+        i -= 1
+        base_be.push(data[i])
+    }
+    let cipher_be = rsa_modpow_be(base_be, key.exponent, key.modulus_be)?
+    std.mem.volatile_zero(mut base_be)
+    let size = cipher_be.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(size + 8)
+    let j = size
+    while j > 0 {
+        j -= 1
+        out.push(cipher_be[j])
+    }
+    for _ in 0..8 {
+        out.push(0)
+    }
+    out
+}

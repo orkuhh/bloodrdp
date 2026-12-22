@@ -1,0 +1,525 @@
+namespace audio
+
+// Static virtual channel PDU flags (MS-RDPBCGR 2.2.6.1).
+pub const CHANNEL_FLAG_FIRST: u32 = 0x00000001
+pub const CHANNEL_FLAG_LAST: u32 = 0x00000002
+pub const CHANNEL_FLAG_SHOW_PROTOCOL: u32 = 0x00000010
+pub const CHANNEL_FLAG_SUSPEND: u32 = 0x00000020
+pub const CHANNEL_FLAG_RESUME: u32 = 0x00000040
+pub const CHANNEL_FLAG_COMPRESS: u32 = 0x00200000
+pub const CHANNEL_FLAG_PACKET_AT: u32 = 0x00100000
+pub const CHANNEL_FLAG_PACKET_FLUSHED: u32 = 0x00080000
+
+/// Maximum allowed size of a reassembled static virtual channel message (16 MiB).
+pub const MAX_CHANNEL_MESSAGE_SIZE: u64 = 16 * 1024 * 1024
+
+priv const MAX_REUSED_BUF_BYTES: u64 = 64 * 1024
+
+/// 8-byte static virtual channel PDU header (MS-RDPBCGR 2.2.6.1).
+@derive(Copy, Eq, Show)
+pub struct ChannelPduHeader {
+    pub length: u32
+    pub flags: u32
+}
+
+pub fn ChannelPduHeader.is_first(h: ChannelPduHeader) -> bool {
+    (h.flags & CHANNEL_FLAG_FIRST) != 0
+}
+
+pub fn ChannelPduHeader.is_last(h: ChannelPduHeader) -> bool {
+    (h.flags & CHANNEL_FLAG_LAST) != 0
+}
+
+pub fn ChannelPduHeader.is_complete(h: ChannelPduHeader) -> bool {
+    h.is_first() && h.is_last()
+}
+
+/// Encodes an 8-byte static virtual channel PDU header.
+pub fn ChannelPduHeader.encode(h: ChannelPduHeader) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u32_le(h.length)
+    out.push_u32_le(h.flags)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses raw static virtual channel bytes into `(header, payload)` without copying.
+pub fn parse_channel_data(data: [u8]) -> (ChannelPduHeader, [u8]) fails { Error } {
+    if data.len() < 8 {
+        fail .TooShort { need: 8, got: data.len() }
+    }
+    let hdr = ChannelPduHeader {
+        length: std.bytes.load_u32_le(data, 0),
+        flags: std.bytes.load_u32_le(data, 4),
+    }
+    (hdr, data[8..data.len()])
+}
+
+/// Wraps `data` in a single complete static virtual channel PDU.
+pub fn build_channel_data(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8 + data.len())
+    out.push_u32_le(data.len().to_u32())
+    out.push_u32_le(CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST)
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Wraps an RDPSND message type and body in a complete static virtual channel PDU.
+pub fn build_channel_pdu(msg_type: u8, body: [u8]) -> Vec<u8> {
+    let pdu_len = 4 + body.len()
+    let out = std.bytes.Bytes.with_capacity(8 + pdu_len)
+    out.push_u32_le(pdu_len.to_u32())
+    out.push_u32_le(CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST)
+    out.push_byte(msg_type)
+    out.push_byte(0)
+    out.push_u16_le(body.len().to_u16())
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reassembles fragmented static virtual channel PDUs with bounded memory usage.
+pub struct ChannelDefragmenter {
+    priv buf: std.bytes.Bytes
+    priv total_len: u64
+    priv receiving: bool
+}
+
+/// Creates a new empty `ChannelDefragmenter`.
+pub fn ChannelDefragmenter.new() -> ChannelDefragmenter {
+    ChannelDefragmenter {
+        buf: std.bytes.Bytes.new(),
+        total_len: 0,
+        receiving: false,
+    }
+}
+
+/// Returns the currently buffered byte length.
+pub fn ChannelDefragmenter.buffered_len(d: ChannelDefragmenter) -> u64 {
+    d.buf.len()
+}
+
+/// Returns whether a multi-chunk message is currently in progress.
+pub fn ChannelDefragmenter.is_receiving(d: ChannelDefragmenter) -> bool {
+    d.receiving
+}
+
+/// Resets any partial reassembly state while keeping buffer capacity.
+pub fn ChannelDefragmenter.reset(mut d: ChannelDefragmenter) {
+    d.buf.clear()
+    d.total_len = 0
+    d.receiving = false
+}
+
+/// Processes one static virtual channel chunk.
+/// Returns `.Some(msg)` when a complete message is ready, or `.None` when waiting for
+/// more fragments or when the chunk violates framing/size bounds.
+pub fn ChannelDefragmenter.process(
+    mut d: ChannelDefragmenter,
+    hdr: ChannelPduHeader,
+    data: [u8],
+) -> Option<Vec<u8>> {
+    let declared = hdr.length.to_u64()
+    if hdr.is_complete() {
+        d.reset()
+        if declared > data.len() {
+            return .None
+        }
+        let take = if declared > 0 && declared < data.len() { declared } else { data.len() }
+        let out = std.bytes.Bytes.with_capacity(take)
+        if take > 0 {
+            out.push_bytes(data[0..take])
+        }
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    if hdr.is_first() {
+        d.buf.clear()
+        if declared > MAX_CHANNEL_MESSAGE_SIZE {
+            d.total_len = 0
+            d.receiving = false
+            return .None
+        }
+        d.total_len = declared
+        d.receiving = true
+    }
+    if !d.receiving {
+        return .None
+    }
+    let limit = if d.total_len > 0 && d.total_len < MAX_CHANNEL_MESSAGE_SIZE {
+        d.total_len
+    } else {
+        MAX_CHANNEL_MESSAGE_SIZE
+    }
+    let cur = d.buf.len()
+    if data.len() > limit - cur {
+        d.reset()
+        return .None
+    }
+    d.buf.push_bytes(data)
+    if hdr.is_last() {
+        let total = d.total_len
+        d.total_len = 0
+        d.receiving = false
+        if total > 0 && d.buf.len() != total {
+            d.buf.clear()
+            return .None
+        }
+        let out = std.bytes.Bytes.with_capacity(d.buf.len())
+        if d.buf.len() > 0 {
+            out.push_bytes(d.buf.view_of())
+        }
+        d.buf.clear()
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    .None
+}
+
+/// Typed event returned by `Channel.handle_channel_data` so callers dispatch
+/// without storing closures in channel state.
+@derive(Eq, Show)
+pub enum Event {
+    Disabled
+    Pending
+    ServerFormats { version: u16, selected_index: Option<u64>, formats: Vec<Format> }
+    NoSupportedFormats
+    Training { timestamp: u16, pack_size: u16 }
+    Volume { left: u16, right: u16 }
+    WaveInfo { timestamp: u16, format_no: u16, block_no: u8 }
+    WaveData { data: Vec<u8>, format: Format, timestamp: u16, block_no: u8 }
+    Close
+    Unknown { msg_type: u8 }
+    Ignored
+}
+
+/// Result of feeding one RDPSND static channel PDU into `Channel`.
+@derive(Eq, Show)
+pub struct Step {
+    pub event: Event
+    pub outgoing: Vec<Vec<u8>>
+}
+
+/// Pure, closure-free RDPSND protocol state machine.
+pub struct Channel {
+    priv enabled: bool
+    priv prefer_pcm: bool
+    priv server_formats: Vec<Format>
+    priv client_formats: Vec<Format>
+    priv selected_format: Option<u64>
+    priv volume_left: u16
+    priv volume_right: u16
+    priv defragmenter: ChannelDefragmenter
+    priv pending_wave: Option<WaveHeader>
+    priv vol_buf: std.bytes.Bytes
+}
+
+/// Creates a new enabled `Channel` with unity volume (`0xFFFF`, `0xFFFF`).
+pub fn Channel.new() -> Channel {
+    Channel {
+        enabled: true,
+        prefer_pcm: false,
+        server_formats: [],
+        client_formats: [],
+        selected_format: .None,
+        volume_left: 0xFFFF,
+        volume_right: 0xFFFF,
+        defragmenter: ChannelDefragmenter.new(),
+        pending_wave: .None,
+        vol_buf: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn Channel.set_enabled(mut c: Channel, enabled: bool) {
+    c.enabled = enabled
+}
+
+pub fn Channel.is_enabled(c: Channel) -> bool {
+    c.enabled
+}
+
+pub fn Channel.set_prefer_pcm(mut c: Channel, prefer: bool) {
+    c.prefer_pcm = prefer
+}
+
+pub fn Channel.volume(c: Channel) -> (u16, u16) {
+    (c.volume_left, c.volume_right)
+}
+
+/// Sets the negotiated client format table directly (useful for testing or replay).
+pub fn Channel.set_client_formats(mut c: Channel, move formats: Vec<Format>) {
+    c.client_formats = formats
+}
+
+/// Returns a cloned copy of the currently selected audio format, if any.
+pub fn Channel.selected_format(c: Channel) -> Option<Format> {
+    let .Some(idx) = c.selected_format else {
+        return .None
+    }
+    if idx < c.client_formats.len() {
+        return .Some(c.client_formats[idx].clone())
+    }
+    if idx < c.server_formats.len() {
+        return .Some(c.server_formats[idx].clone())
+    }
+    .None
+}
+
+priv fn format_rank(f: Format) -> u64 {
+    if f.bits_per_sample == 16 && f.channels == 2 && f.samples_per_sec == 44100 {
+        0
+    } else {
+        1
+    }
+}
+
+priv fn is_valid_pcm(f: Format) -> bool {
+    f.format_tag == FORMAT_PCM
+        && valid_rdp_audio_format(
+            f.samples_per_sec.to_i64(),
+            f.channels.to_i64(),
+            f.bits_per_sample.to_i64(),
+        )
+}
+
+priv fn same_format_key(a: Format, b: Format) -> bool {
+    a.format_tag == b.format_tag
+        && a.channels == b.channels
+        && a.samples_per_sec == b.samples_per_sec
+        && a.bits_per_sample == b.bits_per_sample
+}
+
+priv fn build_wave_confirm_pdu(timestamp: u16, block_no: u8) -> Vec<u8> {
+    let body = encode_wave_confirm(timestamp, block_no)
+    build_channel_pdu(MSG_WAVE_CONFIRM, body.view_of())
+}
+
+priv fn lookup_format(c: Channel, format_no: u16) -> Option<Format> {
+    let idx = format_no.to_u64()
+    if idx < c.client_formats.len() {
+        return .Some(c.client_formats[idx].clone())
+    }
+    if c.client_formats.len() == 0 && idx < c.server_formats.len() {
+        return .Some(c.server_formats[idx].clone())
+    }
+    .None
+}
+
+priv fn build_wave_event(
+    mut c: Channel,
+    raw: [u8],
+    format_no: u16,
+    timestamp: u16,
+    block_no: u8,
+) -> Event {
+    if raw.len() == 0 {
+        return .Ignored
+    }
+    let .Some(fmt) = lookup_format(c, format_no) else {
+        return .Ignored
+    }
+    if c.prefer_pcm && !is_valid_pcm(fmt) {
+        return .Ignored
+    }
+    if fmt.format_tag == FORMAT_PCM {
+        let vol = c.volume_left.to_u32() | (c.volume_right.to_u32() << 16)
+        let scaled = apply_pcm_volume_into(
+            mut c.vol_buf,
+            raw,
+            fmt.bits_per_sample,
+            fmt.channels,
+            vol,
+        )
+        let out_bytes = if scaled {
+            let v = std.bytes.Bytes.with_capacity(c.vol_buf.len())
+            v.push_bytes(c.vol_buf.view_of())
+            if c.vol_buf.cap() > MAX_REUSED_BUF_BYTES {
+                c.vol_buf = std.bytes.Bytes.new()
+            } else {
+                c.vol_buf.clear()
+            }
+            std.bytes.Bytes.into_vec(move v)
+        } else {
+            let v = std.bytes.Bytes.with_capacity(raw.len())
+            v.push_bytes(raw)
+            std.bytes.Bytes.into_vec(move v)
+        }
+        return .WaveData { data: out_bytes, format: fmt, timestamp, block_no }
+    }
+    let v = std.bytes.Bytes.with_capacity(raw.len())
+    v.push_bytes(raw)
+    .WaveData { data: std.bytes.Bytes.into_vec(move v), format: fmt, timestamp, block_no }
+}
+
+priv fn handle_server_formats(mut c: Channel, body: [u8]) -> Step fails { Error } {
+    let saf = parse_server_audio_formats(body)?
+    let pcm_idx: Option<u64> = .None
+    let pcm_pref_idx: Option<u64> = .None
+    let aac_idx: Option<u64> = .None
+    let mp3_idx: Option<u64> = .None
+    for i in 0..saf.formats.len() {
+        let fmt = saf.formats[i].clone()
+        if is_valid_pcm(fmt) {
+            if pcm_idx.is_none() {
+                pcm_idx = .Some(i)
+            }
+            if format_rank(fmt) == 0 {
+                pcm_pref_idx = .Some(i)
+            }
+        }
+        if fmt.format_tag == FORMAT_AAC && aac_idx.is_none() {
+            aac_idx = .Some(i)
+        }
+        if fmt.format_tag == FORMAT_MP3 && mp3_idx.is_none() {
+            mp3_idx = .Some(i)
+        }
+    }
+    let server_selected: Option<u64> = if c.prefer_pcm {
+        if pcm_pref_idx.is_some() { pcm_pref_idx } else { pcm_idx }
+    } else if aac_idx.is_some() {
+        aac_idx
+    } else if mp3_idx.is_some() {
+        mp3_idx
+    } else if pcm_pref_idx.is_some() {
+        pcm_pref_idx
+    } else {
+        pcm_idx
+    }
+
+    let .Some(sel_srv) = server_selected else {
+        c.selected_format = .None
+        c.server_formats = []
+        c.enabled = false
+        return Step { event: .NoSupportedFormats, outgoing: [] }
+    }
+
+    let supported: Vec<Format> = []
+    for fmt in saf.formats {
+        let ok = is_valid_pcm(fmt)
+            || (!c.prefer_pcm && (fmt.format_tag == FORMAT_AAC || fmt.format_tag == FORMAT_MP3))
+        if ok {
+            supported.push(fmt.clone())
+        }
+    }
+    if c.prefer_pcm {
+        // Stable partition: 16-bit stereo 44100 Hz first, preserving original order.
+        let ordered: Vec<Format> = []
+        for fmt in supported {
+            if format_rank(fmt) == 0 {
+                ordered.push(fmt.clone())
+            }
+        }
+        for fmt in supported {
+            if format_rank(fmt) != 0 {
+                ordered.push(fmt.clone())
+            }
+        }
+        supported = ordered
+    }
+    if supported.len() == 0 {
+        c.selected_format = .None
+        c.server_formats = []
+        c.enabled = false
+        return Step { event: .NoSupportedFormats, outgoing: [] }
+    }
+
+    let sel_key = saf.formats[sel_srv].clone()
+    let mapped_sel: Option<u64> = .None
+    for i in 0..supported.len() {
+        if same_format_key(supported[i], sel_key) {
+            mapped_sel = .Some(i)
+            break
+        }
+    }
+    c.server_formats = saf.formats
+    c.client_formats = supported.clone()
+    c.selected_format = mapped_sel
+
+    let reply_body = ClientFormatsPdu {
+        flags: TSSNDCAPS_ALIVE | TSSNDCAPS_VOLUME,
+        volume: 0xFFFFFFFF,
+        pitch: 0x00010000,
+        dgram_port: 0,
+        last_block_confirmed: 0,
+        version: saf.version,
+        pad: 0,
+        formats: supported.clone(),
+    }.encode()
+    let outgoing: Vec<Vec<u8>> = [build_channel_pdu(MSG_FORMATS, reply_body.view_of())]
+    if saf.version >= 6 {
+        let q = encode_quality_mode_padded(QUALITY_MODE_HIGH)
+        outgoing.push(build_channel_pdu(MSG_QUALITY_MODE, q.view_of()))
+    }
+    Step {
+        event: .ServerFormats {
+            version: saf.version,
+            selected_index: mapped_sel,
+            formats: supported,
+        },
+        outgoing,
+    }
+}
+
+/// Processes one raw RDPSND static virtual channel packet and returns the resulting
+/// typed `Event` alongside any outbound RDPSND replies to transmit.
+pub fn Channel.handle_channel_data(
+    mut c: Channel,
+    data: [u8],
+) -> Step fails { Error } {
+    if !c.enabled {
+        return Step { event: .Disabled, outgoing: [] }
+    }
+    let (hdr, payload) = parse_channel_data(data)?
+    let .Some(complete) = c.defragmenter.process(hdr, payload) else {
+        return Step { event: .Pending, outgoing: [] }
+    }
+    if c.pending_wave is .Some(w) {
+        c.pending_wave = .None
+        if complete.len() < 4 {
+            return Step { event: .Ignored, outgoing: [] }
+        }
+        let pcm = std.bytes.Bytes.with_capacity(complete.len())
+        pcm.push_bytes(w.initial_data[..])
+        if complete.len() > 4 {
+            pcm.push_bytes(complete.view_of()[4..complete.len()])
+        }
+        let event = build_wave_event(mut c, pcm.view_of(), w.format_no, w.timestamp, w.block_no)
+        let confirm = build_wave_confirm_pdu(w.timestamp, w.block_no)
+        return Step { event, outgoing: [confirm] }
+    }
+    if complete.len() < 4 {
+        return Step { event: .Ignored, outgoing: [] }
+    }
+    let (pdu_hdr, body) = parse_pdu(complete.view_of())?
+    let mt = pdu_hdr.msg_type
+    if mt == MSG_FORMATS {
+        handle_server_formats(mut c, body)?
+    } else if mt == MSG_TRAINING {
+        let tr = parse_training(body)?
+        let confirm_body = encode_training_confirm(tr.timestamp, tr.pack_size)
+        Step {
+            event: .Training { timestamp: tr.timestamp, pack_size: tr.pack_size },
+            outgoing: [build_channel_pdu(MSG_TRAINING, confirm_body.view_of())],
+        }
+    } else if mt == MSG_SET_VOLUME {
+        let v = parse_volume(body)?
+        c.volume_left = v.volume_left
+        c.volume_right = v.volume_right
+        Step {
+            event: .Volume { left: v.volume_left, right: v.volume_right },
+            outgoing: [],
+        }
+    } else if mt == MSG_WAVE {
+        let wh = parse_wave_header(body)?
+        c.pending_wave = .Some(wh)
+        Step {
+            event: .WaveInfo { timestamp: wh.timestamp, format_no: wh.format_no, block_no: wh.block_no },
+            outgoing: [],
+        }
+    } else if mt == MSG_WAVE2 {
+        let (wh2, raw) = parse_wave2_header(body)?
+        let event = build_wave_event(mut c, raw, wh2.format_no, wh2.timestamp, wh2.block_no)
+        let confirm = build_wave_confirm_pdu(wh2.timestamp, wh2.block_no)
+        Step { event, outgoing: [confirm] }
+    } else if mt == MSG_CLOSE {
+        Step { event: .Close, outgoing: [] }
+    } else {
+        Step { event: .Unknown { msg_type: mt }, outgoing: [] }
+    }
+}

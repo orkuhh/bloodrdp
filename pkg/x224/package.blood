@@ -1,0 +1,9 @@
+Package {
+    name: "x224"
+    caps: []
+    deps: [
+        Dep { name: "wire" }
+        Dep { name: "tpkt" }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

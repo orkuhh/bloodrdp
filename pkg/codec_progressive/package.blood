@@ -1,0 +1,9 @@
+Package {
+    name: "codec_progressive"
+    caps: []
+    deps: [
+        Dep { name: "wire" }
+        Dep { name: "codec_rfx" }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,251 @@
+namespace wire
+
+/// Bidirectional byte stream service used across protocol layers and tests.
+/// Production callers wire a TCP layer backed by `std.sys.Net`; tests wire `Transport.Memory`.
+pub shareable service Transport {
+    /// Reads up to `max_bytes` bytes appending to `into`. Returns 0 on clean EOF.
+    fn recv_upto(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { TransportError };
+    /// Writes all bytes in `data` to the underlying stream.
+    fn send_all(data: [u8]) fails { TransportError };
+    /// Closes the underlying stream. Implementations must be idempotent.
+    fn close();
+}
+
+/// Peer certificate verifier invoked during TLS handshakes before credentials are sent.
+pub shareable service CertVerifier default CertVerifier.RejectAll {
+    /// Verifies the server certificate chain (`leaf_der` is `chain_der[0]`).
+    fn verify(leaf_der: [u8], chain_der: Vec<Vec<u8>>, server_name: str) fails { VerifyError };
+}
+
+/// Safe default verifier that rejects every certificate unless explicitly overridden.
+pub layer CertVerifier.RejectAll: CertVerifier {
+    fn verify(_leaf_der: [u8], _chain_der: Vec<Vec<u8>>, _server_name: str) fails { VerifyError } {
+        fail VerifyError { msg: "no certificate verifier configured" }
+    }
+}
+
+/// Opt-in insecure verifier that accepts any non-empty certificate chain.
+pub layer CertVerifier.AllowAll: CertVerifier {
+    fn verify(leaf_der: [u8], _chain_der: Vec<Vec<u8>>, _server_name: str) fails { VerifyError } {
+        if leaf_der.len() == 0 {
+            fail VerifyError { msg: "server sent empty certificate" }
+        }
+    }
+}
+
+/// Default read coalescing buffer size (64 KiB) matching high-throughput RDP streams.
+pub const DEFAULT_READ_BUF_SIZE: u64 = 65536
+
+/// Buffered byte-stream reader over `Transport` (or fed directly in sans-I/O mode).
+pub struct ByteBufReader {
+    pub rx: std.bytes.Bytes
+    pub pos: u64
+    pub bytes_in: u64
+    pub chunk_size: u64
+}
+
+pub fn ByteBufReader.new() -> ByteBufReader {
+    ByteBufReader.with_capacity(DEFAULT_READ_BUF_SIZE)
+}
+
+pub fn ByteBufReader.with_capacity(cap: u64) -> ByteBufReader {
+    let c = if cap == 0 { DEFAULT_READ_BUF_SIZE } else { cap }
+    ByteBufReader {
+        rx: std.bytes.Bytes.with_capacity(c),
+        pos: 0,
+        bytes_in: 0,
+        chunk_size: c,
+    }
+}
+
+pub fn ByteBufReader.from_bytes(src: [u8]) -> ByteBufReader {
+    let rx = std.bytes.Bytes.with_capacity(src.len())
+    rx.push_bytes(src)
+    ByteBufReader {
+        rx,
+        pos: 0,
+        bytes_in: src.len(),
+        chunk_size: DEFAULT_READ_BUF_SIZE,
+    }
+}
+
+pub fn ByteBufReader.buffered_len(r: ByteBufReader) -> u64 {
+    r.rx.len() - r.pos
+}
+
+pub fn ByteBufReader.total_bytes_in(r: ByteBufReader) -> u64 {
+    r.bytes_in
+}
+
+pub fn ByteBufReader.clear(mut r: ByteBufReader) {
+    r.rx.clear()
+    r.pos = 0
+}
+
+pub fn ByteBufReader.feed(mut r: ByteBufReader, data: [u8]) {
+    if r.pos > 0 && r.pos == r.rx.len() {
+        r.rx.clear()
+        r.pos = 0
+    }
+    r.rx.push_bytes(data)
+    r.bytes_in += data.len()
+}
+
+pub fn ByteBufReader.compact(mut r: ByteBufReader) {
+    if r.pos == 0 { return }
+    if r.pos >= r.rx.len() {
+        r.rx.clear()
+        r.pos = 0
+        return
+    }
+    r.rx.consume(r.pos)
+    r.pos = 0
+}
+
+/// Ensures at least `need` unread bytes are buffered, pulling from `Transport` as needed.
+pub fn ByteBufReader.ensure(mut r: ByteBufReader, need: u64) needs { Transport } fails { TransportError } {
+    if r.buffered_len() >= need { return }
+    r.compact()
+    while r.rx.len() < need {
+        let missing = need - r.rx.len()
+        let ask = if missing > r.chunk_size { missing } else { r.chunk_size }
+        let n = Transport.recv_upto(mut r.rx, ask)?
+        if n == 0 {
+            fail TransportError.eof()
+        }
+        r.bytes_in += n
+    }
+}
+
+/// Peeks the next unread byte without consuming it.
+pub fn ByteBufReader.peek_byte(mut r: ByteBufReader) -> u8 needs { Transport } fails { TransportError } {
+    r.ensure(1)?
+    r.rx.view_of()[r.pos]
+}
+
+/// Reads and consumes one byte.
+pub fn ByteBufReader.read_u8(mut r: ByteBufReader) -> u8 needs { Transport } fails { TransportError } {
+    r.ensure(1)?
+    let b = r.rx.view_of()[r.pos]
+    r.pos += 1
+    if r.pos == r.rx.len() {
+        r.rx.clear()
+        r.pos = 0
+    }
+    b
+}
+
+/// Reads exactly `n` bytes, appending them to `dst`.
+pub fn ByteBufReader.read_exact_into(mut r: ByteBufReader, mut dst: std.bytes.Bytes, n: u64) needs { Transport } fails { TransportError } {
+    if n == 0 { return }
+    r.ensure(n)?
+    dst.push_bytes(r.rx.view_range(r.pos, r.pos + n))
+    r.pos += n
+    if r.pos == r.rx.len() {
+        r.rx.clear()
+        r.pos = 0
+    }
+}
+
+/// Reads exactly `dst.len()` bytes into `dst`.
+pub fn ByteBufReader.read_exact_buf(mut r: ByteBufReader, mut dst: [u8]) needs { Transport } fails { TransportError } {
+    let n = dst.len()
+    if n == 0 { return }
+    r.ensure(n)?
+    let _ = std.slice.copy_bytes(mut dst, r.rx.view_range(r.pos, r.pos + n))
+    r.pos += n
+    if r.pos == r.rx.len() {
+        r.rx.clear()
+        r.pos = 0
+    }
+}
+
+/// In-memory deterministic byte pipe for unit tests of protocol layers and `rdp.Client`.
+pub struct MemPipe {
+    pub rx: std.bytes.Bytes
+    pub rx_pos: u64
+    pub tx: std.bytes.Bytes
+    pub closed: bool
+    pub max_chunk: u64
+    pub fail_recv: Option<TransportError>
+    pub fail_send: Option<TransportError>
+}
+
+pub fn MemPipe.new() -> MemPipe {
+    MemPipe {
+        rx: std.bytes.Bytes.new(),
+        rx_pos: 0,
+        tx: std.bytes.Bytes.new(),
+        closed: false,
+        max_chunk: 0,
+        fail_recv: .None,
+        fail_send: .None,
+    }
+}
+
+pub fn MemPipe.from_rx(data: [u8]) -> MemPipe {
+    let p = MemPipe.new()
+    p.rx.push_bytes(data)
+    p
+}
+
+pub fn MemPipe.push_rx(mut p: MemPipe, data: [u8]) {
+    p.rx.push_bytes(data)
+}
+
+pub fn MemPipe.take_tx(mut p: MemPipe) -> Vec<u8> {
+    let out = std.bytes.Bytes.into_vec(std.mem.replace(mut p.tx, std.bytes.Bytes.new()))
+    out
+}
+
+pub fn MemPipe.tx_view(p: MemPipe) -> [u8] {
+    p.tx.view_of()
+}
+
+/// In-memory `Transport` layer backed by a `Shared<Mutex<MemPipe>>`.
+pub layer Transport.Memory(move pipe: Shared<Mutex<MemPipe>>): Transport {
+    fn recv_upto(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { TransportError } {
+        Shared.with_mutex(pipe) { mut p =>
+            if p.closed {
+                fail TransportError.closed()
+            }
+            if p.fail_recv is .Some(err) {
+                fail err.clone()
+            }
+            let avail = p.rx.len() - p.rx_pos
+            if avail == 0 || max_bytes == 0 {
+                0u64
+            } else {
+                let take = if avail < max_bytes { avail } else { max_bytes }
+                if p.max_chunk > 0 && take > p.max_chunk {
+                    take = p.max_chunk
+                }
+                into.push_bytes(p.rx.view_range(p.rx_pos, p.rx_pos + take))
+                p.rx_pos += take
+                if p.rx_pos == p.rx.len() {
+                    p.rx.clear()
+                    p.rx_pos = 0
+                }
+                take
+            }
+        }
+    }
+
+    fn send_all(data: [u8]) fails { TransportError } {
+        Shared.with_mutex(pipe) { mut p =>
+            if p.closed {
+                fail TransportError.closed()
+            }
+            if p.fail_send is .Some(err) {
+                fail err.clone()
+            }
+            p.tx.push_bytes(data)
+        }
+    }
+
+    fn close() {
+        Shared.with_mutex(pipe) { mut p =>
+            p.closed = true
+        }
+    }
+}

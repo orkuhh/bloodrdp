@@ -1,0 +1,1264 @@
+namespace tls_rdp
+
+priv const TEST_CA_KEY: [u8; 32] = [
+    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+    0x19, 0x2a, 0x3b, 0x4c, 0x5d, 0x6e, 0x7f, 0x01,
+    0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98,
+    0x1a, 0x2b, 0x3c, 0x4d, 0x5e, 0x6f, 0x70, 0x02,
+]
+
+priv const TEST_LEAF_KEY: [u8; 32] = [
+    0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98,
+    0x29, 0x3a, 0x4b, 0x5c, 0x6d, 0x7e, 0x8f, 0x03,
+    0x31, 0x42, 0x53, 0x64, 0x75, 0x86, 0x97, 0xa8,
+    0x2a, 0x3b, 0x4c, 0x5d, 0x6e, 0x7f, 0x80, 0x04,
+]
+
+priv const TEST_OTHER_CA_KEY: [u8; 32] = [
+    0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+    0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+    0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x05,
+]
+
+priv const TEST_SRV_X25519_PRIV: [u8; 32] = [
+    0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d,
+    0x3c, 0x16, 0xc1, 0x72, 0x51, 0xb2, 0x66, 0x45,
+    0xdf, 0x4c, 0x2f, 0x87, 0xeb, 0xc0, 0x99, 0x2a,
+    0xb1, 0x77, 0xfb, 0xa5, 0x1d, 0xb9, 0x2c, 0x2a,
+]
+
+priv const TEST_SRV_P256_PRIV: [u8; 32] = [
+    0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x11,
+    0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x09,
+    0x3a, 0x4b, 0x5c, 0x6d, 0x7e, 0x8f, 0x90, 0x12,
+    0x23, 0x34, 0x45, 0x56, 0x67, 0x78, 0x89, 0x07,
+]
+
+priv const TEST_CA_SERIAL: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+priv const TEST_LEAF_SERIAL: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+
+priv fn test_validity() -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 0 },
+        not_after: std.time.Timestamp { ns: 1_893_456_000_000_000_000 },
+    }
+}
+
+priv fn make_test_certs(host: str, ca_key: [u8; 32], leaf_key: [u8; 32]) -> (Vec<u8>, Vec<u8>) fails { tls.CertWriteError } {
+    let ca = tls.CertAuthority {
+        common_name: "bloodrdp-test-ca",
+        key: ca_key,
+        serial: TEST_CA_SERIAL,
+        validity: test_validity(),
+    }
+    let ca_der = tls.cert_ca_p256(move ca)?
+    let leaf_der = tls.cert_leaf_p256(host, test_validity(), ca_der.view_of(), ca_key, leaf_key, TEST_LEAF_SERIAL)?
+    assert ca_der.len() > 0 && leaf_der.len() > 0
+    (ca_der, leaf_der)
+}
+
+priv fn make_test_store(ca_der: [u8]) -> tls.TrustStore {
+    let store = tls.TrustStore.new()
+    let ok = (try store.insert_der(ca_der)).is_ok()
+    assert ok
+    store
+}
+
+priv fn make_pattern_bytes(len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        out.push(((i * 37 + 13) & 0xff).to_u8())
+    }
+    out
+}
+
+@derive(Copy)
+priv struct DetRngState {
+    priv counter: u8
+}
+
+priv layer Random.Det(move st: Shared<Mutex<DetRngState>>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        Shared.with_mutex(st) { s =>
+            let out = Vec.with_capacity<u8>(n)
+            for i in 0..n {
+                s.counter = s.counter.wrapping_add(1)
+                let v = s.counter.wrapping_add((i & 0x7f).to_u8())
+                out.push(if v == 0 { 1u8 } else { v })
+            }
+            out
+        }
+    }
+}
+
+priv struct VerifierSpy {
+    priv accept: bool
+    priv called: bool
+    priv seen_server_name: str
+    priv seen_leaf_len: u64
+    priv seen_chain_len: u64
+    priv seen_pubkey: Vec<u8>
+}
+
+priv layer CertVerifier.Spy(move spy: Shared<Mutex<VerifierSpy>>): wire.CertVerifier {
+    fn verify(leaf_der: [u8], chain_der: Vec<Vec<u8>>, server_name: str) fails { wire.VerifyError } {
+        let pk = try { extract_leaf_public_key(leaf_der)? } catch { err => fail wire.VerifyError.new(std.text.show(err)) }
+        let ok = Shared.with_mutex(spy) { s =>
+            s.called = true
+            s.seen_server_name = server_name.clone()
+            s.seen_leaf_len = leaf_der.len()
+            s.seen_chain_len = chain_der.len()
+            s.seen_pubkey = pk
+            s.accept
+        }
+        if !ok {
+            fail wire.VerifyError.new("rejected by test spy verifier")
+        }
+    }
+}
+
+priv struct TestTls12Cfg {
+    priv version: u16 = 0x0303
+    priv cipher_suite: u16 = 0xC02B
+    priv group: u16 = 0x001D
+    priv use_ems: bool = true
+    priv downgrade_sentinel: Option<[u8; 8]> = .None
+    priv corrupt_ske_sig: bool = false
+    priv corrupt_finished: bool = false
+    priv corrupt_app_tag: bool = false
+    priv send_cert_request: bool = false
+    priv send_close_notify: bool = true
+    priv echo_back: bool = false
+    priv app_payload: Vec<u8> = []
+}
+
+@derive(Copy, Eq, Show)
+priv enum Srv12Stage {
+    AwaitClientHello
+    AwaitClientKeyExchange
+    AwaitClientCcs
+    AwaitClientFinished
+    Connected
+}
+
+priv struct Loopback12State {
+    priv cfg: TestTls12Cfg
+    priv leaf_der: Vec<u8>
+    priv leaf_key: [u8; 32]
+    priv stage: Srv12Stage
+    priv client_random: [u8; 32]
+    priv server_random: [u8; 32]
+    priv transcript: Tls12Transcript
+    priv use_ems: bool
+    priv master_secret: [u8; 48]
+    priv client_key: std.crypto.AesGcmKey
+    priv server_key: std.crypto.AesGcmKey
+    priv client_iv: [u8; 4]
+    priv server_iv: [u8; 4]
+    priv client_rx_seq: u64
+    priv server_tx_seq: u64
+    priv srv_rx: std.bytes.Bytes
+    priv cli_rx: std.bytes.Bytes
+    priv cli_rx_pos: u64
+    priv max_chunk: u64
+    priv saw_client_key_exchange: bool
+    priv saw_client_sni: bool
+    priv seen_sni_name: str
+    priv saw_client_cert_msg: bool
+    priv saw_client_close_notify: bool
+    priv received_app: Vec<u8>
+    priv kex_error: Option<str>
+}
+
+priv fn new_loopback12_state(move cfg: TestTls12Cfg, leaf_der: Vec<u8>, leaf_key: [u8; 32], max_chunk: u64) -> Loopback12State fails { Error } {
+    let ck = new_wiped_aes_key()?
+    let sk = new_wiped_aes_key()?
+    Loopback12State {
+        cfg,
+        leaf_der: leaf_der.clone(),
+        leaf_key,
+        stage: .AwaitClientHello,
+        client_random: [0; 32],
+        server_random: [0; 32],
+        transcript: tls12_transcript_new(),
+        use_ems: false,
+        master_secret: [0; 48],
+        client_key: ck,
+        server_key: sk,
+        client_iv: [0; 4],
+        server_iv: [0; 4],
+        client_rx_seq: 0,
+        server_tx_seq: 0,
+        srv_rx: std.bytes.Bytes.new(),
+        cli_rx: std.bytes.Bytes.new(),
+        cli_rx_pos: 0,
+        max_chunk,
+        saw_client_key_exchange: false,
+        saw_client_sni: false,
+        seen_sni_name: "",
+        saw_client_cert_msg: false,
+        saw_client_close_notify: false,
+        received_app: [],
+        kex_error: .None,
+    }
+}
+
+priv fn srv12_hash(suite: u16) -> Tls12PrfHash {
+    if suite == 0xC02C || suite == 0xC030 { .Sha384 } else { .Sha256 }
+}
+
+priv fn srv12_key_len(suite: u16) -> u64 {
+    if suite == 0xC02C || suite == 0xC030 { 32 } else { 16 }
+}
+
+priv fn srv12_seal_record(mut st: Loopback12State, content_type: u8, plain: [u8], corrupt_tag: bool) {
+    let explicit = tls12_u64_be(st.server_tx_seq)
+    let nonce = tls12_build_nonce(st.server_iv, explicit)
+    let aad = tls12_build_aad(st.server_tx_seq, content_type, plain.len())
+    let frag_len = 8 + plain.len() + 16
+    st.cli_rx.reserve(5 + frag_len)
+    st.cli_rx.push_byte(content_type)
+    st.cli_rx.push_u16_be(0x0303)
+    st.cli_rx.push_u16_be(frag_len.to_u16())
+    st.cli_rx.push_bytes(explicit)
+    let _ = (try st.server_key.seal(nonce, aad, plain, mut st.cli_rx)).is_ok()
+    if corrupt_tag && st.cli_rx.len() > 0 {
+        let last = st.cli_rx.len() - 1
+        let b = st.cli_rx.view_range(last, last + 1)[0]
+        st.cli_rx.set(last, b ^ 0xff)
+    }
+    st.server_tx_seq += 1
+}
+
+priv fn srv12_send_server_flight(mut st: Loopback12State) {
+    for i in 0..32 { st.server_random[i] = (0xA0 + (i & 0x3f)).to_u8() }
+    if st.cfg.downgrade_sentinel is .Some(sent) {
+        for i in 0..8 { st.server_random[24 + i] = sent[i] }
+    }
+    // ServerHello
+    let sh_body = std.bytes.Bytes.with_capacity(128)
+    sh_body.push_u16_be(st.cfg.version)
+    sh_body.push_bytes(st.server_random)
+    sh_body.push_byte(0)
+    sh_body.push_u16_be(st.cfg.cipher_suite)
+    sh_body.push_byte(0)
+    let exts = std.bytes.Bytes.new()
+    if st.use_ems {
+        exts.push_u16_be(TLS12_EXT_EXTENDED_MASTER_SECRET)
+        exts.push_u16_be(0)
+    }
+    exts.push_u16_be(TLS12_EXT_RENEGOTIATION_INFO)
+    exts.push_u16_be(1)
+    exts.push_byte(0)
+    sh_body.push_u16_be(exts.len().to_u16())
+    sh_body.push_bytes(exts.view_of())
+    let sh_msg = std.bytes.Bytes.with_capacity(4 + sh_body.len())
+    sh_msg.push_byte(TLS12_HS_SERVER_HELLO)
+    tls12_push_u24_be(mut sh_msg, sh_body.len())
+    sh_msg.push_bytes(sh_body.view_of())
+    tls12_transcript_update(mut st.transcript, sh_msg.view_of())
+    tls12_push_record(mut st.cli_rx, TLS12_REC_HANDSHAKE, sh_msg.view_of())
+
+    // Certificate
+    let cert_msg = std.bytes.Bytes.with_capacity(10 + st.leaf_der.len())
+    cert_msg.push_byte(TLS12_HS_CERTIFICATE)
+    tls12_push_u24_be(mut cert_msg, 6 + st.leaf_der.len())
+    tls12_push_u24_be(mut cert_msg, 3 + st.leaf_der.len())
+    tls12_push_u24_be(mut cert_msg, st.leaf_der.len())
+    cert_msg.push_bytes(st.leaf_der.view_of())
+    tls12_transcript_update(mut st.transcript, cert_msg.view_of())
+    tls12_push_record(mut st.cli_rx, TLS12_REC_HANDSHAKE, cert_msg.view_of())
+
+    // ServerKeyExchange
+    let ec_params = std.bytes.Bytes.with_capacity(80)
+    ec_params.push_byte(3) // named_curve
+    ec_params.push_u16_be(st.cfg.group)
+    if st.cfg.group == TLS12_GROUP_X25519 {
+        let srv_pub = std.crypto.x25519_public(TEST_SRV_X25519_PRIV)
+        ec_params.push_byte(32)
+        ec_params.push_bytes(srv_pub)
+    } else {
+        ec_params.push_byte(65)
+        tls.p256_public(TEST_SRV_P256_PRIV, mut ec_params)
+    }
+    let to_sign = std.bytes.Bytes.with_capacity(64 + ec_params.len())
+    to_sign.push_bytes(st.client_random)
+    to_sign.push_bytes(st.server_random)
+    to_sign.push_bytes(ec_params.view_of())
+    let digest = std.crypto.sha256(to_sign.view_of())
+    let sig = tls.ecdsa_p256_sign(st.leaf_key, digest)
+    if st.cfg.corrupt_ske_sig && sig.len() > 0 {
+        let last = sig.len() - 1
+        sig[last] = sig[last] ^ 0x01
+    }
+    let ske_body = std.bytes.Bytes.with_capacity(ec_params.len() + 4 + sig.len())
+    ske_body.push_bytes(ec_params.view_of())
+    ske_body.push_u16_be(0x0403) // ECDSA-SHA256
+    ske_body.push_u16_be(sig.len().to_u16())
+    ske_body.push_bytes(sig.view_of())
+    let ske_msg = std.bytes.Bytes.with_capacity(4 + ske_body.len())
+    ske_msg.push_byte(TLS12_HS_SERVER_KEY_EXCHANGE)
+    tls12_push_u24_be(mut ske_msg, ske_body.len())
+    ske_msg.push_bytes(ske_body.view_of())
+    tls12_transcript_update(mut st.transcript, ske_msg.view_of())
+    tls12_push_record(mut st.cli_rx, TLS12_REC_HANDSHAKE, ske_msg.view_of())
+
+    // Optional CertificateRequest
+    if st.cfg.send_cert_request {
+        let cr_msg: [u8; 10] = [TLS12_HS_CERTIFICATE_REQUEST, 0, 0, 6, 1, 64, 0, 0, 0, 0]
+        tls12_transcript_update(mut st.transcript, cr_msg)
+        tls12_push_record(mut st.cli_rx, TLS12_REC_HANDSHAKE, cr_msg)
+    }
+
+    // ServerHelloDone
+    let shd: [u8; 4] = [TLS12_HS_SERVER_HELLO_DONE, 0, 0, 0]
+    tls12_transcript_update(mut st.transcript, shd)
+    tls12_push_record(mut st.cli_rx, TLS12_REC_HANDSHAKE, shd)
+    st.stage = .AwaitClientKeyExchange
+}
+
+priv fn srv12_parse_client_hello(mut st: Loopback12State, body: [u8]) {
+    for i in 0..32 { st.client_random[i] = body[2 + i] }
+    let sid_len = body[34].to_u64()
+    let pos = 35 + sid_len
+    let cs_len = tls12_read_u16_be(body, pos).to_u64()
+    pos += 2 + cs_len
+    let cm_len = body[pos].to_u64()
+    pos += 1 + cm_len
+    if pos + 2 <= body.len() {
+        let ext_len = tls12_read_u16_be(body, pos).to_u64()
+        pos += 2
+        let end = pos + ext_len
+        let client_wants_ems = false
+        while pos + 4 <= end {
+            let et = tls12_read_u16_be(body, pos)
+            let el = tls12_read_u16_be(body, pos + 2).to_u64()
+            pos += 4
+            if et == TLS12_EXT_SERVER_NAME && el >= 5 {
+                let nlen = tls12_read_u16_be(body, pos + 3).to_u64()
+                st.saw_client_sni = true
+                st.seen_sni_name = std.text.from_utf8_slice(body[pos + 5..pos + 5 + nlen]) ?? ""
+            } else if et == TLS12_EXT_EXTENDED_MASTER_SECRET {
+                client_wants_ems = true
+            }
+            pos += el
+        }
+        st.use_ems = client_wants_ems && st.cfg.use_ems
+    }
+}
+
+priv fn srv12_handle_cke(mut st: Loopback12State, body: [u8]) {
+    st.saw_client_key_exchange = true
+    let share_len = body[0].to_u64()
+    let peer_share = body[1..1 + share_len]
+    let pms: Vec<u8> = []
+    if st.cfg.group == TLS12_GROUP_X25519 {
+        let peer32: [u8; 32] = [0; 32]
+        for i in 0..32 { peer32[i] = peer_share[i] }
+        let sh: [u8; 32] = try {
+            std.crypto.x25519_shared(TEST_SRV_X25519_PRIV, peer32)?
+        } catch {
+            err => {
+                st.kex_error = .Some(std.text.show(err))
+                return
+            }
+        }
+        for i in 0..32 { pms.push(sh[i]) }
+    } else {
+        let sec = try {
+            tls.p256_shared(TEST_SRV_P256_PRIV, peer_share)?
+        } catch {
+            err => {
+                st.kex_error = .Some(std.text.show(err))
+                return
+            }
+        }
+        let raw = sec.expose()
+        for i in 0..32 { pms.push(raw[i]) }
+        sec.wipe()
+    }
+    let hash = srv12_hash(st.cfg.cipher_suite)
+    let th_buf: [u8; 48] = [0; 48]
+    let th_len = tls12_transcript_digest(st.transcript, hash, mut th_buf)
+    if st.use_ems {
+        tls12_prf(hash, pms.view_of(), "extended master secret", th_buf[0..th_len], mut st.master_secret)
+    } else {
+        let seed: [u8; 64] = [0; 64]
+        for i in 0..32 {
+            seed[i] = st.client_random[i]
+            seed[32 + i] = st.server_random[i]
+        }
+        tls12_prf(hash, pms.view_of(), "master secret", seed, mut st.master_secret)
+    }
+    let kseed: [u8; 64] = [0; 64]
+    for i in 0..32 {
+        kseed[i] = st.server_random[i]
+        kseed[32 + i] = st.client_random[i]
+    }
+    let klen = srv12_key_len(st.cfg.cipher_suite)
+    let kb: [u8; 72] = [0; 72]
+    tls12_prf(hash, st.master_secret, "key expansion", kseed, mut kb[0..klen * 2 + 8])
+    let _ = (try st.client_key.init_in_place(kb[0..klen])).is_ok()
+    let _ = (try st.server_key.init_in_place(kb[klen..klen * 2])).is_ok()
+    for i in 0..4 {
+        st.client_iv[i] = kb[klen * 2 + i]
+        st.server_iv[i] = kb[klen * 2 + 4 + i]
+    }
+    st.stage = .AwaitClientCcs
+}
+
+priv fn srv12_process_rx(mut st: Loopback12State) {
+    loop {
+        if st.srv_rx.len() < 5 { return }
+        let rh = st.srv_rx.view_range(0, 5)
+        let rtype = rh[0]
+        let rlen = tls12_read_u16_be(rh, 3).to_u64()
+        let total = 5 + rlen
+        if st.srv_rx.len() < total { return }
+        let frag = st.srv_rx.view_range(5, total)
+        match st.stage {
+            Srv12Stage.AwaitClientHello => {
+                if rtype == TLS12_REC_HANDSHAKE {
+                    tls12_transcript_update(mut st.transcript, frag)
+                    srv12_parse_client_hello(mut st, frag[4..frag.len()])
+                    st.srv_rx.consume(total)
+                    srv12_send_server_flight(mut st)
+                } else {
+                    st.srv_rx.consume(total)
+                }
+            }
+            Srv12Stage.AwaitClientKeyExchange => {
+                if rtype == TLS12_REC_HANDSHAKE {
+                    let msg_type = frag[0]
+                    tls12_transcript_update(mut st.transcript, frag)
+                    if msg_type == TLS12_HS_CERTIFICATE {
+                        st.saw_client_cert_msg = true
+                        st.srv_rx.consume(total)
+                    } else if msg_type == TLS12_HS_CLIENT_KEY_EXCHANGE {
+                        let body_slice = frag[4..frag.len()]
+                        srv12_handle_cke(mut st, body_slice)
+                        st.srv_rx.consume(total)
+                    } else {
+                        st.srv_rx.consume(total)
+                    }
+                } else {
+                    st.srv_rx.consume(total)
+                }
+            }
+            Srv12Stage.AwaitClientCcs => {
+                st.srv_rx.consume(total)
+                st.stage = .AwaitClientFinished
+            }
+            Srv12Stage.AwaitClientFinished => {
+                let explicit: [u8; 8] = [0; 8]
+                for i in 0..8 { explicit[i] = frag[i] }
+                let plain_len = rlen - 24
+                let nonce = tls12_build_nonce(st.client_iv, explicit)
+                let aad = tls12_build_aad(st.client_rx_seq, rtype, plain_len)
+                let plain = std.bytes.Bytes.new()
+                let _ = (try st.client_key.open(nonce, aad, frag[8..rlen], mut plain)).is_ok()
+                st.client_rx_seq += 1
+                st.srv_rx.consume(total)
+                tls12_transcript_update(mut st.transcript, plain.view_of())
+
+                let ccs: [u8; 1] = [1]
+                tls12_push_record(mut st.cli_rx, TLS12_REC_CCS, ccs)
+
+                let hash = srv12_hash(st.cfg.cipher_suite)
+                let th_buf: [u8; 48] = [0; 48]
+                let th_len = tls12_transcript_digest(st.transcript, hash, mut th_buf)
+                let vd: [u8; 12] = [0; 12]
+                tls12_prf(hash, st.master_secret, "server finished", th_buf[0..th_len], mut vd)
+                if st.cfg.corrupt_finished { vd[0] = vd[0] ^ 0xff }
+                let fin: [u8; 16] = [0; 16]
+                fin[0] = TLS12_HS_FINISHED
+                fin[3] = 12
+                for i in 0..12 { fin[4 + i] = vd[i] }
+                srv12_seal_record(mut st, TLS12_REC_HANDSHAKE, fin, false)
+                st.stage = .Connected
+
+                if st.cfg.app_payload.len() > 0 {
+                    let pos: u64 = 0
+                    let first = true
+                    while pos < st.cfg.app_payload.len() {
+                        let rem = st.cfg.app_payload.len() - pos
+                        let take = if rem < TLS_MAX_RECORD_PLAIN { rem } else { TLS_MAX_RECORD_PLAIN }
+                        srv12_seal_record(mut st, TLS12_REC_APP_DATA, st.cfg.app_payload[pos..pos + take], first && st.cfg.corrupt_app_tag)
+                        first = false
+                        pos += take
+                    }
+                    if st.cfg.send_close_notify {
+                        let al: [u8; 2] = [TLS12_ALERT_WARNING, TLS12_ALERT_CLOSE_NOTIFY]
+                        srv12_seal_record(mut st, TLS12_REC_ALERT, al, false)
+                    }
+                }
+            }
+            Srv12Stage.Connected => {
+                let explicit: [u8; 8] = [0; 8]
+                for i in 0..8 { explicit[i] = frag[i] }
+                let plain_len = rlen - 24
+                let nonce = tls12_build_nonce(st.client_iv, explicit)
+                let aad = tls12_build_aad(st.client_rx_seq, rtype, plain_len)
+                let plain = std.bytes.Bytes.new()
+                let _ = (try st.client_key.open(nonce, aad, frag[8..rlen], mut plain)).is_ok()
+                st.client_rx_seq += 1
+                st.srv_rx.consume(total)
+                let pv = plain.view_of()
+                if rtype == TLS12_REC_APP_DATA {
+                    for i in 0..pv.len() { st.received_app.push(pv[i]) }
+                    if st.cfg.echo_back {
+                        srv12_seal_record(mut st, TLS12_REC_APP_DATA, pv, false)
+                    }
+                } else if rtype == TLS12_REC_ALERT && pv.len() == 2 && pv[1] == TLS12_ALERT_CLOSE_NOTIFY {
+                    st.saw_client_close_notify = true
+                }
+            }
+        }
+    }
+}
+
+priv layer Transport.Loopback12(move state: Shared<Mutex<Loopback12State>>): wire.Transport {
+    fn recv_upto(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { wire.TransportError } {
+        Shared.with_mutex(state) { st =>
+            let avail = st.cli_rx.len() - st.cli_rx_pos
+            if avail == 0 || max_bytes == 0 {
+                0u64
+            } else {
+                let take = if avail < max_bytes { avail } else { max_bytes }
+                if st.max_chunk > 0 && take > st.max_chunk {
+                    take = st.max_chunk
+                }
+                into.push_bytes(st.cli_rx.view_range(st.cli_rx_pos, st.cli_rx_pos + take))
+                st.cli_rx_pos += take
+                if st.cli_rx_pos == st.cli_rx.len() {
+                    st.cli_rx.clear()
+                    st.cli_rx_pos = 0
+                }
+                take
+            }
+        }
+    }
+
+    fn send_all(data: [u8]) fails { wire.TransportError } {
+        Shared.with_mutex(state) { st =>
+            st.srv_rx.push_bytes(data)
+            srv12_process_rx(mut st)
+        }
+    }
+
+    fn close() {}
+}
+
+priv struct Loopback13State {
+    priv hs: Option<tls.ServerHandshake>
+    priv sess: Option<tls.Session>
+    priv srv_rx: std.bytes.Bytes
+    priv cli_rx: std.bytes.Bytes
+    priv cli_rx_pos: u64
+    priv received_app: Vec<u8>
+    priv saw_client_close_notify: bool
+    priv echo_back: bool
+    priv last_err: Option<str>
+}
+
+priv fn step_loopback13(mut st: Loopback13State) {
+    let hs_opt = std.mem.replace(mut st.hs, .None)
+    match move hs_opt {
+        .Some(hs) => {
+            let tx = std.bytes.Bytes.with_capacity(4096)
+            try {
+                match hs.step(mut st.srv_rx, mut tx)? {
+                    tls.ServerProgress.NeedMore { hs: next } => {
+                        st.cli_rx.push_bytes(tx.view_of())
+                        match std.mem.replace(mut st.hs, .Some(next)) {
+                            .Some(prev) => { let _ = prev.abort() }
+                            .None => ()
+                        }
+                    }
+                    tls.ServerProgress.Established { session, .. } => {
+                        st.cli_rx.push_bytes(tx.view_of())
+                        match std.mem.replace(mut st.sess, .Some(session)) {
+                            .Some(prev) => prev.abort()
+                            .None => ()
+                        }
+                    }
+                }
+            } catch {
+                err => {
+                    st.last_err = .Some(std.text.show(err))
+                    st.cli_rx.push_bytes(tx.view_of())
+                }
+            }
+        }
+        .None => ()
+    }
+    let sess_opt = std.mem.replace(mut st.sess, .None)
+    match move sess_opt {
+        .Some(sess) => {
+            let plain = std.bytes.Bytes.new()
+            let tx = std.bytes.Bytes.with_capacity(4096)
+            let left: Option<tls.Session> = loop (cur: tls.Session = sess) {
+                let opened_res: Result<tls.Opened, tls.Error> = try {
+                    Result.Ok(cur.open(mut st.srv_rx, mut plain, mut tx)?)
+                } catch {
+                    err => Result.Err(err)
+                }
+                match opened_res {
+                    Result.Ok(tls.Opened.NeedMore) => break .Some(cur)
+                    Result.Ok(tls.Opened.Handled) => continue(cur)
+                    Result.Ok(tls.Opened.Data) => {
+                        let pv = plain.view_of()
+                        for i in 0..pv.len() { st.received_app.push(pv[i]) }
+                        if st.echo_back && pv.len() > 0 {
+                            tx.reserve(tls.sealed_len(pv.len()))
+                            let _ = cur.seal(pv, mut tx)
+                        }
+                        plain.clear()
+                        continue(cur)
+                    }
+                    Result.Ok(tls.Opened.PeerClosed) => {
+                        st.saw_client_close_notify = true
+                        tx.reserve(64)
+                        cur.close_notify(mut tx)
+                        st.cli_rx.push_bytes(tx.view_of())
+                        break .None
+                    }
+                    Result.Err(_) => {
+                        cur.abort()
+                        break .None
+                    }
+                }
+            }
+            match move left {
+                .Some(alive_sess) => {
+                    if tx.len() > 0 {
+                        st.cli_rx.push_bytes(tx.view_of())
+                    }
+                    match std.mem.replace(mut st.sess, .Some(alive_sess)) {
+                        .Some(prev) => prev.abort()
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+}
+
+priv fn cleanup_loopback13(move pipe: Shared<Mutex<Loopback13State>>) {
+    Shared.release_mutex_with(move pipe) { move st =>
+        let Loopback13State { hs, sess, .. } = st
+        match move hs {
+            .Some(h) => { let _ = h.abort() }
+            .None => ()
+        }
+        match move sess {
+            .Some(s) => s.abort()
+            .None => ()
+        }
+    }
+}
+
+priv layer Transport.Loopback13(move state: Shared<Mutex<Loopback13State>>): wire.Transport {
+    defer cleanup_loopback13(move state)
+    fn recv_upto(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { wire.TransportError } {
+        Shared.with_mutex(state) { st =>
+            let avail = st.cli_rx.len() - st.cli_rx_pos
+            if avail == 0 || max_bytes == 0 {
+                0u64
+            } else {
+                let take = if avail < max_bytes { avail } else { max_bytes }
+                into.push_bytes(st.cli_rx.view_range(st.cli_rx_pos, st.cli_rx_pos + take))
+                st.cli_rx_pos += take
+                if st.cli_rx_pos == st.cli_rx.len() {
+                    st.cli_rx.clear()
+                    st.cli_rx_pos = 0
+                }
+                take
+            }
+        }
+    }
+
+    fn send_all(data: [u8]) fails { wire.TransportError } {
+        Shared.with_mutex(state) { st =>
+            st.srv_rx.push_bytes(data)
+            step_loopback13(mut st)
+        }
+    }
+
+    fn close() {}
+}
+
+test "resolve_server_name handles DNS, IPv4, IPv6 zone, and synthetic fallback" {
+    assert resolve_server_name("explicit.host", "10.0.0.1", false) == "explicit.host"
+    assert resolve_server_name("", "  rdp.example.com  ", false) == "rdp.example.com"
+    assert resolve_server_name("", "127.0.0.1", false) == "127.0.0.1"
+    assert resolve_server_name("", "[::1]", false) == "::1"
+    assert resolve_server_name("", "[fe80::1%eth0]", false) == "fe80::1"
+    assert resolve_server_name("", "fe80::1%en0", false) == "fe80::1"
+    assert resolve_server_name("", "", false) == ""
+    assert resolve_server_name("", "", false) != "rdp-server"
+    assert resolve_server_name("", "", true) == "rdp-server"
+
+    let too_long: str = ""
+    for _ in 0..254 { too_long.push("a") }
+    assert resolve_server_name("", too_long, false) == ""
+    assert resolve_server_name("", too_long, true) == "rdp-server"
+
+    assert is_ip_literal("127.0.0.1")
+    assert is_ip_literal("[::1]")
+    assert is_ip_literal("fe80::1%en0")
+    assert !is_ip_literal("rdp.example.com")
+    assert !is_ip_literal("")
+}
+
+test "extract_subject_public_key and extract_leaf_public_key validate DER SPKI strictly" {
+    let (_, leaf_der) = make_test_certs("rdp.test", TEST_CA_KEY, TEST_LEAF_KEY)?
+    let raw_pk = extract_leaf_public_key(leaf_der.view_of())?
+    // P-256 uncompressed SubjectPublicKey BIT STRING payload is 65 bytes (0x04 || X || Y),
+    // NOT the full 91-byte SPKI.
+    assert raw_pk.len() == 65
+    assert raw_pk[0] == 0x04
+
+    // Valid synthetic SPKI: SEQUENCE { SEQUENCE { OID(1.2.3) }, BIT STRING(0 unused, 0xaa 0xbb) }
+    let valid_spki: [u8; 13] = [0x30, 0x0b, 0x30, 0x04, 0x06, 0x02, 0x2a, 0x03, 0x03, 0x03, 0x00, 0xaa, 0xbb]
+    let extracted = extract_subject_public_key(valid_spki)?
+    assert extracted.len() == 2 && extracted[0] == 0xaa && extracted[1] == 0xbb
+
+    // Trailing byte rejected
+    let trailing_spki: [u8; 14] = [0x30, 0x0b, 0x30, 0x04, 0x06, 0x02, 0x2a, 0x03, 0x03, 0x03, 0x00, 0xaa, 0xbb, 0x00]
+    let r_trail = try extract_subject_public_key(trailing_spki)
+    assert r_trail.is_err()
+
+    // Non-zero unused bits rejected
+    let bad_unused: [u8; 13] = [0x30, 0x0b, 0x30, 0x04, 0x06, 0x02, 0x2a, 0x03, 0x03, 0x03, 0x01, 0xaa, 0xb8]
+    let r_unused = try extract_subject_public_key(bad_unused)
+    assert r_unused.is_err()
+
+    // Empty BIT STRING rejected
+    let empty_bs: [u8; 11] = [0x30, 0x09, 0x30, 0x04, 0x06, 0x02, 0x2a, 0x03, 0x03, 0x01, 0x00]
+    let r_empty = try extract_subject_public_key(empty_bs)
+    assert r_empty.is_err()
+}
+
+test "TLS 1.2 CustomRoots X25519 AES-128-GCM-SHA256 EMS multi-record transfer and close_notify" {
+    let (ca_der, leaf_der) = make_test_certs("rdp.test", TEST_CA_KEY, TEST_LEAF_KEY)?
+    let store = make_test_store(ca_der.view_of())
+    let srv_payload = make_pattern_bytes(40000)
+    let cli_payload = make_pattern_bytes(35000)
+    let st = new_loopback12_state(
+        TestTls12Cfg {
+            cipher_suite: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            group: TLS12_GROUP_X25519,
+            use_ems: true,
+            app_payload: srv_payload.clone(),
+            send_close_notify: true,
+        },
+        leaf_der,
+        TEST_LEAF_KEY,
+        0,
+    )?
+    let pipe = Shared.new<Mutex<Loopback12State>>(Mutex.new(move st))
+    let rng = Shared.new<Mutex<DetRngState>>(Mutex.new(DetRngState { counter: 7 }))
+    let cfg = Config.new()
+        .with_server_name("rdp.test")
+        .with_version_policy(.Tls12Only)
+        .with_verify_mode(.CustomRoots(store))
+
+    let res: Result<(bool, bool, bool), Error> = provide {
+        Transport.Loopback12(pipe.share()),
+        wire.CertVerifier.RejectAll,
+        std.sys.Clock.Fixed,
+        Random.Det(rng.share()),
+        std.sys.TlsRoots.Empty,
+        std.Log.Null,
+    } {
+        try {
+            let sess = connect(move cfg)?
+            let ver_ok = sess.version() is .Tls12
+            let cs_ok = sess.cipher_suite() == TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+            let cert_ok = sess.peer_cert_der().eq(leaf_der.view_of()) && sess.peer_public_key().len() == 65
+            let send_res: Result<std.bytes.Bytes, Error> = try {
+                sess.send_all(cli_payload.view_of())?
+                let got = std.bytes.Bytes.new()
+                loop {
+                    let n = sess.recv_upto(mut got, 8192)?
+                    if n == 0 { break }
+                }
+                Result.Ok(got)
+            } catch {
+                err => Result.Err(err)
+            }
+            match send_res {
+                Result.Ok(got) => {
+                    sess.close_notify()
+                    Result.Ok((ver_ok && cs_ok && cert_ok, got.view_of().eq(srv_payload.view_of()), true))
+                }
+                Result.Err(err) => {
+                    sess.abort()
+                    Result.Err(err)
+                }
+            }
+        } catch {
+            err => Result.Err(err)
+        }
+    }
+    let (sni, closed, rx_len, rx_ok) = Shared.with_mutex(pipe) { s =>
+        (s.saw_client_sni && s.seen_sni_name == "rdp.test", s.saw_client_close_notify, s.received_app.len(), s.received_app.view_of().eq(cli_payload.view_of()))
+    }
+    Shared.release_mutex(move pipe)
+    Shared.release_mutex(move rng)
+    let (meta_ok, payload_ok, _) = res?
+    assert meta_ok
+    assert payload_ok
+    assert sni
+    assert closed
+    assert rx_len == cli_payload.len()
+    assert rx_ok
+}
+
+test "TLS 1.2 P-256 AES-256-GCM-SHA384 standard MS with CertificateRequest and IP omits SNI" {
+    let (ca_der, leaf_der) = make_test_certs("127.0.0.1", TEST_CA_KEY, TEST_LEAF_KEY)?
+    let store = make_test_store(ca_der.view_of())
+    let srv_payload = make_pattern_bytes(20000)
+    let st = new_loopback12_state(
+        TestTls12Cfg {
+            cipher_suite: TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            group: TLS12_GROUP_SECP256R1,
+            use_ems: false,
+            send_cert_request: true,
+            app_payload: srv_payload.clone(),
+            send_close_notify: true,
+        },
+        leaf_der,
+        TEST_LEAF_KEY,
+        0,
+    )?
+    let pipe = Shared.new<Mutex<Loopback12State>>(Mutex.new(move st))
+    let rng = Shared.new<Mutex<DetRngState>>(Mutex.new(DetRngState { counter: 19 }))
+    let cfg = Config.new()
+        .with_dial_host("127.0.0.1")
+        .with_version_policy(.Tls12Only)
+        .with_verify_mode(.CustomRoots(store))
+
+    let res: Result<(bool, bool), Error> = provide {
+        Transport.Loopback12(pipe.share()),
+        wire.CertVerifier.RejectAll,
+        std.sys.Clock.Fixed,
+        Random.Det(rng.share()),
+        std.sys.TlsRoots.Empty,
+        std.Log.Null,
+    } {
+        try {
+            let sess = connect(move cfg)?
+            let meta_ok = sess.cipher_suite() == TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 && sess.server_name() == "127.0.0.1"
+            let got = std.bytes.Bytes.new()
+            let recv_res: Result<(), Error> = try {
+                loop {
+                    let n = sess.recv_upto(mut got, 4096)?
+                    if n == 0 { break }
+                }
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err)
+            }
+            match recv_res {
+                Result.Ok(_) => {
+                    sess.close_notify()
+                    Result.Ok((meta_ok, got.view_of().eq(srv_payload.view_of())))
+                }
+                Result.Err(err) => {
+                    sess.abort()
+                    Result.Err(err)
+                }
+            }
+        } catch {
+            err => Result.Err(err)
+        }
+    }
+    let (saw_sni, saw_cert_req) = Shared.with_mutex(pipe) { s => (s.saw_client_sni, s.saw_client_cert_msg) }
+    Shared.release_mutex(move pipe)
+    Shared.release_mutex(move rng)
+    let (meta_ok, payload_ok) = res?
+    assert meta_ok && payload_ok && !saw_sni && saw_cert_req
+}
+
+test "TLS 1.2 CustomVerifier accept and reject before ClientKeyExchange" {
+    let (_, leaf_der) = make_test_certs("tofu.local", TEST_CA_KEY, TEST_LEAF_KEY)?
+
+    // Accept path
+    let st_ok = new_loopback12_state(TestTls12Cfg {}, leaf_der, TEST_LEAF_KEY, 0)?
+    let pipe_ok = Shared.new<Mutex<Loopback12State>>(Mutex.new(move st_ok))
+    let rng_ok = Shared.new<Mutex<DetRngState>>(Mutex.new(DetRngState { counter: 3 }))
+    let spy_ok = Shared.new<Mutex<VerifierSpy>>(Mutex.new(VerifierSpy {
+        accept: true, called: false, seen_server_name: "", seen_leaf_len: 0, seen_chain_len: 0, seen_pubkey: [],
+    }))
+    let res_ok: Result<bool, Error> = provide {
+        Transport.Loopback12(pipe_ok.share()),
+        CertVerifier.Spy(spy_ok.share()),
+        std.sys.Clock.Fixed,
+        Random.Det(rng_ok.share()),
+        std.sys.TlsRoots.Empty,
+        std.Log.Null,
+    } {
+        try {
+            let sess = connect(Config.new().with_server_name("tofu.local").with_version_policy(.Tls12Only).with_verify_mode(.CustomVerifier))?
+            let ok = sess.peer_public_key().len() == 65
+            sess.abort()
+            Result.Ok(ok)
+        } catch {
+            err => Result.Err(err)
+        }
+    }
+    let (called_ok, pk_len) = Shared.with_mutex(spy_ok) { v => (v.called && v.seen_server_name == "tofu.local" && v.seen_chain_len == 1, v.seen_pubkey.len()) }
+    Shared.release_mutex(move pipe_ok)
+    Shared.release_mutex(move rng_ok)
+    Shared.release_mutex(move spy_ok)
+    assert res_ok? && called_ok && pk_len == 65
+
+    // Reject path: MUST fail before ClientKeyExchange is emitted!
+    let st_bad = new_loopback12_state(TestTls12Cfg {}, leaf_der, TEST_LEAF_KEY, 0)?
+    let pipe_bad = Shared.new<Mutex<Loopback12State>>(Mutex.new(move st_bad))
+    let rng_bad = Shared.new<Mutex<DetRngState>>(Mutex.new(DetRngState { counter: 5 }))
+    let spy_bad = Shared.new<Mutex<VerifierSpy>>(Mutex.new(VerifierSpy {
+        accept: false, called: false, seen_server_name: "", seen_leaf_len: 0, seen_chain_len: 0, seen_pubkey: [],
+    }))
+    let res: Result<(), Error> = provide {
+        Transport.Loopback12(pipe_bad.share()),
+        CertVerifier.Spy(spy_bad.share()),
+        std.sys.Clock.Fixed,
+        Random.Det(rng_bad.share()),
+        std.sys.TlsRoots.Empty,
+        std.Log.Null,
+    } {
+        try {
+            let sess = connect(Config.new().with_server_name("tofu.local").with_version_policy(.Tls12Only).with_verify_mode(.CustomVerifier))?
+            sess.abort()
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err)
+        }
+    }
+    assert res is .Err(Error.CertVerifyFailed { .. })
+    let saw_cke = Shared.with_mutex(pipe_bad) { s => s.saw_client_key_exchange }
+    assert !saw_cke
+    Shared.release_mutex(move pipe_bad)
+    Shared.release_mutex(move rng_bad)
+    Shared.release_mutex(move spy_bad)
+}
+
+test "TLS 1.2 InsecureSkipVerify and fragmented 7-byte transport reads" {
+    let (_, leaf_der) = make_test_certs("frag.local", TEST_CA_KEY, TEST_LEAF_KEY)?
+    let srv_payload = make_pattern_bytes(22000)
+    let st = new_loopback12_state(
+        TestTls12Cfg { app_payload: srv_payload.clone(), send_close_notify: true },
+        leaf_der,
+        TEST_LEAF_KEY,
+        7,
+    )?
+    let pipe = Shared.new<Mutex<Loopback12State>>(Mutex.new(move st))
+    let rng = Shared.new<Mutex<DetRngState>>(Mutex.new(DetRngState { counter: 11 }))
+    let res: Result<(bool, bool), Error> = provide {
+        Transport.Loopback12(pipe.share()),
+        wire.CertVerifier.RejectAll,
+        std.sys.Clock.Fixed,
+        Random.Det(rng.share()),
+        std.sys.TlsRoots.Empty,
+        std.Log.Null,
+    } {
+        try {
+            let sess = connect(Config.new().with_dial_host("frag.local").with_version_policy(.Tls12Only).with_verify_mode(.InsecureSkipVerify))?
+            let cert_ok = sess.peer_cert_der().eq(leaf_der.view_of()) && sess.peer_public_key().len() == 65
+            let got = std.bytes.Bytes.new()
+            let recv_res: Result<(), Error> = try {
+                loop {
+                    let n = sess.recv_upto(mut got, 1500)?
+                    if n == 0 { break }
+                }
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err)
+            }
+            match recv_res {
+                Result.Ok(_) => {
+                    sess.close_notify()
+                    Result.Ok((cert_ok, got.view_of().eq(srv_payload.view_of())))
+                }
+                Result.Err(err) => {
+                    sess.abort()
+                    Result.Err(err)
+                }
+            }
+        } catch {
+            err => Result.Err(err)
+        }
+    }
+    Shared.release_mutex(move pipe)
+    Shared.release_mutex(move rng)
+    let (cert_ok, payload_ok) = res?
+    assert cert_ok && payload_ok
+}
+
+priv fn run_neg_tls12(move cfg: TestTls12Cfg, host: str, trust_ca: Vec<u8>, mode_kind: u8, policy: VersionPolicy) -> Error fails { Error, tls.CertWriteError } {
+    let (_, leaf_der) = make_test_certs("rdp.test", TEST_CA_KEY, TEST_LEAF_KEY)?
+    let st = new_loopback12_state(move cfg, leaf_der, TEST_LEAF_KEY, 0)?
+    let pipe = Shared.new<Mutex<Loopback12State>>(Mutex.new(move st))
+    let rng = Shared.new<Mutex<DetRngState>>(Mutex.new(DetRngState { counter: 23 }))
+    let verify_mode = if mode_kind == 0 {
+        VerifyMode.CustomRoots(make_test_store(trust_ca.view_of()))
+    } else {
+        VerifyMode.InsecureSkipVerify
+    }
+    let out: Result<Error, Error> = provide {
+        Transport.Loopback12(pipe.share()),
+        wire.CertVerifier.RejectAll,
+        std.sys.Clock.Fixed,
+        Random.Det(rng.share()),
+        std.sys.TlsRoots.Empty,
+        std.Log.Null,
+    } {
+        try {
+            let sess = connect(Config.new().with_server_name(host).with_version_policy(policy).with_verify_mode(move verify_mode))?
+            let got = std.bytes.Bytes.new()
+            let recv_res: Result<(), Error> = try {
+                loop {
+                    let n = sess.recv_upto(mut got, 4096)?
+                    if n == 0 { break }
+                }
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err)
+            }
+            sess.abort()
+            match recv_res {
+                Result.Ok(_) => Result.Err(Error.HandshakeFailed { msg: "unexpectedly succeeded" })
+                Result.Err(err) => Result.Ok(err)
+            }
+        } catch {
+            err => Result.Ok(err)
+        }
+    }
+    Shared.release_mutex(move pipe)
+    Shared.release_mutex(move rng)
+    match out {
+        Result.Ok(e) => e
+        Result.Err(e) => e
+    }
+}
+
+test "TLS 1.2 rejects TLS 1.0, TLS 1.1, downgrade sentinel, bad SKE sig, bad Finished, bad GCM tag, untrusted CA, wrong host" {
+    let (ca_der, _) = make_test_certs("rdp.test", TEST_CA_KEY, TEST_LEAF_KEY)?
+    let (other_ca, _) = make_test_certs("rdp.test", TEST_OTHER_CA_KEY, TEST_LEAF_KEY)?
+
+    assert run_neg_tls12(TestTls12Cfg { version: 0x0301 }, "rdp.test", ca_der, 1, .Tls12Only)? is .UnsupportedVersion { version: 0x0301 }
+    assert run_neg_tls12(TestTls12Cfg { version: 0x0302 }, "rdp.test", ca_der, 1, .Tls12Only)? is .UnsupportedVersion { version: 0x0302 }
+    assert run_neg_tls12(TestTls12Cfg { downgrade_sentinel: .Some(b"DOWNGRD\x01") }, "rdp.test", ca_der, 0, .Tls12Or13)? is .DowngradeDetected
+    assert run_neg_tls12(TestTls12Cfg { downgrade_sentinel: .Some(b"DOWNGRD\x00") }, "rdp.test", ca_der, 0, .Tls12Only)? is .DowngradeDetected
+    assert run_neg_tls12(TestTls12Cfg { corrupt_ske_sig: true }, "rdp.test", ca_der, 0, .Tls12Only)? is .SignatureInvalid { .. }
+    assert run_neg_tls12(TestTls12Cfg { corrupt_finished: true }, "rdp.test", ca_der, 0, .Tls12Only)? is .HandshakeFailed { .. }
+    assert run_neg_tls12(TestTls12Cfg { corrupt_app_tag: true, app_payload: [1, 2, 3, 4] }, "rdp.test", ca_der, 0, .Tls12Only)? is .BadMac
+    assert run_neg_tls12(TestTls12Cfg {}, "rdp.test", other_ca, 0, .Tls12Only)? is .CertVerifyFailed { .. }
+    assert run_neg_tls12(TestTls12Cfg {}, "wrong.host", ca_der, 0, .Tls12Only)? is .CertVerifyFailed { .. }
+}
+
+test "TLS 1.3 handshake via pkg/tls TlsServer with bidirectional app data and close_notify" {
+    let (ca_der, leaf_der) = make_test_certs("rdp.test", TEST_CA_KEY, TEST_LEAF_KEY)?
+    let store = make_test_store(ca_der.view_of())
+    let srv_key = tls.ServerKey.p256(TEST_LEAF_KEY)?
+    let identity = tls.ServerIdentity { chain: [leaf_der], key: srv_key, names: ["rdp.test"] }
+    let srv_cfg = tls.ServerConfig { identities: [identity], fallback: .Some(0) }
+    let server = tls.TlsServer.from_config(move srv_cfg)?
+    let seed: [u8; 32] = [0x42; 32]
+    let hs = server.handshake(seed)
+    server.close()
+
+    let st = Loopback13State {
+        hs: .Some(hs),
+        sess: .None,
+        srv_rx: std.bytes.Bytes.new(),
+        cli_rx: std.bytes.Bytes.new(),
+        cli_rx_pos: 0,
+        received_app: [],
+        saw_client_close_notify: false,
+        echo_back: true,
+        last_err: .None,
+    }
+    let pipe = Shared.new<Mutex<Loopback13State>>(Mutex.new(move st))
+    let rng = Shared.new<Mutex<DetRngState>>(Mutex.new(DetRngState { counter: 31 }))
+    let msg = make_pattern_bytes(20000)
+
+    let res: Result<(bool, bool), Error> = provide {
+        Transport.Loopback13(pipe.share()),
+        wire.CertVerifier.RejectAll,
+        std.sys.Clock.Fixed,
+        Random.Det(rng.share()),
+        std.sys.TlsRoots.Empty,
+        std.Log.Null,
+    } {
+        try {
+            let sess = connect(Config.new().with_server_name("rdp.test").with_version_policy(.Tls13Only).with_verify_mode(.CustomRoots(store)))?
+            let ver_ok = sess.version() is .Tls13
+            let got = std.bytes.Bytes.new()
+            let io_res: Result<(), Error> = try {
+                sess.send_all(msg.view_of())?
+                while got.len() < msg.len() {
+                    let n = sess.recv_upto(mut got, 4096)?
+                    if n == 0 { break }
+                }
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err)
+            }
+            match io_res {
+                Result.Ok(_) => {
+                    sess.close_notify()
+                    Result.Ok((ver_ok, got.view_of().eq(msg.view_of())))
+                }
+                Result.Err(err) => {
+                    sess.abort()
+                    Result.Err(err)
+                }
+            }
+        } catch {
+            err => Result.Err(err)
+        }
+    }
+    let (rx_ok, closed, err_opt) = Shared.with_mutex(pipe) { s => (s.received_app.view_of().eq(msg.view_of()), s.saw_client_close_notify, s.last_err.clone()) }
+    cleanup_loopback13(move pipe)
+    Shared.release_mutex(move rng)
+    let (ver_ok, echo_ok) = res?
+    assert err_opt is .None
+    assert ver_ok && echo_ok && rx_ok && closed
+}
+
+test "TLS 1.2 fragmented 1-byte reads and Tls12Or13 prefer_tls13 negotiates TLS 1.3" {
+    let (ca_der, leaf_der) = make_test_certs("rdp.test", TEST_CA_KEY, TEST_LEAF_KEY)?
+
+    // 1-byte TCP fragments over TLS 1.2
+    let srv_payload = make_pattern_bytes(4096)
+    let st12 = new_loopback12_state(
+        TestTls12Cfg { app_payload: srv_payload.clone(), send_close_notify: true },
+        leaf_der,
+        TEST_LEAF_KEY,
+        1,
+    )?
+    let pipe12 = Shared.new<Mutex<Loopback12State>>(Mutex.new(move st12))
+    let rng12 = Shared.new<Mutex<DetRngState>>(Mutex.new(DetRngState { counter: 41 }))
+    let store12 = make_test_store(ca_der.view_of())
+    let res12: Result<bool, Error> = provide {
+        Transport.Loopback12(pipe12.share()),
+        wire.CertVerifier.RejectAll,
+        std.sys.Clock.Fixed,
+        Random.Det(rng12.share()),
+        std.sys.TlsRoots.Empty,
+        std.Log.Null,
+    } {
+        try {
+            let sess = connect(Config.new().with_server_name("rdp.test").with_version_policy(.Tls12Only).with_verify_mode(.CustomRoots(store12)))?
+            let got = std.bytes.Bytes.new()
+            let r: Result<(), Error> = try {
+                loop {
+                    let n = sess.recv_upto(mut got, 128)?
+                    if n == 0 { break }
+                }
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err)
+            }
+            match r {
+                Result.Ok(_) => { sess.close_notify(); Result.Ok(got.view_of().eq(srv_payload.view_of())) }
+                Result.Err(err) => { sess.abort(); Result.Err(err) }
+            }
+        } catch {
+            err => Result.Err(err)
+        }
+    }
+    let kex_err = Shared.with_mutex(pipe12) { s => s.kex_error.clone() }
+    Shared.release_mutex(move pipe12)
+    Shared.release_mutex(move rng12)
+    assert kex_err is .None
+    assert res12?
+
+    // VersionPolicy.Tls12Or13 with prefer_tls13: true negotiates TLS 1.3
+    let srv_key = tls.ServerKey.p256(TEST_LEAF_KEY)?
+    let identity = tls.ServerIdentity { chain: [leaf_der], key: srv_key, names: ["rdp.test"] }
+    let srv_cfg = tls.ServerConfig { identities: [identity], fallback: .Some(0) }
+    let server = tls.TlsServer.from_config(move srv_cfg)?
+    let hs = server.handshake([0x55; 32])
+    server.close()
+    let st13 = Loopback13State {
+        hs: .Some(hs),
+        sess: .None,
+        srv_rx: std.bytes.Bytes.new(),
+        cli_rx: std.bytes.Bytes.new(),
+        cli_rx_pos: 0,
+        received_app: [],
+        saw_client_close_notify: false,
+        echo_back: false,
+        last_err: .None,
+    }
+    let pipe13 = Shared.new<Mutex<Loopback13State>>(Mutex.new(move st13))
+    let rng13 = Shared.new<Mutex<DetRngState>>(Mutex.new(DetRngState { counter: 53 }))
+    let store13 = make_test_store(ca_der.view_of())
+    let res13: Result<Version, Error> = provide {
+        Transport.Loopback13(pipe13.share()),
+        wire.CertVerifier.RejectAll,
+        std.sys.Clock.Fixed,
+        Random.Det(rng13.share()),
+        std.sys.TlsRoots.Empty,
+        std.Log.Null,
+    } {
+        try {
+            let sess = connect(
+                Config.new()
+                    .with_server_name("rdp.test")
+                    .with_version_policy(.Tls12Or13)
+                    .with_prefer_tls13(true)
+                    .with_verify_mode(.CustomRoots(store13))
+            )?
+            let ver = sess.version()
+            sess.close_notify()
+            Result.Ok(ver)
+        } catch {
+            err => Result.Err(err)
+        }
+    }
+    cleanup_loopback13(move pipe13)
+    Shared.release_mutex(move rng13)
+    assert res13? is .Tls13
+}
+
+test "TLS 1.3 rejects CustomVerifier and InsecureSkipVerify with ConfigInvalid" {
+    let st = new_loopback12_state(TestTls12Cfg {}, [], TEST_LEAF_KEY, 0)?
+    let pipe = Shared.new<Mutex<Loopback12State>>(Mutex.new(move st))
+    let rng = Shared.new<Mutex<DetRngState>>(Mutex.new(DetRngState { counter: 1 }))
+    provide {
+        Transport.Loopback12(pipe.share()),
+        wire.CertVerifier.RejectAll,
+        std.sys.Clock.Fixed,
+        Random.Det(rng.share()),
+        std.sys.TlsRoots.Empty,
+        std.Log.Null,
+    } {
+        let r1: Result<(), Error> = try {
+            let s = connect(Config.new().with_server_name("rdp.test").with_version_policy(.Tls13Only).with_verify_mode(.CustomVerifier))?
+            s.abort()
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err)
+        }
+        let r2: Result<(), Error> = try {
+            let s = connect(Config.new().with_server_name("rdp.test").with_version_policy(.Tls13Only).with_verify_mode(.InsecureSkipVerify))?
+            s.abort()
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err)
+        }
+        assert r1 is .Err(Error.ConfigInvalid { .. })
+        assert r2 is .Err(Error.ConfigInvalid { .. })
+    }
+    Shared.release_mutex(move pipe)
+    Shared.release_mutex(move rng)
+}

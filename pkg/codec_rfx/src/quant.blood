@@ -1,0 +1,78 @@
+namespace codec_rfx
+
+/// Unpacked `TS_RFX_CODEC_QUANT` in wire order:
+/// `LL3, LH3, HL3, HH3, LH2, HL2, HH2, LH1, HL1, HH1`.
+@derive(Copy, Eq, Show)
+pub struct Quant {
+    pub values: [u8; 10]
+}
+
+/// Constructs a `Quant` from 10 subband quantization values in wire order.
+pub fn Quant.new(values: [u8; 10]) -> Quant {
+    Quant { values }
+}
+
+/// Returns true when all 10 quantization values are non-zero.
+pub fn Quant.is_valid(q: Quant) -> bool {
+    let v = q.values
+    v[0] != 0 && v[1] != 0 && v[2] != 0 && v[3] != 0 && v[4] != 0 &&
+    v[5] != 0 && v[6] != 0 && v[7] != 0 && v[8] != 0 && v[9] != 0
+}
+
+/// Unpacks a 5-byte `TS_RFX_CODEC_QUANT` into 10 4-bit nibbles in wire order.
+pub fn parse_quant(data: [u8]) -> Quant fails { Error } {
+    if data.len() < 5 {
+        fail .InvalidBlockLength
+    }
+    let vals: [u8; 10] = [
+        data[0] & 0x0F, data[0] >> 4,
+        data[1] & 0x0F, data[1] >> 4,
+        data[2] & 0x0F, data[2] >> 4,
+        data[3] & 0x0F, data[3] >> 4,
+        data[4] & 0x0F, data[4] >> 4,
+    ]
+    Quant { values: vals }
+}
+
+/// Shifts each subband left by its quant value less one. Rejects any zero quant value.
+pub fn dequantize(mut buf: [i16], q: Quant) fails { Error }
+    requires buf.len() >= TILE_PIXELS
+{
+    if !q.is_valid() {
+        fail .InvalidQuantValues
+    }
+    let vals = q.values
+    let s8 = (vals[8] - 1).to_u64()
+    if s8 != 0 { shl_i16_simd_inner(mut buf[OFFSET_HL1..OFFSET_HL1 + 1024], 1024, s8) }
+    let s7 = (vals[7] - 1).to_u64()
+    if s7 != 0 { shl_i16_simd_inner(mut buf[OFFSET_LH1..OFFSET_LH1 + 1024], 1024, s7) }
+    let s9 = (vals[9] - 1).to_u64()
+    if s9 != 0 { shl_i16_simd_inner(mut buf[OFFSET_HH1..OFFSET_HH1 + 1024], 1024, s9) }
+    let s5 = (vals[5] - 1).to_u64()
+    if s5 != 0 { shl_i16_simd_inner(mut buf[OFFSET_HL2..OFFSET_HL2 + 256], 256, s5) }
+    let s4 = (vals[4] - 1).to_u64()
+    if s4 != 0 { shl_i16_simd_inner(mut buf[OFFSET_LH2..OFFSET_LH2 + 256], 256, s4) }
+    let s6 = (vals[6] - 1).to_u64()
+    if s6 != 0 { shl_i16_simd_inner(mut buf[OFFSET_HH2..OFFSET_HH2 + 256], 256, s6) }
+    let s2 = (vals[2] - 1).to_u64()
+    if s2 != 0 { shl_i16_simd_inner(mut buf[OFFSET_HL3..OFFSET_HL3 + 64], 64, s2) }
+    let s1 = (vals[1] - 1).to_u64()
+    if s1 != 0 { shl_i16_simd_inner(mut buf[OFFSET_LH3..OFFSET_LH3 + 64], 64, s1) }
+    let s3 = (vals[3] - 1).to_u64()
+    if s3 != 0 { shl_i16_simd_inner(mut buf[OFFSET_HH3..OFFSET_HH3 + 64], 64, s3) }
+    let s0 = (vals[0] - 1).to_u64()
+    if s0 != 0 { shl_i16_simd_inner(mut buf[OFFSET_LL3..OFFSET_LL3 + 64], 64, s0) }
+}
+
+/// Undoes differential coding across the 64 coefficients of the LL3 band.
+@overflow(wrap)
+pub fn differential_decode(mut ll3: [i16]) {
+    if ll3.len() < 64 {
+        return
+    }
+    let acc: i16 = ll3[0]
+    for i in 1..64u64 {
+        acc += ll3[i]
+        ll3[i] = acc
+    }
+}

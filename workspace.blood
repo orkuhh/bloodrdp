@@ -1,0 +1,27 @@
+Workspace {
+    members: [
+        "pkg/wire",
+        "pkg/encoding",
+        "pkg/tpkt",
+        "pkg/x224",
+        "pkg/gcc",
+        "pkg/mcs",
+        "pkg/pdu",
+        "pkg/fastpath",
+        "pkg/mppc",
+        "pkg/drdynvc",
+        "pkg/rdpedisp",
+        "pkg/rdpegfx",
+        "pkg/audio",
+        "pkg/auth",
+        "pkg/codec_zgfx",
+        "pkg/codec",
+        "pkg/codec_clear",
+        "pkg/codec_rfx",
+        "pkg/codec_progressive",
+        "pkg/tls_rdp",
+        "pkg/licensing",
+        "pkg/rdp",
+        "examples/connect",
+    ]
+}

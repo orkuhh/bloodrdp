@@ -1,0 +1,150 @@
+namespace gcc
+
+/// T.124 GCC object identifier `{0, 0, 20, 124, 0, 1}`.
+pub const T124_02_98_OID: [u8; 6] = [0, 0, 20, 124, 0, 1]
+
+/// H.221 non-standard key for client-to-server GCC user data (`"Duca"`).
+pub const H221_CS_KEY: [u8; 4] = b"Duca"
+
+/// H.221 non-standard key for server-to-client GCC user data (`"McDn"`).
+pub const H221_SC_KEY: [u8; 4] = b"McDn"
+
+/// Maximum user data length fitting in an unfragmented PER length determinant (`0x3FFF - 14`).
+pub const MAX_USER_DATA_LEN: u64 = 0x3FFF - 14
+
+/// Errors returned by GCC Conference Create encoding and decoding.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    UserDataTooLarge { length: u64 }
+    BadObjectIdentifier
+    ConnectDataLengthExceeded { declared: u64, remaining: u64 }
+    BadH221ScKey
+    UserDataLengthExceeded { declared: u64, remaining: u64 }
+    Encoding(encoding.Error)
+}
+
+/// Decoded T.124 GCC Conference Create Response header and user data bounds.
+@derive(Copy, Eq, Show)
+pub struct ConferenceCreateResponse {
+    pub node_id: u16
+    pub tag: u32
+    pub connect_data_len: u64
+    pub user_data_offset: u64
+    pub user_data_len: u64
+}
+
+/// Appends a PER-encoded T.124 GCC Conference Create Request wrapping `user_data` into `out`.
+pub fn encode_conference_create_request_into(
+    user_data: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if user_data.len() > MAX_USER_DATA_LEN {
+        fail .UserDataTooLarge { length: user_data.len() }
+    }
+    encoding.per_write_choice_into(0, mut out)
+    encoding.per_write_object_identifier_into(T124_02_98_OID, mut out)
+    encoding.per_write_length_into((14 + user_data.len()).to_u16(), mut out)
+
+    encoding.per_write_choice_into(0, mut out)
+    encoding.per_write_selection_into(0x08, mut out)
+
+    encoding.per_write_numeric_string_into(b"1", 1, mut out)
+    encoding.per_write_padding_into(1, mut out)
+    encoding.per_write_number_of_set_into(1, mut out)
+    encoding.per_write_choice_into(0xC0, mut out)
+    encoding.per_write_octet_stream_into(H221_CS_KEY, 4, mut out)
+    encoding.per_write_octet_stream_into(user_data, 0, mut out)
+}
+
+/// Encodes a T.124 GCC Conference Create Request wrapping `user_data` into a new `Vec<u8>`.
+pub fn encode_conference_create_request(user_data: [u8]) -> Vec<u8> fails { Error } {
+    if user_data.len() > MAX_USER_DATA_LEN {
+        fail .UserDataTooLarge { length: user_data.len() }
+    }
+    let out = std.bytes.Bytes.with_capacity(24 + user_data.len())
+    encode_conference_create_request_into(user_data, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a T.124 GCC Conference Create Response from `r`, leaving `r` positioned at
+/// the start of the server user data blocks.
+pub fn decode_conference_create_response_reader(
+    mut r: std.bytes.Reader,
+) -> ConferenceCreateResponse fails { Error } {
+    let _ = match (try encoding.per_read_choice(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    let oid_ok = match (try encoding.per_read_object_identifier(T124_02_98_OID, mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    if !oid_ok {
+        fail .BadObjectIdentifier
+    }
+
+    let connect_data_len = match (try encoding.per_read_length(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    if connect_data_len > r.remaining() {
+        fail .ConnectDataLengthExceeded { declared: connect_data_len, remaining: r.remaining() }
+    }
+
+    let _ = match (try encoding.per_read_choice(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    let node_id = match (try encoding.per_read_integer16(1001, mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    let tag = match (try encoding.per_read_integer(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    let _ = match (try encoding.per_read_enumerates(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    let _ = match (try encoding.per_read_number_of_set(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    let _ = match (try encoding.per_read_choice(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+
+    let key_ok = match (try encoding.per_read_octet_stream(H221_SC_KEY, 4, mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    if !key_ok {
+        fail .BadH221ScKey
+    }
+
+    let user_data_len = match (try encoding.per_read_length(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    if user_data_len > r.remaining() {
+        fail .UserDataLengthExceeded { declared: user_data_len, remaining: r.remaining() }
+    }
+
+    ConferenceCreateResponse {
+        node_id,
+        tag,
+        connect_data_len,
+        user_data_offset: r.pos(),
+        user_data_len,
+    }
+}
+
+/// Decodes a T.124 GCC Conference Create Response from `data`.
+pub fn decode_conference_create_response(
+    data: [u8],
+) -> ConferenceCreateResponse fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    decode_conference_create_response_reader(mut r)?
+}

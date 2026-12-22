@@ -1,0 +1,779 @@
+namespace codec_progressive
+
+/// Width and height of a RemoteFX Progressive tile in pixels.
+pub const TILE_SIZE: u64 = codec_rfx.TILE_SIZE
+
+/// Number of pixels in a single tile (`64 * 64`).
+pub const TILE_PIXELS: u64 = codec_rfx.TILE_PIXELS
+
+/// Byte size of a decoded RGBA tile (`4096 * 4`).
+pub const TILE_RGBA_SIZE: u64 = codec_rfx.TILE_RGBA_SIZE
+
+/// MS-RDPEGFX 2.2.4.2.1 progressive block types.
+pub const BLOCK_SYNC: u16 = 0xCCC0
+pub const BLOCK_FRAME_BEGIN: u16 = 0xCCC1
+pub const BLOCK_FRAME_END: u16 = 0xCCC2
+pub const BLOCK_CONTEXT: u16 = 0xCCC3
+pub const BLOCK_REGION: u16 = 0xCCC4
+pub const BLOCK_TILE_SIMPLE: u16 = 0xCCC5
+pub const BLOCK_TILE_FIRST: u16 = 0xCCC6
+pub const BLOCK_TILE_UPGRADE: u16 = 0xCCC7
+
+/// `TS_RFX_PROGRESSIVE_SYNC` constants.
+pub const SYNC_MAGIC: u32 = 0xCACCACCA
+pub const SYNC_VERSION: u16 = 0x0100
+
+/// Tile, region, and context flags (`MS-RDPEGFX 2.2.4.2.1`).
+pub const FLAG_TILE_DIFFERENCE: u8 = 0x01
+pub const FLAG_DWT_REDUCE_EXTRAPOLATE: u8 = 0x01
+pub const FLAG_SUBBAND_DIFFING: u8 = 0x01
+
+/// Resource safety bounds for progressive surfaces.
+pub const MAX_SURFACE_SIDE: u64 = wire.MAX_FRAMEBUFFER_WIDTH
+pub const MAX_SURFACE_TILES: u64 = 1 << 18
+pub const MAX_SURFACES: u64 = 1024
+pub const MAX_REGION_QUANTS: u64 = 7
+
+/// Per-message state flags tracking blocks seen so far (`WBT_STATE_FLAG`).
+priv const ST_SYNC: u8 = 1 << 0
+priv const ST_FRAME_BEGIN: u8 = 1 << 1
+priv const ST_FRAME_END: u8 = 1 << 2
+priv const ST_CONTEXT: u8 = 1 << 3
+priv const ST_REGION: u8 = 1 << 4
+
+/// Specific failure cause inside a single tile decode.
+@derive(Copy, Eq, Show)
+pub enum TileCause {
+    QuantIndex { index: u8 }
+    QualityIndex { index: u8 }
+    Upgrade
+    Shift { shift: u8 }
+    DifferentialOverflow
+    CoefficientOverflow
+    RlgrDecode
+}
+
+/// Errors returned by the RemoteFX Progressive decoder.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    UnknownSurface { id: u16 }
+    InvalidDimensions { width: u64, height: u64 }
+    TooManySurfaces { count: u64 }
+    DestinationTooSmall { have: u64, need: u64, stride: u64 }
+    TruncatedBlock { remaining: u64 }
+    InvalidBlockLength { block_type: u16, length: u64, remaining: u64 }
+    InvalidBlockType { block_type: u16 }
+    InvalidSync
+    DuplicateFrameBegin
+    FrameBeginAfterEnd
+    InvalidBlockSize { block_type: u16, size: u64 }
+    InvalidContextTileSize { tile_size: u16 }
+    InvalidRegion
+    InvalidQuantValue { value: u8 }
+    InvalidTileBlock { block_type: u16 }
+    TileIndexOutOfBounds { x: u16, y: u16, grid_w: u64, grid_h: u64 }
+    TileDecode { x: u16, y: u16, cause: TileCause }
+}
+
+/// Updated rectangle in surface pixel coordinates.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+}
+
+/// Half-open clipping rectangle `[x0, x1) x [y0, y1)`.
+@derive(Copy, Eq, Show)
+priv struct Box2D {
+    priv x0: u32
+    priv y0: u32
+    priv x1: u32
+    priv y1: u32
+}
+
+@derive(Copy)
+priv struct TileJob {
+    priv z: u32
+    priv tile_idx: u32
+    priv head: i32
+    priv tail: i32
+    priv ok: bool
+    priv err: Option<TileCause>
+}
+
+/// Per-surface tile grid retaining multi-pass tile states across messages.
+pub struct Surface {
+    pub width: u64
+    pub height: u64
+    pub grid_w: u64
+    pub grid_h: u64
+    priv slot: Vec<i32>
+    priv mark: Vec<i32>
+    priv tiles: Vec<TileState>
+}
+
+priv fn fill_i32_vec(n: u64, val: i32) -> Vec<i32> {
+    let v = Vec.with_capacity<i32>(n)
+    for _ in 0..n {
+        v.push(val)
+    }
+    v
+}
+
+/// Returns a read-only view of the `TileState` at grid cell `(x_idx, y_idx)` if allocated.
+pub fn Surface.tile_at(s: Surface, x_idx: u64, y_idx: u64) -> Option<view TileState> {
+    if x_idx >= s.grid_w || y_idx >= s.grid_h {
+        return .None
+    }
+    let z = y_idx * s.grid_w + x_idx
+    let idx = s.slot[z]
+    if idx < 0 {
+        return .None
+    }
+    s.tiles.get_view(idx.to_u64())
+}
+
+/// Returns a mutable `TileState` slot index at `(x_idx, y_idx)` (for internal tests).
+priv fn surface_tile_mut_idx(mut s: Surface, x_idx: u64, y_idx: u64) -> Option<u64> {
+    if x_idx >= s.grid_w || y_idx >= s.grid_h {
+        return .None
+    }
+    let idx = s.slot[y_idx * s.grid_w + x_idx]
+    if idx < 0 {
+        return .None
+    }
+    .Some(idx.to_u64())
+}
+
+priv struct SurfaceEntry {
+    priv id: u16
+    priv surface: Surface
+}
+
+/// RemoteFX Progressive decoder (`MS-RDPEGFX 2.2.4.2`) retaining surface tile state across frames.
+pub struct Decoder {
+    priv surfaces: Vec<SurfaceEntry>
+    priv ctx_flags: u8
+    priv state: u8
+    priv reg: Region
+    priv blocks: Vec<TileBlock>
+    priv jobs: Vec<TileJob>
+    priv updated: Vec<Rect>
+    priv scratch: TileScratch
+}
+
+/// Creates a new `Decoder` with no surfaces and preallocated reusable scratch buffers.
+pub fn Decoder.new() -> Decoder {
+    Decoder {
+        surfaces: [],
+        ctx_flags: 0,
+        state: 0,
+        reg: new_region(),
+        blocks: [],
+        jobs: [],
+        updated: [],
+        scratch: TileScratch.new(),
+    }
+}
+
+/// Finds the index of surface `id` in `d.surfaces`, if present.
+priv fn find_surface(d: Decoder, id: u16) -> Option<u64> {
+    for i in 0..d.surfaces.len() {
+        if d.surfaces[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns the number of live surfaces tracked by `d`.
+pub fn Decoder.surface_count(d: Decoder) -> u64 {
+    d.surfaces.len()
+}
+
+/// Returns a read-only view of surface `id` if present.
+pub fn Decoder.surface_view(d: Decoder, id: u16) -> Option<view Surface> {
+    let .Some(idx) = find_surface(d, id) else {
+        return .None
+    }
+    .Some(d.surfaces[idx].surface)
+}
+
+/// Returns the context flags from the most recent `WBT_CONTEXT` block.
+pub fn Decoder.context_flags(d: Decoder) -> u8 {
+    d.ctx_flags
+}
+
+/// Returns the updated surface rectangles produced by the most recent `decompress_into` call.
+pub fn Decoder.updated_rects(d: Decoder) -> [Rect] {
+    d.updated.view_of()
+}
+
+priv fn remove_surface_at(mut surfaces: Vec<SurfaceEntry>, idx: u64) {
+    if surfaces.len() == 0 || idx >= surfaces.len() {
+        return
+    }
+    let last = surfaces.len() - 1
+    if idx < last {
+        let popped: Result<SurfaceEntry, std.NotFound> = try {
+            .Ok(surfaces.pop()?)
+        } catch {
+            e => .Err(e),
+        }
+        if move popped is .Ok(tail) {
+            let _ = std.mem.replace(mut surfaces[idx], move tail)
+        }
+    } else {
+        surfaces.truncate(last)
+    }
+}
+
+/// Creates (or replaces) surface `id` with overflow-safe dimension validation via
+/// `wire.validate_framebuffer_dimensions`. Invalid dimensions drop any existing surface `id`
+/// before failing `.InvalidDimensions`.
+pub fn Decoder.create_surface(mut d: Decoder, id: u16, width: u64, height: u64) fails { Error } {
+    let existing = find_surface(d, id)
+    let valid = try {
+        let _ = wire.validate_framebuffer_dimensions(width, height)?
+        true
+    } catch {
+        wire.DimensionError { .. } => false,
+    }
+    if !valid {
+        if existing is .Some(idx) {
+            remove_surface_at(mut d.surfaces, idx)
+        }
+        fail .InvalidDimensions { width, height }
+    }
+    // FreeRDP's grid adds one tile column/row when the side is a multiple of 64.
+    let grid_w = (width + TILE_SIZE - (width % TILE_SIZE)) / TILE_SIZE
+    let grid_h = (height + TILE_SIZE - (height % TILE_SIZE)) / TILE_SIZE
+    let n = grid_w * grid_h
+    if n > MAX_SURFACE_TILES {
+        if existing is .Some(idx) {
+            remove_surface_at(mut d.surfaces, idx)
+        }
+        fail .InvalidDimensions { width, height }
+    }
+    let surf = Surface {
+        width,
+        height,
+        grid_w,
+        grid_h,
+        slot: fill_i32_vec(n, -1),
+        mark: fill_i32_vec(n, 0),
+        tiles: [],
+    }
+    if existing is .Some(idx) {
+        let _ = std.mem.replace(mut d.surfaces[idx], SurfaceEntry { id, surface: move surf })
+        return
+    }
+    if d.surfaces.len() >= MAX_SURFACES {
+        fail .TooManySurfaces { count: d.surfaces.len() + 1 }
+    }
+    d.surfaces.push(SurfaceEntry { id, surface: move surf })
+}
+
+/// Drops surface `id` and all of its cached tile state.
+pub fn Decoder.delete_surface(mut d: Decoder, id: u16) {
+    if find_surface(d, id) is .Some(idx) {
+        remove_surface_at(mut d.surfaces, idx)
+    }
+}
+
+/// Drops every surface while retaining the decoder's reusable scratch buffers.
+pub fn Decoder.reset(mut d: Decoder) {
+    d.surfaces.clear()
+    d.ctx_flags = 0
+    d.state = 0
+    d.updated.clear()
+}
+
+/// Decodes `data` into a newly allocated RGBA32 surface buffer (`width * height * 4` bytes).
+pub fn Decoder.decompress(mut d: Decoder, id: u16, data: [u8]) -> Vec<u8> fails { Error } {
+    let .Some(s_idx) = find_surface(d, id) else {
+        fail .UnknownSurface { id }
+    }
+    let w = d.surfaces[s_idx].surface.width
+    let h = d.surfaces[s_idx].surface.height
+    let stride = w * 4
+    let byte_len = try {
+        wire.validate_framebuffer_dimensions(w, h)?
+    } catch {
+        wire.DimensionError { .. } => fail .InvalidDimensions { width: w, height: h },
+    }
+    let dst = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(byte_len))
+    d.decompress_into(id, data, mut dst.slice_mut(0, byte_len), stride)?
+    dst
+}
+
+/// Decodes one `WireToSurface2` progressive bitmap payload for surface `id` directly into `dst`
+/// (RGBA32, `dst_stride` bytes per row) with zero steady-state heap allocations once tiles are warmed.
+/// Updated rectangles are recorded in `d.updated_rects()`.
+pub fn Decoder.decompress_into(
+    mut d: Decoder,
+    id: u16,
+    data: [u8],
+    mut dst: [u8],
+    dst_stride: u64,
+) fails { Error } {
+    let .Some(s_idx) = find_surface(d, id) else {
+        fail .UnknownSurface { id }
+    }
+    let w = d.surfaces[s_idx].surface.width
+    let h = d.surfaces[s_idx].surface.height
+    if w > 0 && h > 0 {
+        let min_stride = w * 4
+        let need = (h - 1) * dst_stride + min_stride
+        if dst_stride < min_stride || dst.len() < need {
+            fail .DestinationTooSmall { have: dst.len(), need, stride: dst_stride }
+        }
+    }
+    if data.len() > std.u32.MAX.to_u64() {
+        fail .InvalidRegion
+    }
+
+    d.state = 0
+    d.updated.clear()
+    let tile_err: Option<Error> = .None
+    let off: u64 = 0
+
+    while off < data.len() {
+        let rem = data.len() - off
+        if rem < 6 {
+            fail .TruncatedBlock { remaining: rem }
+        }
+        let typ = read_u16_le(data, off)
+        let block_len = read_u32_le(data, off + 2).to_u64()
+        if block_len < 6 || block_len > rem {
+            fail .InvalidBlockLength { block_type: typ, length: block_len, remaining: rem }
+        }
+        let body_start = off + 6
+        let body_end = off + block_len
+        off = body_end
+
+        if typ == BLOCK_SYNC {
+            parse_sync(mut d, data[body_start..body_end])?
+        } else if typ == BLOCK_FRAME_BEGIN {
+            parse_frame_begin(mut d, data[body_start..body_end])?
+        } else if typ == BLOCK_FRAME_END {
+            parse_frame_end(mut d, data[body_start..body_end])?
+        } else if typ == BLOCK_CONTEXT {
+            parse_context(mut d, data[body_start..body_end])?
+        } else if typ == BLOCK_REGION {
+            let te = decode_region(mut d, s_idx, data, body_start, body_end, mut dst, dst_stride)?
+            if tile_err is .None {
+                tile_err = te
+            }
+        } else {
+            fail .InvalidBlockType { block_type: typ }
+        }
+    }
+
+    if tile_err is .Some(err) {
+        fail err
+    }
+}
+
+priv fn parse_sync(mut d: Decoder, b: [u8]) fails { Error } {
+    if b.len() != 6 {
+        fail .InvalidBlockSize { block_type: BLOCK_SYNC, size: b.len() + 6 }
+    }
+    if read_u32_le(b, 0) != SYNC_MAGIC || read_u16_le(b, 4) != SYNC_VERSION {
+        fail .InvalidSync
+    }
+    d.state |= ST_SYNC
+}
+
+priv fn parse_frame_begin(mut d: Decoder, b: [u8]) fails { Error } {
+    if b.len() != 6 {
+        fail .InvalidBlockSize { block_type: BLOCK_FRAME_BEGIN, size: b.len() + 6 }
+    }
+    if (d.state & ST_FRAME_BEGIN) != 0 {
+        fail .DuplicateFrameBegin
+    }
+    if (d.state & ST_FRAME_END) != 0 {
+        fail .FrameBeginAfterEnd
+    }
+    d.state |= ST_FRAME_BEGIN
+}
+
+priv fn parse_frame_end(mut d: Decoder, b: [u8]) fails { Error } {
+    if b.len() != 0 {
+        fail .InvalidBlockSize { block_type: BLOCK_FRAME_END, size: b.len() + 6 }
+    }
+    d.state |= ST_FRAME_END
+}
+
+priv fn parse_context(mut d: Decoder, b: [u8]) fails { Error } {
+    if b.len() != 4 {
+        fail .InvalidBlockSize { block_type: BLOCK_CONTEXT, size: b.len() + 6 }
+    }
+    let ts = read_u16_le(b, 1)
+    if ts != TILE_SIZE.to_u16() {
+        fail .InvalidContextTileSize { tile_size: ts }
+    }
+    d.ctx_flags = b[3]
+    d.state |= ST_CONTEXT
+}
+
+priv fn parse_quant_5(b: [u8], at: u64) -> codec_rfx.Quant {
+    let vals: [u8; 10] = [
+        b[at] & 0x0F, b[at] >> 4,
+        b[at + 1] & 0x0F, b[at + 1] >> 4,
+        b[at + 2] & 0x0F, b[at + 2] >> 4,
+        b[at + 3] & 0x0F, b[at + 3] >> 4,
+        b[at + 4] & 0x0F, b[at + 4] >> 4,
+    ]
+    codec_rfx.Quant { values: vals }
+}
+
+priv fn decode_region(
+    mut d: Decoder,
+    s_idx: u64,
+    data: [u8],
+    body_start: u64,
+    body_end: u64,
+    mut dst: [u8],
+    stride: u64,
+) -> Option<Error> fails { Error } {
+    let body_len = body_end - body_start
+    if body_len < 12 {
+        fail .InvalidRegion
+    }
+    let ts = data[body_start]
+    let num_rects = read_u16_le(data, body_start + 1).to_u64()
+    let num_quant = data[body_start + 3].to_u64()
+    let num_prog = data[body_start + 4].to_u64()
+    let flags = data[body_start + 5]
+    let num_tiles = read_u16_le(data, body_start + 6).to_u64()
+    let tile_data_size = read_u32_le(data, body_start + 8).to_u64()
+    if ts != TILE_SIZE.to_u8() || num_rects < 1 || num_quant > MAX_REGION_QUANTS {
+        fail .InvalidRegion
+    }
+    let pos = body_start + 12
+    let need = num_rects * 8 + num_quant * 5 + num_prog * 16 + tile_data_size
+    if need != body_end - pos {
+        fail .InvalidRegion
+    }
+    // Skip regions appearing outside a BEGIN..END frame, matching FreeRDP.
+    if (d.state & ST_FRAME_BEGIN) == 0 || (d.state & ST_FRAME_END) != 0 {
+        return .None
+    }
+    d.state |= ST_REGION
+
+    d.reg.flags = flags
+    d.reg.rects.clear()
+    for _ in 0..num_rects {
+        let x = read_u16_le(data, pos).to_u32()
+        let y = read_u16_le(data, pos + 2).to_u32()
+        let w = read_u16_le(data, pos + 4).to_u32()
+        let h = read_u16_le(data, pos + 6).to_u32()
+        d.reg.rects.push(Box2D { x0: x, y0: y, x1: x + w, y1: y + h })
+        pos += 8
+    }
+
+    d.reg.quants.clear()
+    for _ in 0..num_quant {
+        let q = parse_quant_5(data, pos)
+        for j in 0..10u64 {
+            if q.values[j] < 6 {
+                fail .InvalidQuantValue { value: q.values[j] }
+            }
+        }
+        d.reg.quants.push(q)
+        pos += 5
+    }
+
+    d.reg.progs.clear()
+    for _ in 0..num_prog {
+        let quality = data[pos]
+        let qy = parse_quant_5(data, pos + 1)
+        let qcb = parse_quant_5(data, pos + 6)
+        let qcr = parse_quant_5(data, pos + 11)
+        d.reg.progs.push(ProgQuant { quality, q: [qy, qcb, qcr] })
+        pos += 16
+    }
+
+    let grid_w = d.surfaces[s_idx].surface.grid_w
+    let grid_h = d.surfaces[s_idx].surface.grid_h
+    d.blocks.clear()
+    while body_end - pos >= 6 {
+        let typ = read_u16_le(data, pos)
+        let tlen = read_u32_le(data, pos + 2).to_u64()
+        if tlen < 6 || tlen > body_end - pos {
+            fail .InvalidRegion
+        }
+        if typ != BLOCK_TILE_SIMPLE && typ != BLOCK_TILE_FIRST && typ != BLOCK_TILE_UPGRADE {
+            fail .InvalidBlockType { block_type: typ }
+        }
+        if d.blocks.len() >= num_tiles {
+            fail .InvalidRegion
+        }
+        let blk = parse_tile(typ, data, pos + 6, pos + tlen)?
+        if blk.x_idx.to_u64() >= grid_w || blk.y_idx.to_u64() >= grid_h {
+            fail .TileIndexOutOfBounds { x: blk.x_idx, y: blk.y_idx, grid_w, grid_h }
+        }
+        blk.z_idx = (blk.y_idx.to_u64() * grid_w + blk.x_idx.to_u64()).to_u32()
+        d.blocks.push(blk)
+        pos += tlen
+    }
+    if pos != body_end || d.blocks.len() != num_tiles {
+        fail .InvalidRegion
+    }
+
+    // Group blocks by surface tile cell preserving arrival order.
+    d.jobs.clear()
+    for i in 0..d.blocks.len() {
+        let z = d.blocks[i].z_idx.to_u64()
+        let m = d.surfaces[s_idx].surface.mark[z]
+        if m != 0 {
+            let ji = (m - 1).to_u64()
+            let tail = d.jobs[ji].tail.to_u64()
+            d.blocks[tail].next = i.to_i32()
+            d.jobs[ji].tail = i.to_i32()
+            continue
+        }
+        let t_slot = d.surfaces[s_idx].surface.slot[z]
+        let tile_idx: u64 = if t_slot < 0 {
+            let new_idx = d.surfaces[s_idx].surface.tiles.len()
+            let tx = d.blocks[i].x_idx.to_u32() * TILE_SIZE.to_u32()
+            let ty = d.blocks[i].y_idx.to_u32() * TILE_SIZE.to_u32()
+            d.surfaces[s_idx].surface.tiles.push(TileState.new(tx, ty))
+            d.surfaces[s_idx].surface.slot[z] = new_idx.to_i32()
+            new_idx
+        } else {
+            t_slot.to_u64()
+        }
+        d.jobs.push(TileJob {
+            z: z.to_u32(),
+            tile_idx: tile_idx.to_u32(),
+            head: i.to_i32(),
+            tail: i.to_i32(),
+            ok: false,
+            err: .None,
+        })
+        d.surfaces[s_idx].surface.mark[z] = d.jobs.len().to_i32()
+    }
+    for i in 0..d.jobs.len() {
+        let z = d.jobs[i].z.to_u64()
+        d.surfaces[s_idx].surface.mark[z] = 0
+    }
+
+    let surf_w = d.surfaces[s_idx].surface.width.to_u32()
+    let surf_h = d.surfaces[s_idx].surface.height.to_u32()
+    let tile_err: Option<Error> = .None
+
+    for ji in 0..d.jobs.len() {
+        let ti = d.jobs[ji].tile_idx.to_u64()
+        let cur_idx = d.jobs[ji].head
+        let job_ok = false
+        let job_err: Option<TileCause> = .None
+
+        while cur_idx >= 0 {
+            let bi = cur_idx.to_u64()
+            let blk = d.blocks[bi]
+            let step_err: Option<TileCause> = try {
+                if blk.typ == BLOCK_TILE_UPGRADE {
+                    decode_upgrade(
+                        mut d.surfaces[s_idx].surface.tiles[ti],
+                        blk,
+                        data,
+                        d.reg,
+                        mut d.scratch,
+                    )?
+                } else {
+                    decode_first(
+                        mut d.surfaces[s_idx].surface.tiles[ti],
+                        blk,
+                        data,
+                        d.reg,
+                        mut d.scratch,
+                    )?
+                }
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            if step_err is .Some(cause) {
+                job_err = .Some(cause)
+                break
+            }
+            job_ok = true
+            cur_idx = blk.next
+        }
+
+        let tx = d.surfaces[s_idx].surface.tiles[ti].x
+        let ty = d.surfaces[s_idx].surface.tiles[ti].y
+        if job_err is .Some(cause) && tile_err is .None {
+            tile_err = .Some(.TileDecode {
+                x: (tx / TILE_SIZE.to_u32()).to_u16(),
+                y: (ty / TILE_SIZE.to_u32()).to_u16(),
+                cause,
+            })
+        }
+        if job_ok {
+            blit_and_record(
+                surf_w,
+                surf_h,
+                tx,
+                ty,
+                d.scratch.rgba.view_of(),
+                d.reg.rects.view_of(),
+                mut d.scratch.clip,
+                mut dst,
+                stride,
+                mut d.updated,
+            )
+        }
+    }
+
+    tile_err
+}
+
+@inline
+priv fn min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+
+@inline
+priv fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+
+priv fn blit_box(
+    tx: u32,
+    ty: u32,
+    r: Box2D,
+    rgba: [u8],
+    mut dst: [u8],
+    stride: u64,
+    mut updated: Vec<Rect>,
+) {
+    let w = r.x1 - r.x0
+    let h = r.y1 - r.y0
+    let row_bytes = w.to_u64() * 4
+    let src_off = ((r.y0 - ty).to_u64() * TILE_SIZE + (r.x0 - tx).to_u64()) * 4
+    let dst_off = r.y0.to_u64() * stride + r.x0.to_u64() * 4
+    for _ in 0..h {
+        let _ = std.slice.copy_bytes(
+            mut dst[dst_off..dst_off + row_bytes],
+            rgba[src_off..src_off + row_bytes],
+        )
+        src_off += TILE_SIZE * 4
+        dst_off += stride
+    }
+    updated.push(Rect { x: r.x0, y: r.y0, width: w, height: h })
+}
+
+priv fn blit_and_record(
+    surf_w: u32,
+    surf_h: u32,
+    tx: u32,
+    ty: u32,
+    rgba: [u8],
+    rects: [Box2D],
+    mut cs: ClipScratch,
+    mut dst: [u8],
+    stride: u64,
+    mut updated: Vec<Rect>,
+) {
+    let c = Box2D {
+        x0: tx,
+        y0: ty,
+        x1: min_u32(tx + TILE_SIZE.to_u32(), surf_w),
+        y1: min_u32(ty + TILE_SIZE.to_u32(), surf_h),
+    }
+    if c.x0 >= c.x1 || c.y0 >= c.y1 {
+        return
+    }
+    if rects.len() == 1 {
+        let r = rects[0]
+        let x0 = max_u32(c.x0, r.x0)
+        let y0 = max_u32(c.y0, r.y0)
+        let x1 = min_u32(c.x1, r.x1)
+        let y1 = min_u32(c.y1, r.y1)
+        if x0 < x1 && y0 < y1 {
+            blit_box(tx, ty, Box2D { x0, y0, x1, y1 }, rgba, mut dst, stride, mut updated)
+        }
+        return
+    }
+    clip_union(mut cs, c, rects)
+    for i in 0..cs.out.len() {
+        blit_box(tx, ty, cs.out[i], rgba, mut dst, stride, mut updated)
+    }
+}
+
+/// Computes `c ∩ (⋃ rects)` as disjoint boxes stored in `cs.out`, reusing all scratch `Vec`s.
+priv fn clip_union(mut cs: ClipScratch, c: Box2D, rects: [Box2D]) {
+    cs.isect.clear()
+    cs.out.clear()
+    for i in 0..rects.len() {
+        let r = rects[i]
+        let x0 = max_u32(c.x0, r.x0)
+        let y0 = max_u32(c.y0, r.y0)
+        let x1 = min_u32(c.x1, r.x1)
+        let y1 = min_u32(c.y1, r.y1)
+        if x0 < x1 && y0 < y1 {
+            cs.isect.push(Box2D { x0, y0, x1, y1 })
+        }
+    }
+    if cs.isect.len() == 0 {
+        return
+    }
+    if cs.isect.len() == 1 {
+        cs.out.push(cs.isect[0])
+        return
+    }
+
+    cs.ys.clear()
+    for i in 0..cs.isect.len() {
+        cs.ys.push(cs.isect[i].y0)
+        cs.ys.push(cs.isect[i].y1)
+    }
+    cs.ys.sort()
+    // Deduplicate sorted y coordinates in place.
+    let w_idx: u64 = 1
+    for r_idx in 1..cs.ys.len() {
+        if cs.ys[r_idx] != cs.ys[w_idx - 1] {
+            cs.ys[w_idx] = cs.ys[r_idx]
+            w_idx += 1
+        }
+    }
+    cs.ys.truncate(w_idx)
+
+    for k in 0..(cs.ys.len() - 1) {
+        let ya = cs.ys[k]
+        let yb = cs.ys[k + 1]
+        cs.spans.clear()
+        for i in 0..cs.isect.len() {
+            let r = cs.isect[i]
+            if r.y0 <= ya && r.y1 >= yb {
+                cs.spans.push(r)
+            }
+        }
+        if cs.spans.len() == 0 {
+            continue
+        }
+        cs.spans.sort_by { a, b =>
+            if a.x0 < b.x0 {
+                .Less
+            } else if a.x0 > b.x0 {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        let i: u64 = 0
+        while i < cs.spans.len() {
+            let x0 = cs.spans[i].x0
+            let x1 = cs.spans[i].x1
+            i += 1
+            while i < cs.spans.len() && cs.spans[i].x0 <= x1 {
+                if cs.spans[i].x1 > x1 {
+                    x1 = cs.spans[i].x1
+                }
+                i += 1
+            }
+            cs.out.push(Box2D { x0, y0: ya, x1, y1: yb })
+        }
+    }
+}

@@ -1,0 +1,109 @@
+namespace codec
+
+priv fn make_nsc_stream(color_loss: u8, subsampling: u8, p0: [u8], p1: [u8], p2: [u8], p3: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(20 + p0.len() + p1.len() + p2.len() + p3.len())
+    out.push_u32_le(p0.len().to_u32())
+    out.push_u32_le(p1.len().to_u32())
+    out.push_u32_le(p2.len().to_u32())
+    out.push_u32_le(p3.len().to_u32())
+    out.push_byte(color_loss)
+    out.push_byte(subsampling)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_bytes(p0)
+    out.push_bytes(p1)
+    out.push_bytes(p2)
+    out.push_bytes(p3)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "NSCodec RLE decompress covers raw, runs, literals, long runs, and truncation" {
+    // Raw
+    let raw = nscodec_rle_decompress([1u8, 2, 3, 4, 5], 5)
+    assert raw is .Some(v) && v.view_of().eq([1u8, 2, 3, 4, 5])
+
+    // Run of 5 sevens + 4 raw trailing bytes
+    let run = nscodec_rle_decompress([7u8, 7, 3, 9, 8, 7, 6], 9)
+    assert run is .Some(v) && v.view_of().eq([7u8, 7, 7, 7, 7, 9, 8, 7, 6])
+
+    // Literals + run of 7 threes + 4 raw trailing bytes
+    let lit = nscodec_rle_decompress([1u8, 2, 3, 3, 5, 4, 5, 6, 7], 13)
+    assert lit is .Some(v) && v.view_of().eq([1u8, 2, 3, 3, 3, 3, 3, 3, 3, 4, 5, 6, 7])
+
+    // Long run: 0xFF followed by u32 LE 300 (0x0000012C), then 4 raw bytes
+    let long_in: [u8; 11] = [5, 5, 0xFF, 0x2C, 0x01, 0, 0, 1, 2, 3, 4]
+    let long_want = std.bytes.Bytes.with_capacity(304)
+    for _ in 0..300 { long_want.push_byte(5) }
+    long_want.push_bytes([1u8, 2, 3, 4])
+    let long_got = nscodec_rle_decompress(long_in, 304)
+    assert long_got is .Some(v) && v.view_of().eq(long_want.view_of())
+
+    // Truncated & bad size
+    assert nscodec_rle_decompress([7u8, 7, 9], 20) is .None
+    assert nscodec_rle_decompress([1u8, 2, 3], 0) is .None
+    assert nscodec_rle_decompress([1u8, 2], 3) is .None
+}
+
+test "NSCodec decode covers YCoCg, color loss, subsampling, alpha, flip, and errors" {
+    // 1x1: Y=100, Co=+20, Cg=-10 (0xF6), no alpha -> R=130, G=90, B=90, A=255
+    let s1 = make_nsc_stream(1, 0, [100u8], [20u8], [0xF6u8], [])
+    let g1 = decode_nscodec(s1, 1, 1)?
+    assert g1.view_of().eq([130u8, 90, 90, 255])
+
+    // Color loss 3 shifts chroma left by 2: Co=5 -> 20, Cg=0 -> R=120, G=100, B=80, A=255
+    let s2 = make_nsc_stream(3, 0, [100u8], [5u8], [0u8], [])
+    let g2 = decode_nscodec(s2, 1, 1)?
+    assert g2.view_of().eq([120u8, 100, 80, 255])
+
+    // Subsampled 2x2: luma stride 8, chroma 4 bytes
+    let luma: [u8; 16] = [50; 16]
+    let zero4: [u8; 4] = [0; 4]
+    let s3 = make_nsc_stream(1, 1, luma, zero4, zero4, [])
+    let g3 = decode_nscodec(s3, 2, 2)?
+    assert g3.len() == 16 && g3[12] == 50 && g3[15] == 255
+
+    // Alpha plane and vertical flip (1x2)
+    let s4 = make_nsc_stream(1, 0, [10u8, 200], [0u8, 0], [0u8, 0], [11u8, 22])
+    let top = decode_nscodec(s4, 1, 2)?
+    assert top.view_of().eq([10u8, 10, 10, 11, 200, 200, 200, 22])
+    let bot = std.Vec.zeroed_u8(8)
+    decode_nscodec_into(mut bot.slice_mut(0, 8), 4, s4, 1, 2, true)?
+    assert bot.view_of().eq([200u8, 200, 200, 22, 10, 10, 10, 11])
+
+    // Short stream and invalid color loss rejected
+    let short_res = try decode_nscodec([0u8; 10], 1, 1)
+    assert short_res.is_err()
+    let s_bad_cl = make_nsc_stream(0, 0, [1u8], [1u8], [1u8], [])
+    let cl_res = try decode_nscodec(s_bad_cl, 1, 1)
+    assert cl_res.is_err()
+    let s_bad_cl8 = make_nsc_stream(8, 0, [1u8], [1u8], [1u8], [])
+    assert (try decode_nscodec(s_bad_cl8, 1, 1)).is_err()
+}
+
+test "NSCodec decodes zero-length luma/chroma planes as 0xFF" {
+    let s = make_nsc_stream(1, 0, [], [], [], [])
+    let got = decode_nscodec(s, 1, 1)?
+    // Y=255, Co=-1, Cg=-1: R=255, G=254, B=255, A=255
+    assert got.view_of().eq([255u8, 254, 255, 255])
+}
+
+test "NSCodec custom stride preserves padding bytes" {
+    let w: u64 = 19
+    let h: u64 = 7
+    let stride: u64 = w * 4 + 16
+    let y_p = std.Vec.zeroed_u8(w * h)
+    let c_p = std.Vec.zeroed_u8(w * h)
+    for i in 0..(w * h) {
+        y_p[i] = ((i * 7 + 3) & 0xFF).to_u8()
+    }
+    let stream = make_nsc_stream(1, 0, y_p.view_of(), c_p.view_of(), c_p.view_of(), [])
+    let dst = std.Vec.zeroed_u8(h * stride)
+    for i in 0..dst.len() { dst[i] = 0xA5 }
+    decode_nscodec_into(mut dst.slice_mut(0, h * stride), stride, stream, w, h, true)?
+    for y in 0..h {
+        let row_off = y * stride
+        for x in (w * 4)..stride {
+            assert dst[row_off + x] == 0xA5
+        }
+    }
+}

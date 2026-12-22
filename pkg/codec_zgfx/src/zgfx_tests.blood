@@ -1,0 +1,671 @@
+namespace codec_zgfx
+
+// FreeRDP / MS-RDPEGFX test samples (Apache-2.0).
+priv const FOX: [u8; 43] = b"The quick brown fox jumps over the lazy dog"
+
+priv const FOX_SINGLE: [u8; 45] = [
+    0xE0, 0x04, 0x54, 0x68, 0x65, 0x20, 0x71, 0x75, 0x69, 0x63, 0x6B, 0x20, 0x62, 0x72, 0x6F, 0x77,
+    0x6E, 0x20, 0x66, 0x6F, 0x78, 0x20, 0x6A, 0x75, 0x6D, 0x70, 0x73, 0x20, 0x6F, 0x76, 0x65, 0x72,
+    0x20, 0x74, 0x68, 0x65, 0x20, 0x6C, 0x61, 0x7A, 0x79, 0x20, 0x64, 0x6F, 0x67,
+]
+
+priv const FOX_MULTIPART: [u8; 66] = [
+    0xE1, 0x03, 0x00, 0x2B, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x04, 0x54, 0x68, 0x65, 0x20,
+    0x71, 0x75, 0x69, 0x63, 0x6B, 0x20, 0x62, 0x72, 0x6F, 0x77, 0x6E, 0x20, 0x0E, 0x00, 0x00, 0x00,
+    0x04, 0x66, 0x6F, 0x78, 0x20, 0x6A, 0x75, 0x6D, 0x70, 0x73, 0x20, 0x6F, 0x76, 0x65, 0x10, 0x00,
+    0x00, 0x00, 0x24, 0x39, 0x08, 0x0E, 0x91, 0xF8, 0xD8, 0x61, 0x3D, 0x1E, 0x44, 0x06, 0x43, 0x79,
+    0x9C, 0x02,
+]
+
+@derive(Copy)
+priv struct RefToken {
+    priv prefix_len: u64
+    priv prefix_code: u32
+    priv value_bits: u64
+    priv is_match: bool
+    priv value_base: u32
+}
+
+priv const REF_TOKENS: [RefToken; 40] = [
+    RefToken { prefix_len: 1, prefix_code: 0, value_bits: 8, is_match: false, value_base: 0 },
+    RefToken { prefix_len: 5, prefix_code: 17, value_bits: 5, is_match: true, value_base: 0 },
+    RefToken { prefix_len: 5, prefix_code: 18, value_bits: 7, is_match: true, value_base: 32 },
+    RefToken { prefix_len: 5, prefix_code: 19, value_bits: 9, is_match: true, value_base: 160 },
+    RefToken { prefix_len: 5, prefix_code: 20, value_bits: 10, is_match: true, value_base: 672 },
+    RefToken { prefix_len: 5, prefix_code: 21, value_bits: 12, is_match: true, value_base: 1696 },
+    RefToken { prefix_len: 5, prefix_code: 24, value_bits: 0, is_match: false, value_base: 0x00 },
+    RefToken { prefix_len: 5, prefix_code: 25, value_bits: 0, is_match: false, value_base: 0x01 },
+    RefToken { prefix_len: 6, prefix_code: 44, value_bits: 14, is_match: true, value_base: 5792 },
+    RefToken { prefix_len: 6, prefix_code: 45, value_bits: 15, is_match: true, value_base: 22176 },
+    RefToken { prefix_len: 6, prefix_code: 52, value_bits: 0, is_match: false, value_base: 0x02 },
+    RefToken { prefix_len: 6, prefix_code: 53, value_bits: 0, is_match: false, value_base: 0x03 },
+    RefToken { prefix_len: 6, prefix_code: 54, value_bits: 0, is_match: false, value_base: 0xFF },
+    RefToken { prefix_len: 7, prefix_code: 92, value_bits: 18, is_match: true, value_base: 54944 },
+    RefToken { prefix_len: 7, prefix_code: 93, value_bits: 20, is_match: true, value_base: 317088 },
+    RefToken { prefix_len: 7, prefix_code: 110, value_bits: 0, is_match: false, value_base: 0x04 },
+    RefToken { prefix_len: 7, prefix_code: 111, value_bits: 0, is_match: false, value_base: 0x05 },
+    RefToken { prefix_len: 7, prefix_code: 112, value_bits: 0, is_match: false, value_base: 0x06 },
+    RefToken { prefix_len: 7, prefix_code: 113, value_bits: 0, is_match: false, value_base: 0x07 },
+    RefToken { prefix_len: 7, prefix_code: 114, value_bits: 0, is_match: false, value_base: 0x08 },
+    RefToken { prefix_len: 7, prefix_code: 115, value_bits: 0, is_match: false, value_base: 0x09 },
+    RefToken { prefix_len: 7, prefix_code: 116, value_bits: 0, is_match: false, value_base: 0x0A },
+    RefToken { prefix_len: 7, prefix_code: 117, value_bits: 0, is_match: false, value_base: 0x0B },
+    RefToken { prefix_len: 7, prefix_code: 118, value_bits: 0, is_match: false, value_base: 0x3A },
+    RefToken { prefix_len: 7, prefix_code: 119, value_bits: 0, is_match: false, value_base: 0x3B },
+    RefToken { prefix_len: 7, prefix_code: 120, value_bits: 0, is_match: false, value_base: 0x3C },
+    RefToken { prefix_len: 7, prefix_code: 121, value_bits: 0, is_match: false, value_base: 0x3D },
+    RefToken { prefix_len: 7, prefix_code: 122, value_bits: 0, is_match: false, value_base: 0x3E },
+    RefToken { prefix_len: 7, prefix_code: 123, value_bits: 0, is_match: false, value_base: 0x3F },
+    RefToken { prefix_len: 7, prefix_code: 124, value_bits: 0, is_match: false, value_base: 0x40 },
+    RefToken { prefix_len: 7, prefix_code: 125, value_bits: 0, is_match: false, value_base: 0x80 },
+    RefToken { prefix_len: 8, prefix_code: 188, value_bits: 20, is_match: true, value_base: 1365664 },
+    RefToken { prefix_len: 8, prefix_code: 189, value_bits: 21, is_match: true, value_base: 2414240 },
+    RefToken { prefix_len: 8, prefix_code: 252, value_bits: 0, is_match: false, value_base: 0x0C },
+    RefToken { prefix_len: 8, prefix_code: 253, value_bits: 0, is_match: false, value_base: 0x38 },
+    RefToken { prefix_len: 8, prefix_code: 254, value_bits: 0, is_match: false, value_base: 0x39 },
+    RefToken { prefix_len: 8, prefix_code: 255, value_bits: 0, is_match: false, value_base: 0x66 },
+    RefToken { prefix_len: 9, prefix_code: 380, value_bits: 22, is_match: true, value_base: 4511392 },
+    RefToken { prefix_len: 9, prefix_code: 381, value_bits: 23, is_match: true, value_base: 8705696 },
+    RefToken { prefix_len: 9, prefix_code: 382, value_bits: 24, is_match: true, value_base: 17094304 },
+]
+
+// Scalar reference decompressor mirroring ref_test.go.
+@derive(Copy)
+priv struct RefBits {
+    priv bit: u64
+    priv left: u64
+    priv ok: bool
+}
+
+priv fn ref_bits_read(mut r: RefBits, data: [u8], n: u64) -> u32 {
+    if n > r.left {
+        r.left = 0
+        r.ok = false
+        return 0
+    }
+    let v: u32 = 0
+    for _ in 0..n {
+        let shift = (7 - (r.bit & 7)).to_u8()
+        let b = ((data[r.bit >> 3] >> shift) & 1u8).to_u32()
+        v = (v << 1) | b
+        r.bit += 1
+    }
+    r.left -= n
+    v
+}
+
+priv fn ref_read_token(mut r: RefBits, data: [u8]) -> Option<RefToken> {
+    let code: u32 = 0
+    let have: u64 = 0
+    for i in 0..REF_TOKENS.len() {
+        let t = REF_TOKENS[i]
+        while have < t.prefix_len {
+            if r.left == 0 {
+                return .None
+            }
+            code = (code << 1) | ref_bits_read(mut r, data, 1)
+            have += 1
+        }
+        if code == t.prefix_code {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv struct RefDecompressor {
+    priv history: std.bytes.Bytes
+    priv pos: u64
+}
+
+priv fn ref_new() -> RefDecompressor {
+    RefDecompressor {
+        history: std.bytes.Bytes.zeroed(HISTORY_SIZE),
+        pos: 0,
+    }
+}
+
+priv fn ref_put(mut z: RefDecompressor, c: u8) {
+    z.history.set(z.pos, c)
+    z.pos += 1
+    if z.pos == HISTORY_SIZE {
+        z.pos = 0
+    }
+}
+
+priv fn ref_segment(mut z: RefDecompressor, seg: [u8], mut out: std.bytes.Bytes) fails { ZgfxError } {
+    if seg.len() < 1 {
+        fail .Corrupt
+    }
+    let flags = seg[0]
+    let full_body = seg[1..seg.len()]
+    if (flags & PACKET_COMPRESSED) == 0 {
+        if full_body.len() > MAX_SEGMENT {
+            fail .Corrupt
+        }
+        z.pos = write_history(mut z.history, z.pos, full_body)
+        out.push_bytes(full_body)
+        return
+    }
+    if full_body.len() < 1 {
+        fail .Corrupt
+    }
+    let pad = full_body[full_body.len() - 1].to_u64()
+    let body = full_body[0..full_body.len() - 1]
+    if pad > 7 || (body.len() == 0 && pad > 0) || pad > body.len() * 8 {
+        fail .Corrupt
+    }
+    let r = RefBits { bit: 0, left: body.len() * 8 - pad, ok: true }
+    let start = out.len()
+    while r.left > 0 {
+        let .Some(t) = ref_read_token(mut r, body) else {
+            fail .Corrupt
+        }
+        if !t.is_match {
+            let c = if t.value_bits > 0 {
+                (t.value_base + ref_bits_read(mut r, body, t.value_bits)).to_u8()
+            } else {
+                t.value_base.to_u8()
+            }
+            if out.len() - start >= MAX_SEGMENT {
+                fail .Corrupt
+            }
+            out.push_byte(c)
+            ref_put(mut z, c)
+            continue
+        }
+        let distance = (t.value_base + ref_bits_read(mut r, body, t.value_bits)).to_u64()
+        if distance == 0 {
+            let n = ref_bits_read(mut r, body, 15).to_u64()
+            let skip = (8 - (r.bit & 7)) & 7
+            if skip > r.left {
+                fail .Corrupt
+            }
+            r.bit += skip
+            r.left -= skip
+            if 8 * n > r.left || n > MAX_SEGMENT - (out.len() - start) {
+                fail .Corrupt
+            }
+            let byte_pos = r.bit >> 3
+            let raw = body[byte_pos..byte_pos + n]
+            r.bit += 8 * n
+            r.left -= 8 * n
+            out.push_bytes(raw)
+            z.pos = write_history(mut z.history, z.pos, raw)
+            continue
+        }
+        if distance > HISTORY_SIZE {
+            fail .Corrupt
+        }
+        let n: u64 = 3
+        if ref_bits_read(mut r, body, 1) == 1 {
+            n = 4
+            let extra: u64 = 2
+            while ref_bits_read(mut r, body, 1) == 1 {
+                n *= 2
+                extra += 1
+                if extra > 16 {
+                    fail .Corrupt
+                }
+            }
+            n += ref_bits_read(mut r, body, extra).to_u64()
+        }
+        if !r.ok || n > MAX_SEGMENT - (out.len() - start) {
+            fail .Corrupt
+        }
+        let src = if z.pos >= distance { z.pos - distance } else { z.pos + HISTORY_SIZE - distance }
+        for _ in 0..n {
+            let c = z.history.byte(src)
+            src += 1
+            if src == HISTORY_SIZE {
+                src = 0
+            }
+            out.push_byte(c)
+            ref_put(mut z, c)
+        }
+    }
+    if !r.ok {
+        fail .Corrupt
+    }
+}
+
+priv fn ref_decompress(mut z: RefDecompressor, data: [u8]) -> Vec<u8> fails { ZgfxError } {
+    if data.len() < 1 {
+        fail .Corrupt
+    }
+    let out = std.bytes.Bytes.new()
+    if data[0] == SEGMENTED_SINGLE {
+        ref_segment(mut z, data[1..data.len()], mut out)?
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    if data[0] == SEGMENTED_MULTIPART {
+        if data.len() < 7 {
+            fail .Corrupt
+        }
+        let count = std.bytes.load_u16_le(data, 1).to_u64()
+        let size = std.bytes.load_u32_le(data, 3).to_u64()
+        if size > count * MAX_SEGMENT || size > MAX_MULTIPART_OUTPUT {
+            fail .Corrupt
+        }
+        let rest = data[7..data.len()]
+        for _ in 0..count {
+            if rest.len() < 4 {
+                fail .Corrupt
+            }
+            let seg_len = std.bytes.load_u32_le(rest, 0).to_u64()
+            if seg_len > rest.len() - 4 {
+                fail .Corrupt
+            }
+            ref_segment(mut z, rest[4..4 + seg_len], mut out)?
+            if out.len() > size {
+                fail .Corrupt
+            }
+            rest = rest[4 + seg_len..rest.len()]
+        }
+        if out.len() != size {
+            fail .Corrupt
+        }
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    fail .Corrupt
+}
+
+@overflow(wrap)
+priv fn rng_next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005u64 + 1442695040888963407u64
+    state
+}
+
+priv fn bit_put(mut out: std.bytes.Bytes, mut acc: u64, mut nacc: u64, v: u32, n: u64) {
+    let i = n
+    while i > 0 {
+        i -= 1
+        acc = (acc << 1) | ((v >> i.to_u32()) & 1).to_u64()
+        nacc += 1
+        if nacc == 8 {
+            out.push_byte(acc.to_u8())
+            acc = 0
+            nacc = 0
+        }
+    }
+}
+
+priv fn encode_segment_test(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(PACKET_COMPRESSED | 0x04)
+    let acc: u64 = 0
+    let nacc: u64 = 0
+    let head: Map<u32, u64> = Map.new()
+    let i: u64 = 0
+    while i < src.len() {
+        let best_len: u64 = 0
+        let best_dist: u64 = 0
+        if i + 3 <= src.len() {
+            let k = src[i].to_u32() | (src[i + 1].to_u32() << 8) | (src[i + 2].to_u32() << 16)
+            if head.get_view(k) is .Some(j) {
+                let n: u64 = 0
+                while i + n < src.len() && src[j + n] == src[i + n] && n < 65535 {
+                    n += 1
+                }
+                if n >= 3 {
+                    best_len = n
+                    best_dist = i - j
+                }
+            }
+            head.insert(k, i)
+        }
+        if best_len < 3 {
+            let c = src[i]
+            let found = false
+            for t in REF_TOKENS {
+                if !t.is_match && t.value_bits == 0 && t.value_base == c.to_u32() {
+                    bit_put(mut out, mut acc, mut nacc, t.prefix_code, t.prefix_len)
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                bit_put(mut out, mut acc, mut nacc, 0, 1)
+                bit_put(mut out, mut acc, mut nacc, c.to_u32(), 8)
+            }
+            i += 1
+            continue
+        }
+        for t in REF_TOKENS {
+            if t.is_match {
+                let base = t.value_base.to_u64()
+                let span = 1u64 << t.value_bits
+                if best_dist >= base && best_dist - base < span {
+                    bit_put(mut out, mut acc, mut nacc, t.prefix_code, t.prefix_len)
+                    bit_put(mut out, mut acc, mut nacc, (best_dist - base).to_u32(), t.value_bits)
+                    break
+                }
+            }
+        }
+        let n = best_len
+        if n == 3 {
+            bit_put(mut out, mut acc, mut nacc, 0, 1)
+        } else {
+            let m: u64 = 0
+            while (8u64 << m) <= n {
+                m += 1
+            }
+            for _ in 0..m + 1 {
+                bit_put(mut out, mut acc, mut nacc, 1, 1)
+            }
+            bit_put(mut out, mut acc, mut nacc, 0, 1)
+            bit_put(mut out, mut acc, mut nacc, (n - (4u64 << m)).to_u32(), m + 2)
+        }
+        let p = i + 1
+        while p < i + n && p + 3 <= src.len() {
+            let kp = src[p].to_u32() | (src[p + 1].to_u32() << 8) | (src[p + 2].to_u32() << 16)
+            head.insert(kp, p)
+            p += 1
+        }
+        i += n
+    }
+    let pad: u8 = 0
+    if nacc > 0 {
+        pad = (8 - nacc).to_u8()
+        out.push_byte((acc << (8 - nacc)).to_u8())
+    }
+    out.push_byte(pad)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ui_like_test(n: u64, seed: u64) -> Vec<u8> {
+    let s = seed + 0x517CC1B727220A95u64
+    let out = std.bytes.Bytes.with_capacity(n)
+    while out.len() < n {
+        let mode = rng_next(mut s) & 3
+        if mode == 0 {
+            let b0 = (rng_next(mut s) >> 32).to_u8()
+            let b1 = (rng_next(mut s) >> 32).to_u8()
+            let b2 = (rng_next(mut s) >> 32).to_u8()
+            let reps = 4 + ((rng_next(mut s) >> 32) % 200)
+            for _ in 0..reps {
+                if out.len() >= n { break }
+                out.push_byte(b0)
+                if out.len() < n { out.push_byte(b1) }
+                if out.len() < n { out.push_byte(b2) }
+                if out.len() < n { out.push_byte(0xFF) }
+            }
+        } else if mode == 1 && out.len() > 64 {
+            let span = if out.len() - 1 < 60000 { out.len() - 1 } else { 60000 }
+            let src_idx = out.len() - 1 - ((rng_next(mut s) >> 32) % span)
+            let l = 4 + ((rng_next(mut s) >> 32) % 500)
+            for k in 0..l {
+                if out.len() >= n || src_idx + k >= out.len() { break }
+                let ch = out.byte(src_idx + k)
+                out.push_byte(ch)
+            }
+        } else {
+            let cnt = 1 + ((rng_next(mut s) >> 32) % 40)
+            for _ in 0..cnt {
+                if out.len() >= n { break }
+                out.push_byte((rng_next(mut s) >> 32).to_u8())
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "decompress fox single and multipart" {
+    let z1 = Decompressor.new()
+    assert z1.decompress(FOX_SINGLE)?.view_of().eq(FOX)
+
+    let z2 = Decompressor.new()
+    assert z2.decompress(FOX_MULTIPART)?.view_of().eq(FOX)
+
+    let out = std.bytes.Bytes.new()
+    let z3 = Decompressor.new()
+    let n1 = z3.decompress_single(FOX_SINGLE[1..FOX_SINGLE.len()], mut out)?
+    assert n1 == FOX.len()
+    assert out.view_of().eq(FOX)
+
+    out.clear()
+    let z4 = Decompressor.new()
+    let n2 = z4.decompress_multipart(FOX_MULTIPART[1..FOX_MULTIPART.len()], mut out)?
+    assert n2 == FOX.len()
+    assert out.view_of().eq(FOX)
+}
+
+test "history carries over across calls and empty decompressor initializes lazily" {
+    let z = Decompressor.new()
+    assert z.decompress(FOX_MULTIPART)?.view_of().eq(FOX)
+    assert z.decompress(FOX_MULTIPART)?.view_of().eq(FOX)
+
+    let lazy = Decompressor.empty()
+    assert lazy.history_len() == 0
+    lazy.reset()
+    assert lazy.history_len() == 0
+    assert lazy.pos() == 0
+    assert lazy.decompress(FOX_SINGLE)?.view_of().eq(FOX)
+    assert lazy.history_len() == HISTORY_SIZE
+    assert lazy.decompress(FOX_MULTIPART)?.view_of().eq(FOX)
+}
+
+test "reset zeroes history in place without reallocating" {
+    let z = Decompressor.new()
+    let _ = z.decompress(FOX_MULTIPART)?
+    assert z.pos() > 0
+    z.reset()
+    assert z.pos() == 0
+    assert z.history_byte(0) == 0
+    assert z.history_byte(42) == 0
+
+    // Feed first two segments so segment 3 has matching history.
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_bytes(FOX_MULTIPART[0..7])
+    prefix.put_u16_le(1, 2)
+    prefix.put_u32_le(3, 29)
+    prefix.push_bytes(FOX_MULTIPART[7..7 + 4 + 17 + 4 + 14])
+    let _ = z.decompress(prefix)?
+
+    let seg3 = std.bytes.Bytes.new()
+    seg3.push_byte(SEGMENTED_SINGLE)
+    seg3.push_bytes(FOX_MULTIPART[7 + 4 + 17 + 4 + 14 + 4..FOX_MULTIPART.len()])
+    assert z.decompress(seg3)?.view_of().eq(b"r the lazy dog")
+
+    z.reset()
+    let after = z.decompress(seg3)?
+    assert !after.view_of().eq(b"r the lazy dog")
+}
+
+test "unencoded distance 0 run decodes raw aligned bytes" {
+    let msg: [u8; 9] = [SEGMENTED_SINGLE, 0x24, 0x88, 0x00, 0x01, 0x00, 'h', 'i', 0]
+    let z = Decompressor.new()
+    let got = z.decompress(msg)?
+    assert got.view_of().eq(b"hi")
+}
+
+test "corrupt, truncated, and oversized inputs never trap" {
+    let z = Decompressor.new()
+    for i in 0..FOX_SINGLE.len() {
+        let _ = try z.decompress(FOX_SINGLE[0..i])
+    }
+    for i in 0..FOX_MULTIPART.len() {
+        let _ = try z.decompress(FOX_MULTIPART[0..i])
+    }
+
+    let rng: u64 = 1
+    for _ in 0..400 {
+        let len = (rng_next(mut rng) >> 32) % 64
+        let buf = std.bytes.Bytes.with_capacity(len)
+        for _ in 0..len {
+            buf.push_byte((rng_next(mut rng) >> 32).to_u8())
+        }
+        if buf.len() > 0 {
+            buf.set(0, SEGMENTED_SINGLE + ((rng_next(mut rng) >> 32) & 1).to_u8())
+        }
+        if buf.len() > 1 {
+            buf.set(1, buf.byte(1) | PACKET_COMPRESSED)
+        }
+        let _ = try z.decompress(buf)
+    }
+
+    let unknown_ok = try {
+        let z_unk = Decompressor.new()
+        let _ = z_unk.decompress([0x00])?
+        true
+    } catch {
+        ZgfxError.Corrupt => false
+    }
+    assert !unknown_ok
+
+    // Multipart declared size exceeding count * MAX_SEGMENT rejected.
+    let bad_mp = std.bytes.Bytes.new()
+    bad_mp.push_byte(SEGMENTED_MULTIPART)
+    bad_mp.push_u16_le(1)
+    bad_mp.push_u32_le((MAX_SEGMENT + 1).to_u32())
+    let mp_ok = try {
+        let z_mp = Decompressor.new()
+        let _ = z_mp.decompress(bad_mp)?
+        true
+    } catch {
+        ZgfxError.Corrupt => false
+    }
+    assert !mp_ok
+}
+
+test "single and multipart ui-like roundtrip" {
+    let src = ui_like_test(8000, 1)
+    let seg = encode_segment_test(src)
+    let msg = std.bytes.Bytes.with_capacity(1 + seg.len())
+    msg.push_byte(SEGMENTED_SINGLE)
+    msg.push_bytes(seg)
+    let zs = Decompressor.new()
+    let got = zs.decompress(msg)?
+    assert got.view_of().eq(src.view_of())
+
+    let mp = std.bytes.Bytes.new()
+    mp.push_byte(SEGMENTED_MULTIPART)
+    mp.push_u16_le(2)
+    mp.push_u32_le(src.len().to_u32())
+    let seg1 = encode_segment_test(src.view_of()[0..4000])
+    let seg2 = encode_segment_test(src.view_of()[4000..8000])
+    mp.push_u32_le(seg1.len().to_u32())
+    mp.push_bytes(seg1)
+    mp.push_u32_le(seg2.len().to_u32())
+    mp.push_bytes(seg2)
+    let zm = Decompressor.new()
+    let got_mp = zm.decompress(mp)?
+    assert got_mp.view_of().eq(src.view_of())
+}
+
+@derive(Eq, Show)
+priv enum ZgfxOutcome {
+    Ok { bytes: Vec<u8> }
+    Err
+}
+
+test "verify.compare zgfx fast path matches scalar reference" {
+    verify.compare(
+        verify.TrialOptions { seed: 9, trials: 40, name: "zgfx_fast_vs_ref" },
+        { mut t =>
+            let body = t.vec(32, { mut t2 => t2.draw<u8>() })
+            let msg = std.bytes.Bytes.with_capacity(2 + body.len())
+            msg.push_byte(SEGMENTED_SINGLE)
+            msg.push_byte(PACKET_COMPRESSED | 0x04)
+            msg.push_bytes(body)
+            std.bytes.Bytes.into_vec(move msg)
+        },
+        { msg =>
+            let z = Decompressor.new()
+            try {
+                ZgfxOutcome.Ok { bytes: z.decompress(msg)? }
+            } catch {
+                ZgfxError.Corrupt => ZgfxOutcome.Err
+            }
+        },
+        { msg =>
+            let r = ref_new()
+            try {
+                ZgfxOutcome.Ok { bytes: ref_decompress(mut r, msg)? }
+            } catch {
+                ZgfxError.Corrupt => ZgfxOutcome.Err
+            }
+        },
+    )
+}
+
+test "stateful multi-message differential check against scalar reference" {
+    let a = Decompressor.new()
+    let b = ref_new()
+    let rng: u64 = 7
+    let src = ui_like_test(12000, 9)
+    let seg_raw = encode_segment_test(src)
+    let seg_msg = std.bytes.Bytes.with_capacity(1 + seg_raw.len())
+    seg_msg.push_byte(SEGMENTED_SINGLE)
+    seg_msg.push_bytes(seg_raw)
+
+    for _ in 0..200 {
+        let pick = (rng_next(mut rng) >> 32) % 3
+        let base: Vec<u8> = if pick == 0 {
+            let v = std.bytes.Bytes.new()
+            v.push_bytes(FOX_SINGLE)
+            std.bytes.Bytes.into_vec(move v)
+        } else if pick == 1 {
+            let v = std.bytes.Bytes.new()
+            v.push_bytes(FOX_MULTIPART)
+            std.bytes.Bytes.into_vec(move v)
+        } else {
+            let v = std.bytes.Bytes.new()
+            v.push_bytes(seg_msg)
+            std.bytes.Bytes.into_vec(move v)
+        }
+        let cut = (rng_next(mut rng) >> 32) % (base.len() + 1)
+        let msg = std.bytes.Bytes.with_capacity(cut)
+        if cut > 0 {
+            msg.push_bytes(base.view_of()[0..cut])
+        }
+        let flips = (rng_next(mut rng) >> 32) % 4
+        for _ in 0..flips {
+            if msg.len() > 1 {
+                let idx = 1 + ((rng_next(mut rng) >> 32) % (msg.len() - 1))
+                let bit = (rng_next(mut rng) >> 32) & 7
+                let cur = msg.byte(idx)
+                msg.set(idx, cur ^ (1u8 << bit.to_u8()))
+            }
+        }
+        let x: ZgfxOutcome = try {
+            ZgfxOutcome.Ok { bytes: a.decompress(msg)? }
+        } catch {
+            ZgfxError.Corrupt => ZgfxOutcome.Err
+        }
+        let y: ZgfxOutcome = try {
+            ZgfxOutcome.Ok { bytes: ref_decompress(mut b, msg)? }
+        } catch {
+            ZgfxError.Corrupt => ZgfxOutcome.Err
+        }
+        assert x == y
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_zgfx(
+    mut z: Decompressor,
+    mut out: std.bytes.Bytes,
+    msg: [u8],
+) -> u64 fails { ZgfxError } {
+    out.clear()
+    z.decompress_into(msg, mut out)?
+}
+
+test "decompress_into performs zero steady-state heap allocations" {
+    let src = ui_like_test(8000, 5)
+    let seg = encode_segment_test(src)
+    let msg = std.bytes.Bytes.with_capacity(1 + seg.len())
+    msg.push_byte(SEGMENTED_SINGLE)
+    msg.push_bytes(seg)
+
+    let z = Decompressor.new()
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let n1 = z.decompress_into(msg, mut out)?
+    assert n1 == src.len()
+    assert out.view_of().eq(src.view_of())
+
+    let n2 = run_zero_alloc_zgfx(mut z, mut out, msg)?
+    assert n2 == src.len()
+    assert out.view_of().eq(src.view_of())
+}

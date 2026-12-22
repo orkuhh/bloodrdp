@@ -1,0 +1,602 @@
+// Kernel: ycbcr_to_rgba_simd, shl_i16_simd, idwt_vertical_simd, and idwt_horiz_rows_simd vectorize RemoteFX tile synthesis using portable std.simd.
+// Reference: pkg/codec_rfx/src/simd.blood#ycbcr_to_rgba_scalar
+// Test: pkg/codec_rfx/src/simd_tests.blood#SIMD kernels match scalar references bit-exactly
+namespace codec_rfx
+
+/// Branchless clamp of `v` into `[0, 255]`.
+@inline
+@overflow(wrap)
+priv fn clamp_bits(v: i32) -> u32 {
+    if v.to_u32() > 255 {
+        (~(v >> 31)).to_u32() & 255
+    } else {
+        v.to_u32()
+    }
+}
+
+/// Converts a 64x64 tile's 11.5 fixed-point YCbCr components to RGBA (`A=255`).
+pub fn ycbcr_to_rgba(y: [i16], cb: [i16], cr: [i16], mut out: [u8])
+    requires y.len() >= TILE_PIXELS && cb.len() >= TILE_PIXELS && cr.len() >= TILE_PIXELS && out.len() >= TILE_RGBA_SIZE
+{
+    ycbcr_to_rgba_simd(y, cb, cr, mut out)
+}
+
+/// Scalar reference for RemoteFX 11.5 fixed-point YCbCr to RGBA conversion.
+@overflow(wrap)
+pub fn ycbcr_to_rgba_scalar(y: [i16], cb: [i16], cr: [i16], mut out: [u8])
+    requires y.len() >= TILE_PIXELS && cb.len() >= TILE_PIXELS && cr.len() >= TILE_PIXELS && out.len() >= TILE_RGBA_SIZE
+{
+    let bias: i32 = 0x10100000
+    for i in 0..TILE_PIXELS {
+        let yv: i32 = (y[i].to_i32() << 16) + bias
+        let cbv: i32 = cb[i].to_i32()
+        let crv: i32 = cr[i].to_i32()
+        let r = clamp_bits((yv + crv * 91916) >> 21)
+        let g = clamp_bits((yv - cbv * 22527 - crv * 46819) >> 21)
+        let b = clamp_bits((yv + cbv * 115992) >> 21)
+        let base = i * 4
+        out[base] = r.to_u8()
+        out[base + 1] = g.to_u8()
+        out[base + 2] = b.to_u8()
+        out[base + 3] = 255
+    }
+}
+
+/// Computes 8 packed RGBA pixels from 8 Y, Cb, Cr `i16` coefficients.
+@inline(always)
+@overflow(wrap)
+priv fn ycbcr8_pack(y8_raw: simd<i16, 8>, cb8_raw: simd<i16, 8>, cr8_raw: simd<i16, 8>) -> simd<i32, 8> {
+    let bias = std.simd.i32x8.splat(0x10100000)
+    let c_cr_r = std.simd.i32x8.splat(91916)
+    let c_cb_g = std.simd.i32x8.splat(22527)
+    let c_cr_g = std.simd.i32x8.splat(46819)
+    let c_cb_b = std.simd.i32x8.splat(115992)
+    let s8 = std.simd.i32x8.splat(8)
+    let s16 = std.simd.i32x8.splat(16)
+    let s21 = std.simd.i32x8.splat(21)
+    let alpha = std.simd.i32x8.splat(0xFF000000u32.to_i32())
+
+    let y8 = std.simd.i32x8.widen_i16(y8_raw)
+    let cb8 = std.simd.i32x8.widen_i16(cb8_raw)
+    let cr8 = std.simd.i32x8.widen_i16(cr8_raw)
+
+    let yv = (y8 << s16) + bias
+    let r8 = std.simd.i32x8.clamp((yv + cr8 * c_cr_r) >> s21, 0, 255)
+    let g8 = std.simd.i32x8.clamp((yv - cb8 * c_cb_g - cr8 * c_cr_g) >> s21, 0, 255)
+    let b8 = std.simd.i32x8.clamp((yv + cb8 * c_cb_b) >> s21, 0, 255)
+
+    r8 | (g8 << s8) | (b8 << s16) | alpha
+}
+
+@inline(always)
+priv fn ycbcr_to_rgba_simd_inner(y: [i16], cb: [i16], cr: [i16], mut out: [u8])
+    requires y.len() >= TILE_PIXELS && cb.len() >= TILE_PIXELS && cr.len() >= TILE_PIXELS && out.len() >= TILE_RGBA_SIZE
+{
+    let i: u64 = 0
+    while i < TILE_PIXELS {
+        let p0 = ycbcr8_pack(
+            std.simd.i16x8.load_slice(y, i),
+            std.simd.i16x8.load_slice(cb, i),
+            std.simd.i16x8.load_slice(cr, i),
+        )
+        let p1 = ycbcr8_pack(
+            std.simd.i16x8.load_slice(y, i + 8),
+            std.simd.i16x8.load_slice(cb, i + 8),
+            std.simd.i16x8.load_slice(cr, i + 8),
+        )
+        let d = i * 4
+        std.simd.i32x8.store(p0, mut out, d)
+        std.simd.i32x8.store(p1, mut out, d + 32)
+        i += 16
+    }
+}
+
+/// Portable `std.simd` 2x-unrolled 16-pixel-wide RemoteFX 11.5 fixed-point YCbCr to RGBA conversion.
+pub fn ycbcr_to_rgba_simd(y: [i16], cb: [i16], cr: [i16], mut out: [u8])
+    requires y.len() >= TILE_PIXELS && cb.len() >= TILE_PIXELS && cr.len() >= TILE_PIXELS && out.len() >= TILE_RGBA_SIZE
+{
+    ycbcr_to_rgba_simd_inner(y[0..TILE_PIXELS], cb[0..TILE_PIXELS], cr[0..TILE_PIXELS], mut out[0..TILE_RGBA_SIZE])
+}
+
+/// Shifts the first `n` elements of `buf` left by `shift` (no-op if `n < 64` or `shift == 0`).
+@inline
+pub fn shl_i16(mut buf: [i16], n: u64, shift: u64) {
+    shl_i16_simd(mut buf, n, shift)
+}
+
+/// Scalar reference for shifting `n` `i16` elements left by `shift`.
+@overflow(wrap)
+pub fn shl_i16_scalar(mut buf: [i16], n: u64, shift: u64) {
+    if n < 64 || n > buf.len() || shift == 0 {
+        return
+    }
+    if shift >= 16 {
+        for i in 0..n {
+            buf[i] = 0
+        }
+        return
+    }
+    let sh = shift.to_i16()
+    for i in 0..n {
+        buf[i] = buf[i] << sh
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn shl_vec_i16x16(v: simd<i16, 16>, shv: simd<i16, 16>) -> simd<i16, 16> {
+    v << shv
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn shl_scalar_i16(v: i16, sh: i16) -> i16 {
+    v << sh
+}
+
+@inline(always)
+priv fn shl_i16_simd_inner(mut buf: [i16], n: u64, shift: u64)
+    requires buf.len() >= n
+{
+    let i: u64 = 0
+    if shift >= 16 {
+        let zero = std.simd.i16x16.splat(0)
+        while i + 64 <= n {
+            std.simd.i16x16.store_slice(zero, mut buf, i)
+            std.simd.i16x16.store_slice(zero, mut buf, i + 16)
+            std.simd.i16x16.store_slice(zero, mut buf, i + 32)
+            std.simd.i16x16.store_slice(zero, mut buf, i + 48)
+            i += 64
+        }
+        while i + 16 <= n {
+            std.simd.i16x16.store_slice(zero, mut buf, i)
+            i += 16
+        }
+        while i < n {
+            buf[i] = 0
+            i += 1
+        }
+        return
+    }
+    let sh = shift.to_i16()
+    let shv = std.simd.i16x16.splat(sh)
+    while i + 64 <= n {
+        let v0 = std.simd.i16x16.load_slice(buf, i)
+        let v1 = std.simd.i16x16.load_slice(buf, i + 16)
+        let v2 = std.simd.i16x16.load_slice(buf, i + 32)
+        let v3 = std.simd.i16x16.load_slice(buf, i + 48)
+        std.simd.i16x16.store_slice(shl_vec_i16x16(v0, shv), mut buf, i)
+        std.simd.i16x16.store_slice(shl_vec_i16x16(v1, shv), mut buf, i + 16)
+        std.simd.i16x16.store_slice(shl_vec_i16x16(v2, shv), mut buf, i + 32)
+        std.simd.i16x16.store_slice(shl_vec_i16x16(v3, shv), mut buf, i + 48)
+        i += 64
+    }
+    while i + 16 <= n {
+        let v = std.simd.i16x16.load_slice(buf, i)
+        std.simd.i16x16.store_slice(shl_vec_i16x16(v, shv), mut buf, i)
+        i += 16
+    }
+    while i < n {
+        buf[i] = shl_scalar_i16(buf[i], sh)
+        i += 1
+    }
+}
+
+/// Portable `std.simd` 4x-unrolled left-shift kernel over `n` `i16` elements (no-op when `n < 64` or `shift == 0`).
+pub fn shl_i16_simd(mut buf: [i16], n: u64, shift: u64) {
+    if n < 64 || n > buf.len() || shift == 0 {
+        return
+    }
+    shl_i16_simd_inner(mut buf[0..n], n, shift)
+}
+
+/// Exact signed halving add `floor((a + b) / 2)` on 16 `i16` lanes with zero widening.
+@inline
+@overflow(wrap)
+priv fn shadd_i16x16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let one = std.simd.i16x16.splat(1)
+    (a & b) + ((a ^ b) >> one)
+}
+
+/// Exact signed rounding halving add `floor((a + b + 1) / 2)` on 16 `i16` lanes with zero widening.
+@inline
+@overflow(wrap)
+priv fn srhadd_i16x16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let one = std.simd.i16x16.splat(1)
+    (a | b) - ((a ^ b) >> one)
+}
+
+/// Exact signed halving add `floor((a + b) / 2)` on 8 `i16` lanes with zero widening.
+@inline
+@overflow(wrap)
+priv fn shadd_i16x8(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> {
+    let one = std.simd.i16x8.splat(1)
+    (a & b) + ((a ^ b) >> one)
+}
+
+/// Exact signed rounding halving add `floor((a + b + 1) / 2)` on 8 `i16` lanes with zero widening.
+@inline
+@overflow(wrap)
+priv fn srhadd_i16x8(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> {
+    let one = std.simd.i16x8.splat(1)
+    (a | b) - ((a ^ b) >> one)
+}
+
+/// Scalar reference for the row-major vertical 5/3 LeGall inverse DWT (`sw` in `{8, 16, 32}`).
+@overflow(wrap)
+pub fn idwt_vertical_scalar(l_dst: [i16], h_dst: [i16], mut out: [i16], sw: u64) {
+    if sw != 8 && sw != 16 && sw != 32 {
+        return
+    }
+    let tw = sw * 2
+    let half = sw * tw
+    if l_dst.len() < half || h_dst.len() < half || out.len() < 2 * half {
+        return
+    }
+    for x in 0..tw {
+        out[x] = (l_dst[x].to_i32() - h_dst[x].to_i32()).to_i16()
+    }
+    for n in 1..sw {
+        let row_off = n * tw
+        let h_prev_off = (n - 1) * tw
+        let prev_even_off = (2 * n - 2) * tw
+        let odd_off = (2 * n - 1) * tw
+        let even_off = (2 * n) * tw
+        for x in 0..tw {
+            let hp = h_dst[h_prev_off + x].to_i32()
+            let hc = h_dst[row_off + x].to_i32()
+            let next = (l_dst[row_off + x].to_i32() - ((hp + hc + 1) >> 1)).to_i16()
+            out[even_off + x] = next
+            out[odd_off + x] = ((hp << 1) + ((out[prev_even_off + x].to_i32() + next.to_i32()) >> 1)).to_i16()
+        }
+    }
+    let h_last_off = (sw - 1) * tw
+    let prev_even_off = (2 * sw - 2) * tw
+    let last_odd_off = (2 * sw - 1) * tw
+    for x in 0..tw {
+        out[last_odd_off + x] = ((h_dst[h_last_off + x].to_i32() << 1) + out[prev_even_off + x].to_i32()).to_i16()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn idwt_sub_i16x16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    a - b
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn idwt_even_i16x16(l: simd<i16, 16>, hp: simd<i16, 16>, hc: simd<i16, 16>) -> simd<i16, 16> {
+    l - srhadd_i16x16(hp, hc)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn idwt_odd_i16x16(hp: simd<i16, 16>, pe: simd<i16, 16>, next: simd<i16, 16>) -> simd<i16, 16> {
+    let one = std.simd.i16x16.splat(1)
+    (hp << one) + shadd_i16x16(pe, next)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn idwt_last_odd_i16x16(hl: simd<i16, 16>, pe: simd<i16, 16>) -> simd<i16, 16> {
+    let one = std.simd.i16x16.splat(1)
+    (hl << one) + pe
+}
+
+@inline(always)
+priv fn idwt_vertical_8(l_dst: [i16], h_dst: [i16], mut out: [i16])
+    requires l_dst.len() >= 128 && h_dst.len() >= 128 && out.len() >= 256
+{
+    let hp0 = std.simd.i16x16.load_slice(h_dst, 0)
+    let pe0 = idwt_sub_i16x16(std.simd.i16x16.load_slice(l_dst, 0), hp0)
+    std.simd.i16x16.store_slice(pe0, mut out, 0)
+
+    for n in 1..8u64 {
+        let row_off = n * 16
+        let hc0 = std.simd.i16x16.load_slice(h_dst, row_off)
+        let l0 = std.simd.i16x16.load_slice(l_dst, row_off)
+        let next0 = idwt_even_i16x16(l0, hp0, hc0)
+        let odd0 = idwt_odd_i16x16(hp0, pe0, next0)
+        std.simd.i16x16.store_slice(odd0, mut out, (2 * n - 1) * 16)
+        std.simd.i16x16.store_slice(next0, mut out, (2 * n) * 16)
+        hp0 = hc0
+        pe0 = next0
+    }
+    std.simd.i16x16.store_slice(idwt_last_odd_i16x16(hp0, pe0), mut out, 15 * 16)
+}
+
+@inline(always)
+priv fn idwt_vertical_16(l_dst: [i16], h_dst: [i16], mut out: [i16])
+    requires l_dst.len() >= 512 && h_dst.len() >= 512 && out.len() >= 1024
+{
+    let hp0 = std.simd.i16x16.load_slice(h_dst, 0)
+    let hp1 = std.simd.i16x16.load_slice(h_dst, 16)
+    let pe0 = idwt_sub_i16x16(std.simd.i16x16.load_slice(l_dst, 0), hp0)
+    let pe1 = idwt_sub_i16x16(std.simd.i16x16.load_slice(l_dst, 16), hp1)
+    std.simd.i16x16.store_slice(pe0, mut out, 0)
+    std.simd.i16x16.store_slice(pe1, mut out, 16)
+
+    for n in 1..16u64 {
+        let row_off = n * 32
+        let odd_off = (2 * n - 1) * 32
+        let even_off = (2 * n) * 32
+
+        let hc0 = std.simd.i16x16.load_slice(h_dst, row_off)
+        let hc1 = std.simd.i16x16.load_slice(h_dst, row_off + 16)
+        let l0 = std.simd.i16x16.load_slice(l_dst, row_off)
+        let l1 = std.simd.i16x16.load_slice(l_dst, row_off + 16)
+
+        let next0 = idwt_even_i16x16(l0, hp0, hc0)
+        let next1 = idwt_even_i16x16(l1, hp1, hc1)
+        let odd0 = idwt_odd_i16x16(hp0, pe0, next0)
+        let odd1 = idwt_odd_i16x16(hp1, pe1, next1)
+
+        std.simd.i16x16.store_slice(odd0, mut out, odd_off)
+        std.simd.i16x16.store_slice(odd1, mut out, odd_off + 16)
+        std.simd.i16x16.store_slice(next0, mut out, even_off)
+        std.simd.i16x16.store_slice(next1, mut out, even_off + 16)
+
+        hp0 = hc0
+        hp1 = hc1
+        pe0 = next0
+        pe1 = next1
+    }
+    let last_odd = 31 * 32
+    std.simd.i16x16.store_slice(idwt_last_odd_i16x16(hp0, pe0), mut out, last_odd)
+    std.simd.i16x16.store_slice(idwt_last_odd_i16x16(hp1, pe1), mut out, last_odd + 16)
+}
+
+@inline(always)
+priv fn idwt_vertical_32(l_dst: [i16], h_dst: [i16], mut out: [i16])
+    requires l_dst.len() >= 2048 && h_dst.len() >= 2048 && out.len() >= 4096
+{
+    let hp0 = std.simd.i16x16.load_slice(h_dst, 0)
+    let hp1 = std.simd.i16x16.load_slice(h_dst, 16)
+    let hp2 = std.simd.i16x16.load_slice(h_dst, 32)
+    let hp3 = std.simd.i16x16.load_slice(h_dst, 48)
+    let pe0 = idwt_sub_i16x16(std.simd.i16x16.load_slice(l_dst, 0), hp0)
+    let pe1 = idwt_sub_i16x16(std.simd.i16x16.load_slice(l_dst, 16), hp1)
+    let pe2 = idwt_sub_i16x16(std.simd.i16x16.load_slice(l_dst, 32), hp2)
+    let pe3 = idwt_sub_i16x16(std.simd.i16x16.load_slice(l_dst, 48), hp3)
+    std.simd.i16x16.store_slice(pe0, mut out, 0)
+    std.simd.i16x16.store_slice(pe1, mut out, 16)
+    std.simd.i16x16.store_slice(pe2, mut out, 32)
+    std.simd.i16x16.store_slice(pe3, mut out, 48)
+
+    for n in 1..32u64 {
+        let row_off = n * 64
+        let odd_off = (2 * n - 1) * 64
+        let even_off = (2 * n) * 64
+
+        let hc0 = std.simd.i16x16.load_slice(h_dst, row_off)
+        let hc1 = std.simd.i16x16.load_slice(h_dst, row_off + 16)
+        let hc2 = std.simd.i16x16.load_slice(h_dst, row_off + 32)
+        let hc3 = std.simd.i16x16.load_slice(h_dst, row_off + 48)
+        let l0 = std.simd.i16x16.load_slice(l_dst, row_off)
+        let l1 = std.simd.i16x16.load_slice(l_dst, row_off + 16)
+        let l2 = std.simd.i16x16.load_slice(l_dst, row_off + 32)
+        let l3 = std.simd.i16x16.load_slice(l_dst, row_off + 48)
+
+        let next0 = idwt_even_i16x16(l0, hp0, hc0)
+        let next1 = idwt_even_i16x16(l1, hp1, hc1)
+        let next2 = idwt_even_i16x16(l2, hp2, hc2)
+        let next3 = idwt_even_i16x16(l3, hp3, hc3)
+        let odd0 = idwt_odd_i16x16(hp0, pe0, next0)
+        let odd1 = idwt_odd_i16x16(hp1, pe1, next1)
+        let odd2 = idwt_odd_i16x16(hp2, pe2, next2)
+        let odd3 = idwt_odd_i16x16(hp3, pe3, next3)
+
+        std.simd.i16x16.store_slice(odd0, mut out, odd_off)
+        std.simd.i16x16.store_slice(odd1, mut out, odd_off + 16)
+        std.simd.i16x16.store_slice(odd2, mut out, odd_off + 32)
+        std.simd.i16x16.store_slice(odd3, mut out, odd_off + 48)
+        std.simd.i16x16.store_slice(next0, mut out, even_off)
+        std.simd.i16x16.store_slice(next1, mut out, even_off + 16)
+        std.simd.i16x16.store_slice(next2, mut out, even_off + 32)
+        std.simd.i16x16.store_slice(next3, mut out, even_off + 48)
+
+        hp0 = hc0
+        hp1 = hc1
+        hp2 = hc2
+        hp3 = hc3
+        pe0 = next0
+        pe1 = next1
+        pe2 = next2
+        pe3 = next3
+    }
+    let last_odd = 63 * 64
+    std.simd.i16x16.store_slice(idwt_last_odd_i16x16(hp0, pe0), mut out, last_odd)
+    std.simd.i16x16.store_slice(idwt_last_odd_i16x16(hp1, pe1), mut out, last_odd + 16)
+    std.simd.i16x16.store_slice(idwt_last_odd_i16x16(hp2, pe2), mut out, last_odd + 32)
+    std.simd.i16x16.store_slice(idwt_last_odd_i16x16(hp3, pe3), mut out, last_odd + 48)
+}
+
+/// Portable `std.simd` vertical 5/3 LeGall inverse DWT (`sw` in `{8, 16, 32}`).
+pub fn idwt_vertical_simd(l_dst: [i16], h_dst: [i16], mut out: [i16], sw: u64) {
+    if sw == 8 {
+        if l_dst.len() < 128 || h_dst.len() < 128 || out.len() < 256 { return }
+        idwt_vertical_8(l_dst[0..128], h_dst[0..128], mut out[0..256])
+    } else if sw == 16 {
+        if l_dst.len() < 512 || h_dst.len() < 512 || out.len() < 1024 { return }
+        idwt_vertical_16(l_dst[0..512], h_dst[0..512], mut out[0..1024])
+    } else if sw == 32 {
+        if l_dst.len() < 2048 || h_dst.len() < 2048 || out.len() < 4096 { return }
+        idwt_vertical_32(l_dst[0..2048], h_dst[0..2048], mut out[0..4096])
+    }
+}
+
+/// Scalar reference for one horizontal 5/3 LeGall inverse DWT row.
+@overflow(wrap)
+pub fn idwt_row_scalar(low: [i16], high: [i16], mut dst: [i16]) {
+    let sw = low.len()
+    if sw == 0 || high.len() < sw || dst.len() < sw * 2 {
+        return
+    }
+    let hp = high[0].to_i32()
+    let prev_even: i16 = (low[0].to_i32() - hp).to_i16()
+    dst[0] = prev_even
+    for n in 1..sw {
+        let hc = high[n].to_i32()
+        let next_even: i16 = (low[n].to_i32() - ((hp + hc + 1) >> 1)).to_i16()
+        dst[2 * n - 1] = ((hp << 1) + ((prev_even.to_i32() + next_even.to_i32()) >> 1)).to_i16()
+        dst[2 * n] = next_even
+        prev_even = next_even
+        hp = hc
+    }
+    dst[2 * sw - 1] = ((hp << 1) + prev_even.to_i32()).to_i16()
+}
+
+/// Scalar reference for all `sw` horizontal 5/3 LeGall inverse DWT rows (`sw` in `{8, 16, 32}`).
+pub fn idwt_horiz_rows_scalar(low: [i16], high: [i16], mut dst: [i16], sw: u64) {
+    if sw != 8 && sw != 16 && sw != 32 {
+        return
+    }
+    let tw = sw * 2
+    let n2 = sw * sw
+    if low.len() < n2 || high.len() < n2 || dst.len() < sw * tw {
+        return
+    }
+    for y in 0..sw {
+        let lo_off = y * sw
+        let dst_off = y * tw
+        idwt_row_scalar(low[lo_off..lo_off + sw], high[lo_off..lo_off + sw], mut dst[dst_off..dst_off + tw])
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn idwt_even_i16x8(l: simd<i16, 8>, h: simd<i16, 8>, hp: simd<i16, 8>) -> simd<i16, 8> {
+    l - srhadd_i16x8(h, hp)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn idwt_odd_i16x8(h: simd<i16, 8>, e: simd<i16, 8>, en: simd<i16, 8>) -> simd<i16, 8> {
+    let one = std.simd.i16x8.splat(1)
+    (h << one) + shadd_i16x8(e, en)
+}
+
+/// Shifts 8 `i16` lanes right by one lane, inserting `carry` at lane 0.
+@inline(always)
+priv fn shift_right_1_i16x8(carry: i16, v: simd<i16, 8>) -> simd<i16, 8> {
+    let a: [i16; 8] = std.simd.i16x8.to_array(v)
+    std.simd.i16x8.from_array([carry, a[0], a[1], a[2], a[3], a[4], a[5], a[6]])
+}
+
+/// Shifts 8 `i16` lanes left by one lane, inserting `carry` at lane 7.
+@inline(always)
+priv fn shift_left_1_i16x8(v: simd<i16, 8>, carry: i16) -> simd<i16, 8> {
+    let a: [i16; 8] = std.simd.i16x8.to_array(v)
+    std.simd.i16x8.from_array([a[1], a[2], a[3], a[4], a[5], a[6], a[7], carry])
+}
+
+/// Interleaves 8 even and 8 odd `i16` lanes into `dst[at..at + 16]`.
+@inline(always)
+priv fn store_interleaved_i16x8(e: simd<i16, 8>, o: simd<i16, 8>, mut dst: [i16], at: u64) {
+    let ea: [i16; 8] = std.simd.i16x8.to_array(e)
+    let oa: [i16; 8] = std.simd.i16x8.to_array(o)
+    let merged = std.simd.i16x16.from_array([
+        ea[0], oa[0], ea[1], oa[1], ea[2], oa[2], ea[3], oa[3],
+        ea[4], oa[4], ea[5], oa[5], ea[6], oa[6], ea[7], oa[7],
+    ])
+    std.simd.i16x16.store_slice(merged, mut dst, at)
+}
+
+@inline(always)
+priv fn idwt_horiz_rows_8(low: [i16], high: [i16], mut dst: [i16])
+    requires low.len() >= 64 && high.len() >= 64 && dst.len() >= 128
+{
+    for y in 0..8u64 {
+        let src_off = y * 8
+        let dst_off = y * 16
+        let l0 = std.simd.i16x8.load_slice(low, src_off)
+        let h0 = std.simd.i16x8.load_slice(high, src_off)
+        let hp0 = shift_right_1_i16x8(std.simd.i16x8.lane(h0, 0), h0)
+        let e0 = idwt_even_i16x8(l0, h0, hp0)
+        let en0 = shift_left_1_i16x8(e0, std.simd.i16x8.lane(e0, 7))
+        let o0 = idwt_odd_i16x8(h0, e0, en0)
+        store_interleaved_i16x8(e0, o0, mut dst, dst_off)
+    }
+}
+
+@inline(always)
+priv fn idwt_horiz_rows_16(low: [i16], high: [i16], mut dst: [i16])
+    requires low.len() >= 256 && high.len() >= 256 && dst.len() >= 512
+{
+    for y in 0..16u64 {
+        let src_off = y * 16
+        let dst_off = y * 32
+        let l0 = std.simd.i16x8.load_slice(low, src_off)
+        let l1 = std.simd.i16x8.load_slice(low, src_off + 8)
+        let h0 = std.simd.i16x8.load_slice(high, src_off)
+        let h1 = std.simd.i16x8.load_slice(high, src_off + 8)
+        let hp0 = shift_right_1_i16x8(std.simd.i16x8.lane(h0, 0), h0)
+        let hp1 = std.simd.i16x8.load_slice(high, src_off + 7)
+        let e0 = idwt_even_i16x8(l0, h0, hp0)
+        let e1 = idwt_even_i16x8(l1, h1, hp1)
+        let en0 = shift_left_1_i16x8(e0, std.simd.i16x8.lane(e1, 0))
+        let en1 = shift_left_1_i16x8(e1, std.simd.i16x8.lane(e1, 7))
+        let o0 = idwt_odd_i16x8(h0, e0, en0)
+        let o1 = idwt_odd_i16x8(h1, e1, en1)
+        store_interleaved_i16x8(e0, o0, mut dst, dst_off)
+        store_interleaved_i16x8(e1, o1, mut dst, dst_off + 16)
+    }
+}
+
+@inline(always)
+priv fn idwt_horiz_rows_32(low: [i16], high: [i16], mut dst: [i16])
+    requires low.len() >= 1024 && high.len() >= 1024 && dst.len() >= 2048
+{
+    for y in 0..32u64 {
+        let src_off = y * 32
+        let dst_off = y * 64
+        let l0 = std.simd.i16x8.load_slice(low, src_off)
+        let l1 = std.simd.i16x8.load_slice(low, src_off + 8)
+        let l2 = std.simd.i16x8.load_slice(low, src_off + 16)
+        let l3 = std.simd.i16x8.load_slice(low, src_off + 24)
+        let h0 = std.simd.i16x8.load_slice(high, src_off)
+        let h1 = std.simd.i16x8.load_slice(high, src_off + 8)
+        let h2 = std.simd.i16x8.load_slice(high, src_off + 16)
+        let h3 = std.simd.i16x8.load_slice(high, src_off + 24)
+
+        let hp0 = shift_right_1_i16x8(std.simd.i16x8.lane(h0, 0), h0)
+        let hp1 = std.simd.i16x8.load_slice(high, src_off + 7)
+        let hp2 = std.simd.i16x8.load_slice(high, src_off + 15)
+        let hp3 = std.simd.i16x8.load_slice(high, src_off + 23)
+
+        let e0 = idwt_even_i16x8(l0, h0, hp0)
+        let e1 = idwt_even_i16x8(l1, h1, hp1)
+        let e2 = idwt_even_i16x8(l2, h2, hp2)
+        let e3 = idwt_even_i16x8(l3, h3, hp3)
+
+        let en0 = shift_left_1_i16x8(e0, std.simd.i16x8.lane(e1, 0))
+        let en1 = shift_left_1_i16x8(e1, std.simd.i16x8.lane(e2, 0))
+        let en2 = shift_left_1_i16x8(e2, std.simd.i16x8.lane(e3, 0))
+        let en3 = shift_left_1_i16x8(e3, std.simd.i16x8.lane(e3, 7))
+
+        let o0 = idwt_odd_i16x8(h0, e0, en0)
+        let o1 = idwt_odd_i16x8(h1, e1, en1)
+        let o2 = idwt_odd_i16x8(h2, e2, en2)
+        let o3 = idwt_odd_i16x8(h3, e3, en3)
+
+        store_interleaved_i16x8(e0, o0, mut dst, dst_off)
+        store_interleaved_i16x8(e1, o1, mut dst, dst_off + 16)
+        store_interleaved_i16x8(e2, o2, mut dst, dst_off + 32)
+        store_interleaved_i16x8(e3, o3, mut dst, dst_off + 48)
+    }
+}
+
+/// Portable `std.simd` horizontal 5/3 LeGall inverse DWT across `sw` rows (`sw` in `{8, 16, 32}`).
+pub fn idwt_horiz_rows_simd(low: [i16], high: [i16], mut dst: [i16], sw: u64) {
+    if sw == 8 {
+        if low.len() < 64 || high.len() < 64 || dst.len() < 128 { return }
+        idwt_horiz_rows_8(low[0..64], high[0..64], mut dst[0..128])
+    } else if sw == 16 {
+        if low.len() < 256 || high.len() < 256 || dst.len() < 512 { return }
+        idwt_horiz_rows_16(low[0..256], high[0..256], mut dst[0..512])
+    } else if sw == 32 {
+        if low.len() < 1024 || high.len() < 1024 || dst.len() < 2048 { return }
+        idwt_horiz_rows_32(low[0..1024], high[0..1024], mut dst[0..2048])
+    }
+}

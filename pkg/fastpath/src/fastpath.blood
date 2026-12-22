@@ -1,0 +1,267 @@
+namespace fastpath
+
+/// Indicates the `fastpath` package is populated and ready for use.
+pub const READY: bool = true
+
+/// Default receive buffer capacity (32 KiB).
+pub const DEFAULT_RX_BUF_CAP: u64 = 32 * 1024
+
+/// Maximum Fast-Path PDU length accepted by the parser (MS-RDPBCGR 2.2.9.1.2).
+pub const MAX_FASTPATH_LENGTH: u64 = 0x7FFF
+
+/// Action bits in a Fast-Path header byte (MS-RDPBCGR 2.2.9.1.2).
+@derive(Copy, Eq, Show)
+pub enum UpdatePduAction {
+    /// `FASTPATH_OUTPUT_ACTION_FASTPATH` (`0x0`).
+    FastPath
+    /// `FASTPATH_OUTPUT_ACTION_X224` (`0x3`).
+    X224
+    /// Reserved action bit value (`0x1` or `0x2`).
+    Unknown(u8)
+}
+
+pub fn UpdatePduAction.to_u8(a: UpdatePduAction) -> u8 {
+    match a {
+        .FastPath => 0x0,
+        .X224 => 0x3,
+        .Unknown(v) => v,
+    }
+}
+
+pub fn UpdatePduAction.from_u8(v: u8) -> UpdatePduAction {
+    match v {
+        0x0 => .FastPath,
+        0x3 => .X224,
+        _ => .Unknown(v),
+    }
+}
+
+/// `FASTPATH_OUTPUT_SECURE_CHECKSUM` (`0x1`).
+pub const UPDATE_PDU_FLAG_SECURE_CHECKSUM: u8 = 0x1
+/// `FASTPATH_OUTPUT_ENCRYPTED` (`0x2`).
+pub const UPDATE_PDU_FLAG_ENCRYPTED: u8 = 0x2
+
+/// Security flags in a Fast-Path header byte (MS-RDPBCGR 2.2.9.1.2).
+@derive(Copy, Eq, Show)
+pub struct UpdatePduFlag {
+    pub bits: u8 = 0
+}
+
+pub fn UpdatePduFlag.none() -> UpdatePduFlag {
+    UpdatePduFlag { bits: 0 }
+}
+
+pub fn UpdatePduFlag.from_u8(bits: u8) -> UpdatePduFlag {
+    UpdatePduFlag { bits }
+}
+
+pub fn UpdatePduFlag.is_secure_checksum(f: UpdatePduFlag) -> bool {
+    (f.bits & UPDATE_PDU_FLAG_SECURE_CHECKSUM) == UPDATE_PDU_FLAG_SECURE_CHECKSUM
+}
+
+pub fn UpdatePduFlag.is_encrypted(f: UpdatePduFlag) -> bool {
+    (f.bits & UPDATE_PDU_FLAG_ENCRYPTED) == UPDATE_PDU_FLAG_ENCRYPTED
+}
+
+/// Decoded Fast-Path output PDU header.
+@derive(Copy, Eq, Show)
+pub struct UpdatePduHeader {
+    pub action: UpdatePduAction = .FastPath
+    pub flags: UpdatePduFlag = UpdatePduFlag { bits: 0 }
+    pub header_len: u64 = 0
+    pub payload_len: u64 = 0
+}
+
+/// Decoded Fast-Path output PDU owning its payload bytes (MS-RDPBCGR 2.2.9.1.2).
+@derive(Eq, Show)
+pub struct UpdatePdu {
+    pub action: UpdatePduAction = .FastPath
+    pub flags: UpdatePduFlag = UpdatePduFlag { bits: 0 }
+    pub data: Vec<u8> = []
+}
+
+/// Typed errors returned by Fast-Path framing, input encoding, and update parsing.
+@derive(Eq, Show)
+pub enum Error {
+    /// An X.224 / TPKT header byte (`action == 0x3`) appeared on the Fast-Path stream.
+    UnexpectedX224
+    /// Fast-Path salted MAC checksum flag is unsupported.
+    ChecksumUnsupported
+    /// Fast-Path encrypted payload flag is unsupported.
+    EncryptedUnsupported
+    /// Packet length exceeded `0x7FFF` bytes.
+    TooBigPacket { length: u64 }
+    /// Declared packet length was smaller than the 2- or 3-byte header itself.
+    ShortHeader { length: u64, header_len: u64 }
+    /// Malformed Fast-Path update or input structure.
+    Malformed { msg: str }
+    /// Input ended before the expected bytes arrived.
+    Truncated { need: u64, got: u64 }
+    /// Underlying transport error.
+    Transport(wire.TransportError)
+}
+
+/// Returns a concise human-readable description of `e`.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .UnexpectedX224 => "unexpected x224",
+        .ChecksumUnsupported => "checksum not supported",
+        .EncryptedUnsupported => "encryption not supported",
+        .TooBigPacket { length } => "too big packet ($length bytes)",
+        .ShortHeader { length, header_len } => "fast-path PDU shorter than its header ($length < $header_len)",
+        .Malformed { msg } => msg.clone(),
+        .Truncated { need, got } => "truncated fast-path data: need $need bytes, got $got",
+        .Transport(err) => err.msg.clone(),
+    }
+}
+
+priv fn validate_hdr0(hdr0: u8) -> (UpdatePduAction, UpdatePduFlag) fails { Error } {
+    let action = UpdatePduAction.from_u8(hdr0 & 0x03)
+    let flags = UpdatePduFlag.from_u8((hdr0 >> 6) & 0x03)
+    if action is .X224 {
+        fail Error.UnexpectedX224
+    }
+    if flags.is_secure_checksum() {
+        fail Error.ChecksumUnsupported
+    }
+    if flags.is_encrypted() {
+        fail Error.EncryptedUnsupported
+    }
+    (action, flags)
+}
+
+priv fn validate_length(length: u64, header_len: u64) -> u64 fails { Error } {
+    if length > MAX_FASTPATH_LENGTH {
+        fail Error.TooBigPacket { length }
+    }
+    if length < header_len {
+        fail Error.ShortHeader { length, header_len }
+    }
+    length - header_len
+}
+
+/// Parses a Fast-Path Update PDU header from `data` without copying payload bytes.
+pub fn deserialize_update_pdu_header(data: [u8]) -> UpdatePduHeader fails { Error } {
+    if data.len() == 0 {
+        fail Error.Truncated { need: 1, got: 0 }
+    }
+    let (action, flags) = validate_hdr0(data[0])?
+    if data.len() < 2 {
+        fail Error.Truncated { need: 2, got: data.len() }
+    }
+    let length1 = data[1]
+    let length: u64 = length1.to_u64()
+    let header_len: u64 = 2
+    if (length1 & 0x80) != 0 {
+        if data.len() < 3 {
+            fail Error.Truncated { need: 3, got: data.len() }
+        }
+        length = ((length1 & 0x7F).to_u64() << 8) | data[2].to_u64()
+        header_len = 3
+    }
+    let payload_len = validate_length(length, header_len)?
+    UpdatePduHeader { action, flags, header_len, payload_len }
+}
+
+/// Sans-I/O Fast-Path Update PDU decoder returning `(pdu, total_bytes_consumed)`.
+pub fn deserialize_update_pdu(data: [u8]) -> (UpdatePdu, u64) fails { Error } {
+    let hdr = deserialize_update_pdu_header(data)?
+    let total = hdr.header_len + hdr.payload_len
+    if data.len() < total {
+        fail Error.Truncated { need: total, got: data.len() }
+    }
+    let buf = std.bytes.Bytes.with_capacity(hdr.payload_len)
+    if hdr.payload_len > 0 {
+        buf.push_bytes(data[hdr.header_len..total])
+    }
+    let pdu = UpdatePdu {
+        action: hdr.action,
+        flags: hdr.flags,
+        data: std.bytes.Bytes.into_vec(move buf),
+    }
+    (pdu, total)
+}
+
+priv fn read_byte_fp(mut r: wire.ByteBufReader) -> u8 needs { wire.Transport } fails { Error } {
+    try {
+        r.read_u8()?
+    } catch {
+        e => fail Error.Transport(e),
+    }
+}
+
+priv fn receive_into(
+    mut rx_buf: std.bytes.Bytes,
+    mut r: wire.ByteBufReader,
+) -> (UpdatePduAction, UpdatePduFlag) needs { wire.Transport } fails { Error } {
+    let hdr0 = read_byte_fp(mut r)?
+    let (action, flags) = validate_hdr0(hdr0)?
+    let length1 = read_byte_fp(mut r)?
+    let length: u64 = length1.to_u64()
+    let header_len: u64 = 2
+    if (length1 & 0x80) != 0 {
+        let length2 = read_byte_fp(mut r)?
+        length = ((length1 & 0x7F).to_u64() << 8) | length2.to_u64()
+        header_len = 3
+    }
+    let payload_len = validate_length(length, header_len)?
+    rx_buf.clear()
+    try {
+        r.read_exact_into(mut rx_buf, payload_len)?
+    } catch {
+        e => fail Error.Transport(e),
+    }
+    (action, flags)
+}
+
+/// Stateful Fast-Path reader retaining a reusable `rx_buf` across received PDUs.
+pub struct Protocol {
+    pub rx_buf: std.bytes.Bytes
+    pub reader: wire.ByteBufReader
+    pub last_action: UpdatePduAction
+    pub last_flags: UpdatePduFlag
+}
+
+pub fn Protocol.new() -> Protocol {
+    Protocol.with_capacity(DEFAULT_RX_BUF_CAP)
+}
+
+pub fn Protocol.with_capacity(cap: u64) -> Protocol {
+    Protocol {
+        rx_buf: std.bytes.Bytes.with_capacity(cap),
+        reader: wire.ByteBufReader.new(),
+        last_action: .FastPath,
+        last_flags: UpdatePduFlag.none(),
+    }
+}
+
+pub fn Protocol.rx_cap(p: Protocol) -> u64 {
+    p.rx_buf.cap()
+}
+
+pub fn Protocol.feed(mut p: Protocol, data: [u8]) {
+    p.reader.feed(data)
+}
+
+/// Reads one Fast-Path Update PDU from `r` into `p.rx_buf`, returning a borrowed view
+/// valid until the next receive call on `p`.
+pub fn Protocol.receive_from_reader(
+    mut p: Protocol,
+    mut r: wire.ByteBufReader,
+) -> [u8] from { p } needs { wire.Transport } fails { Error } {
+    let (action, flags) = receive_into(mut p.rx_buf, mut r)?
+    p.last_action = action
+    p.last_flags = flags
+    p.rx_buf.view_of()
+}
+
+/// Reads one Fast-Path Update PDU from `p.reader` into `p.rx_buf`, returning a borrowed view
+/// valid until the next receive call on `p`.
+pub fn Protocol.receive(
+    mut p: Protocol,
+) -> [u8] from { p } needs { wire.Transport } fails { Error } {
+    let (action, flags) = receive_into(mut p.rx_buf, mut p.reader)?
+    p.last_action = action
+    p.last_flags = flags
+    p.rx_buf.view_of()
+}

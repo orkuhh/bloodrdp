@@ -1,0 +1,82 @@
+namespace auth
+
+// Port of INV-AUTH-2 bounds, malformed DER, and Unicode case-folding invariants.
+
+test "invariant credssp der bounds and empty keys" {
+    assert !verify_server_pub_key_auth(2, b"", b"", b"")
+    assert !verify_server_pub_key_auth(4, b"", b"", b"")
+
+    let malformed: [Vec<u8>; 9] = [
+        vec_from_slice(b""),
+        vec_from_slice([0x30]),
+        vec_from_slice([0x30, 0x80, 0x00, 0x00]),
+        vec_from_slice([0x30, 0x85, 0xFF, 0xFF, 0xFF, 0xFF]),
+        vec_from_slice([0x30, 0x84, 0x7F, 0xFF, 0xFF, 0xFF]),
+        vec_from_slice([0x30, 0x84, 0xFF, 0xFF, 0xFF, 0xFF]),
+        vec_from_slice([0x30, 0x06, 0xA0, 0x80, 0x02, 0x01, 0x06, 0x00]),
+        vec_from_slice([0x30, 0x04, 0xA1, 0x80, 0x30, 0x80]),
+        vec_from_slice([0x30, 0x02, 0x02, 0x00]),
+    ]
+    for i in 0..malformed.len() {
+        let pkt = malformed[i].view_of()
+        let tag_ok = try {
+            let (_, _, _, step) = parse_tag_exact(pkt)?
+            assert step <= pkt.len()
+            true
+        } catch {
+            Error.MalformedDer { .. } => true,
+            e => fail e,
+        }
+        assert tag_ok
+
+        let req_rejected = try {
+            let _ = decode_ts_request(pkt)?
+            false
+        } catch {
+            Error.MalformedDer { .. } => true,
+            e => fail e,
+        }
+        assert req_rejected
+
+        let int_rejected = try {
+            let _ = parse_integer_strict(pkt)?
+            false
+        } catch {
+            Error.MalformedDer { .. } => true,
+            e => fail e,
+        }
+        assert int_rejected
+
+        let tok_rejected = try {
+            let _ = parse_nego_tokens_strict(pkt)?
+            false
+        } catch {
+            Error.MalformedDer { .. } => true,
+            e => fail e,
+        }
+        assert tok_rejected
+    }
+}
+
+test "invariant ntlm av bounds and unicode uppercasing" {
+    let av_lens: [u8; 3] = [0, 2, 3]
+    for i in 0..3 {
+        let msg = std.Vec.zeroed_u8(64)
+        for j in 0..8 {
+            msg[j] = NTLM_SIGNATURE[j]
+        }
+        msg[8] = 2
+        msg[40] = 8
+        msg[44] = 56
+        msg[56] = AV_PAIR_FLAGS.to_u8()
+        msg[58] = av_lens[i]
+        let parsed = parse_challenge_message(msg)?
+        let modified = modify_target_info_for_mic(parsed.target_info)
+        assert modified.len() >= 12
+    }
+
+    assert std.text.upper("józef") == "JÓZEF"
+    let ctx = NtlmContext.new("CORP", "józef-żółć", "pass")
+    assert ctx.resp_key_nt.len() == 16
+    ctx.wipe()
+}

@@ -1,0 +1,79 @@
+namespace pdu
+
+/// Typed errors returned by `pdu` serializers and deserializers.
+@derive(Eq, Show)
+pub enum Error {
+    /// Correlation ID failed MS-RDPBCGR 2.2.1.1.2 validation.
+    InvalidCorrelationId
+    /// Server sent a `PDUTYPE_DEACTIVATEALLPDU` (MS-RDPBCGR 2.2.3.1).
+    DeactivateAll
+    /// Input ended before the expected field or payload completed.
+    Truncated { need: u64, got: u64, context: str }
+    /// Wire framing or field values violated the MS-RDPBCGR specification.
+    Malformed { msg: str }
+    /// Encountered an unsupported PDU type or capability format.
+    Unsupported { msg: str }
+    /// A serialized length or count overflowed its wire field width.
+    Overflow { msg: str }
+    /// Underlying transport error.
+    Transport(wire.TransportError)
+}
+
+/// Returns a concise human-readable description of `e`.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InvalidCorrelationId => "invalid correlationId",
+        .DeactivateAll => "deactivate all",
+        .Truncated { need, got, context } => "truncated $context: need $need bytes, got $got",
+        .Malformed { msg } => msg.clone(),
+        .Unsupported { msg } => msg.clone(),
+        .Overflow { msg } => msg.clone(),
+        .Transport(err) => err.msg.clone(),
+    }
+}
+
+/// Checks that `data[off..]` has at least `need` bytes remaining without overflow.
+priv fn check_remaining(data: [u8], off: u64, need: u64, context: str) fails { Error } {
+    if off > data.len() || need > data.len() - off {
+        let got = if off > data.len() { 0u64 } else { data.len() - off }
+        fail Error.Truncated { need, got, context: context.clone() }
+    }
+}
+
+priv fn read_u8_at(data: [u8], off: u64, context: str) -> u8 fails { Error } {
+    check_remaining(data, off, 1, context)?
+    data[off]
+}
+
+priv fn read_u16_le_at(data: [u8], off: u64, context: str) -> u16 fails { Error } {
+    check_remaining(data, off, 2, context)?
+    std.bytes.load_u16_le(data, off)
+}
+
+priv fn read_u32_le_at(data: [u8], off: u64, context: str) -> u32 fails { Error } {
+    check_remaining(data, off, 4, context)?
+    std.bytes.load_u32_le(data, off)
+}
+
+priv fn read_i32_le_at(data: [u8], off: u64, context: str) -> i32 fails { Error } {
+    check_remaining(data, off, 4, context)?
+    std.bytes.load_i32_le(data, off)
+}
+
+priv fn copy_slice_to_vec(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    let len = end - start
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(data[start..end])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Appends `data` zero-padded or truncated to `exact_len` bytes into `out`.
+priv fn push_fixed_bytes(mut out: std.bytes.Bytes, data: [u8], exact_len: u64) {
+    let n = if data.len() < exact_len { data.len() } else { exact_len }
+    if n > 0 {
+        out.push_bytes(data[0..n])
+    }
+    for _ in n..exact_len {
+        out.push_byte(0)
+    }
+}

@@ -1,0 +1,95 @@
+namespace codec_rfx
+
+/// Decodes one RemoteFX tile into `out_rgba` (`>= TILE_RGBA_SIZE` bytes) reusing `scratch`
+/// with zero heap allocations on steady state.
+pub fn decode_tile_into(
+    mode: u8,
+    q_y: Quant,
+    q_cb: Quant,
+    q_cr: Quant,
+    y_data: [u8],
+    cb_data: [u8],
+    cr_data: [u8],
+    mut out_rgba: [u8],
+    mut scratch: TileScratch,
+) fails { Error }
+    requires out_rgba.len() >= TILE_RGBA_SIZE
+{
+    if !q_y.is_valid() || !q_cb.is_valid() || !q_cr.is_valid() {
+        fail .InvalidQuantValues
+    }
+    let y_buf = scratch.y.slice_mut(0, TILE_PIXELS)
+    rlgr_decode(mode, y_data, mut y_buf)?
+    differential_decode(mut y_buf[OFFSET_LL3..TILE_PIXELS])
+    dequantize(mut y_buf, q_y)?
+    inverse_dwt(mut y_buf, mut scratch.tmp.slice_mut(0, TILE_PIXELS))
+
+    let cb_buf = scratch.cb.slice_mut(0, TILE_PIXELS)
+    rlgr_decode(mode, cb_data, mut cb_buf)?
+    differential_decode(mut cb_buf[OFFSET_LL3..TILE_PIXELS])
+    dequantize(mut cb_buf, q_cb)?
+    inverse_dwt(mut cb_buf, mut scratch.tmp.slice_mut(0, TILE_PIXELS))
+
+    let cr_buf = scratch.cr.slice_mut(0, TILE_PIXELS)
+    rlgr_decode(mode, cr_data, mut cr_buf)?
+    differential_decode(mut cr_buf[OFFSET_LL3..TILE_PIXELS])
+    dequantize(mut cr_buf, q_cr)?
+    inverse_dwt(mut cr_buf, mut scratch.tmp.slice_mut(0, TILE_PIXELS))
+
+    ycbcr_to_rgba(scratch.y, scratch.cb, scratch.cr, mut out_rgba)
+}
+
+/// Decodes one `TileData` reusing `scratch`, returning a newly allocated `TILE_RGBA_SIZE`-byte RGBA buffer.
+pub fn decode_tile(tile: TileData, mut scratch: TileScratch) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
+    decode_tile_into(
+        tile.mode,
+        tile.q_y,
+        tile.q_cb,
+        tile.q_cr,
+        tile.y,
+        tile.cb,
+        tile.cr,
+        mut out.slice_mut(0, TILE_RGBA_SIZE),
+        mut scratch,
+    )?
+    out
+}
+
+/// Decodes all parsed `jobs` referencing byte ranges in `data` into `frame.tiles`, reusing
+/// existing tile buffers in `frame.tiles` whenever capacity permits.
+priv fn decode_tiles_into(data: [u8], jobs: [TileJob], mut ctx: Context, mut frame: Frame) fails { Error } {
+    let n = jobs.len()
+    while frame.tiles.len() < n {
+        frame.tiles.push(Tile.new(0, 0))
+    }
+    if frame.tiles.len() > n {
+        frame.tiles.truncate(n)
+    }
+    for i in 0..n {
+        let j = jobs[i]
+        let y_start = j.y_off.to_u64()
+        let y_end = y_start + j.y_len.to_u64()
+        let cb_start = j.cb_off.to_u64()
+        let cb_end = cb_start + j.cb_len.to_u64()
+        let cr_start = j.cr_off.to_u64()
+        let cr_end = cr_start + j.cr_len.to_u64()
+        if frame.tiles[i].rgba.len() < TILE_RGBA_SIZE {
+            frame.tiles[i].rgba = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
+        }
+        frame.tiles[i].x = j.tx
+        frame.tiles[i].y = j.ty
+        let out_slice = frame.tiles[i].rgba.slice_mut(0, TILE_RGBA_SIZE)
+        decode_tile_into(
+            j.mode,
+            j.q_y,
+            j.q_cb,
+            j.q_cr,
+            data[y_start..y_end],
+            data[cb_start..cb_end],
+            data[cr_start..cr_end],
+            mut out_slice,
+            mut ctx.scratch,
+        )?
+    }
+}

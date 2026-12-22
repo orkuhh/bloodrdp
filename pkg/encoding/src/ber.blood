@@ -1,0 +1,176 @@
+namespace encoding
+
+priv fn ber_pc(pc: bool) -> u8 {
+    if pc { PC_CONSTRUCT } else { PC_PRIMITIVE }
+}
+
+priv fn expected_universal_byte(tag: u8, pc: bool) -> u8 {
+    (CLASS_UNIVERSAL | ber_pc(pc)) | (TAG_MASK & tag)
+}
+
+/// Reads a constructed application-class BER long-form tag byte pair (`0x7F`, `tag`).
+pub fn ber_read_application_tag(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    let .Some(identifier) = r.u8() else { fail .UnexpectedEof }
+    let expected = (CLASS_APPLICATION | PC_CONSTRUCT) | TAG_MASK
+    if identifier != expected {
+        fail .InvalidApplicationTag { got: identifier }
+    }
+    let .Some(tag) = r.u8() else { fail .UnexpectedEof }
+    tag
+}
+
+/// Reads a BER definite length (short form or 1/2-byte long form).
+pub fn ber_read_length(mut r: std.bytes.Reader) -> u16 fails { Error } {
+    let .Some(first) = r.u8() else { fail .UnexpectedEof }
+    if (first & 0x80) == 0 {
+        return first.to_u16()
+    }
+    let size = first & 0x7F
+    if size == 1 {
+        let .Some(b) = r.u8() else { fail .UnexpectedEof }
+        b.to_u16()
+    } else if size == 2 {
+        let .Some(v) = r.u16_be() else { fail .UnexpectedEof }
+        v
+    } else {
+        fail .UnsupportedBerLength { size }
+    }
+}
+
+/// Reads one byte and reports whether it matches the given universal BER tag and P/C flag.
+pub fn ber_read_universal_tag(tag: u8, pc: bool, mut r: std.bytes.Reader) -> bool fails { Error } {
+    let .Some(bb) = r.u8() else { fail .UnexpectedEof }
+    bb == expected_universal_byte(tag, pc)
+}
+
+/// Reads a single-byte BER enumerated value.
+pub fn ber_read_enumerated(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    let .Some(bb) = r.u8() else { fail .UnexpectedEof }
+    let exp = expected_universal_byte(TAG_ENUMERATED, false)
+    if bb != exp {
+        fail .InvalidBerTag { expected: exp, got: bb }
+    }
+    let length = ber_read_length(mut r)?
+    if length != 1 {
+        fail .UnexpectedEnumeratedLength { length }
+    }
+    let .Some(val) = r.u8() else { fail .UnexpectedEof }
+    val
+}
+
+/// Reads a signed two's-complement BER/DER integer (1..=8 bytes).
+pub fn ber_read_integer(mut r: std.bytes.Reader) -> i64 fails { Error } {
+    let .Some(bb) = r.u8() else { fail .UnexpectedEof }
+    let exp = expected_universal_byte(TAG_INTEGER, false)
+    if bb != exp {
+        fail .InvalidBerTag { expected: exp, got: bb }
+    }
+    let size = ber_read_length(mut r)?
+    if size == 0 || size > 8 {
+        fail .InvalidIntegerSize { size }
+    }
+    let .Some(raw) = r.take(size.to_u64()) else { fail .UnexpectedEof }
+    let acc: u64 = if (raw[0] & 0x80) != 0 { std.u64.MAX } else { 0 }
+    for b in raw {
+        acc = (acc << 8) | b.to_u64()
+    }
+    acc.to_i64()
+}
+
+/// Reads an unsigned 16-bit big-endian integer encoded as a 2-byte BER integer.
+pub fn ber_read_integer16(mut r: std.bytes.Reader) -> u16 fails { Error } {
+    let .Some(bb) = r.u8() else { fail .UnexpectedEof }
+    let exp = expected_universal_byte(TAG_INTEGER, false)
+    if bb != exp {
+        fail .InvalidBerTag { expected: exp, got: bb }
+    }
+    let size = ber_read_length(mut r)?
+    if size != 2 {
+        fail .ExpectedInteger16 { size }
+    }
+    let .Some(num) = r.u16_be() else { fail .UnexpectedEof }
+    num
+}
+
+/// Writes a BER/DER definite length (0..=0xFFFF) into `out`.
+pub fn ber_write_length_into(size: u64, mut out: std.bytes.Bytes) fails { Error } {
+    if size > 0xFFFF {
+        fail .LengthOverflow { value: size }
+    }
+    if size > 0xFF {
+        out.push_byte(0x82)
+        out.push_u16_be(size.to_u16())
+    } else if size > 0x7F {
+        out.push_byte(0x81)
+        out.push_byte(size.to_u8())
+    } else {
+        out.push_byte(size.to_u8())
+    }
+}
+
+/// Writes a BER/DER boolean (`0xFF` for true, `0x00` for false) into `out`.
+pub fn ber_write_boolean_into(b: bool, mut out: std.bytes.Bytes) {
+    out.push_byte(TAG_BOOLEAN)
+    out.push_byte(0x01)
+    out.push_byte(if b { 0xFF } else { 0x00 })
+}
+
+/// Writes a minimal signed two's-complement BER/DER integer into `out`.
+pub fn ber_write_integer_into(n: i64, mut out: std.bytes.Bytes) {
+    let raw = n.to_u64()
+    let buf: [u8; 8] = [
+        (raw >> 56).to_u8(),
+        (raw >> 48).to_u8(),
+        (raw >> 40).to_u8(),
+        (raw >> 32).to_u8(),
+        (raw >> 24).to_u8(),
+        (raw >> 16).to_u8(),
+        (raw >> 8).to_u8(),
+        raw.to_u8(),
+    ]
+    let start: u64 = 0
+    while start < 7 {
+        if (buf[start] == 0x00 && (buf[start + 1] & 0x80) == 0) ||
+            (buf[start] == 0xFF && (buf[start + 1] & 0x80) != 0) {
+            start += 1
+        } else {
+            break
+        }
+    }
+    let enc_len = 8 - start
+    out.push_byte(TAG_INTEGER)
+    out.push_byte(enc_len.to_u8())
+    out.push_bytes(buf[start..8])
+}
+
+/// Writes a fixed 2-byte big-endian BER integer into `out`.
+pub fn ber_write_integer16_into(n: u16, mut out: std.bytes.Bytes) {
+    out.push_byte(TAG_INTEGER)
+    out.push_byte(0x02)
+    out.push_u16_be(n)
+}
+
+/// Writes a BER/DER octet string wrapping `data` into `out`.
+pub fn ber_write_octet_string_into(data: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    out.push_byte(TAG_OCTET_STRING)
+    ber_write_length_into(data.len(), mut out)?
+    out.push_bytes(data)
+}
+
+/// Writes a BER/DER constructed sequence wrapping `data` into `out`.
+pub fn ber_write_sequence_into(data: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    out.push_byte((CLASS_UNIVERSAL | PC_CONSTRUCT) | TAG_SEQUENCE)
+    ber_write_length_into(data.len(), mut out)?
+    out.push_bytes(data)
+}
+
+/// Writes a BER application tag and content length into `out`.
+pub fn ber_write_application_tag_into(tag: u8, size: u64, mut out: std.bytes.Bytes) fails { Error } {
+    if tag > 30 {
+        out.push_byte(0x7F)
+        out.push_byte(tag)
+    } else {
+        out.push_byte(tag)
+    }
+    ber_write_length_into(size, mut out)?
+}

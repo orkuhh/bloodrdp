@@ -1,0 +1,694 @@
+namespace codec_rfx
+
+// Reference RLGR decoder (ported from codec/rfx/rlgr_ref_test.go).
+@derive(Copy)
+priv struct RefBitReader {
+    priv pos: u64
+    priv end: u64
+}
+
+priv fn ref_peek(r: RefBitReader, data: [u8]) -> u32 {
+    let i = r.pos >> 3
+    let sh = r.pos & 7
+    if i + 5 <= data.len() {
+        let v: u64 = (data[i].to_u64() << 32)
+            | (data[i + 1].to_u64() << 24)
+            | (data[i + 2].to_u64() << 16)
+            | (data[i + 3].to_u64() << 8)
+            | data[i + 4].to_u64()
+        return (v >> (8 - sh)).to_u32()
+    }
+    let v: u64 = 0
+    for j in 0..5u64 {
+        v <<= 8
+        if i + j < data.len() {
+            v |= data[i + j].to_u64()
+        }
+    }
+    (v >> (8 - sh)).to_u32()
+}
+
+priv fn ref_left(r: RefBitReader) -> u64 {
+    r.end - r.pos
+}
+
+priv fn ref_read(mut r: RefBitReader, data: [u8], n: u64) -> u32 {
+    if n == 0 {
+        return 0
+    }
+    let v = ref_peek(r, data) >> (32 - n).to_u32()
+    r.pos += n
+    v
+}
+
+priv fn ref_run(mut r: RefBitReader, data: [u8], bit: u32) -> u64 {
+    let total: u64 = 0
+    while ref_left(r) > 0 {
+        let w = ref_peek(r, data)
+        if bit != 0 {
+            w = ~w
+        }
+        let c = w.leading_zeros().to_u64()
+        let rem = ref_left(r)
+        if c > rem {
+            c = rem
+        }
+        total += c
+        r.pos += c
+        if c < 32 {
+            break
+        }
+    }
+    total
+}
+
+priv fn ref_unmap_sign(code: u32) -> i16 fails { Error } {
+    if code >= 0xFFFF {
+        fail .RlgrDecode
+    }
+    unmap_sign_i16(code)
+}
+
+priv fn rlgr_decode_ref(mode: u8, data: [u8], mut out: [i16]) fails { Error } {
+    if out.len() < TILE_PIXELS || data.len() == 0 {
+        fail .RlgrDecode
+    }
+    if mode != RLGR1 && mode != RLGR3 {
+        fail .NoEntropyMode
+    }
+    let r = RefBitReader { pos: 0, end: data.len() * 8 }
+    let k: u32 = 1
+    let kp: u32 = 1 << LS_GR
+    let kr: u32 = 1
+    let krp: u32 = 1 << LS_GR
+    let o: u64 = 0
+
+    while ref_left(r) > 0 && o < TILE_PIXELS {
+        if k != 0 {
+            let vk = ref_run(mut r, data, 0)
+            if ref_left(r) < 1 { break }
+            r.pos += 1
+            let run: u64 = 0
+            while vk > 0 && kp < KP_MAX {
+                run += 1u64 << k
+                kp += UP_GR
+                if kp > KP_MAX { kp = KP_MAX }
+                k = kp >> LS_GR
+                vk -= 1
+            }
+            if vk > 0 {
+                if vk > TILE_PIXELS { vk = TILE_PIXELS }
+                run += vk << k
+            }
+            if ref_left(r) < k.to_u64() { break }
+            run += ref_read(mut r, data, k.to_u64()).to_u64()
+            if ref_left(r) < 1 { break }
+            let sign = ref_read(mut r, data, 1)
+            let gvk = ref_run(mut r, data, 1)
+            if ref_left(r) < 1 { break }
+            r.pos += 1
+            if ref_left(r) < kr.to_u64() { break }
+            let rem = ref_read(mut r, data, kr.to_u64())
+            if gvk > 0xFFFF { gvk = 0xFFFF }
+            let code = (gvk.to_u32() << kr) | rem
+            if gvk == 0 {
+                if krp > 2 { krp -= 2 } else { krp = 0 }
+            } else if gvk != 1 {
+                krp += gvk.to_u32()
+                if krp > KP_MAX { krp = KP_MAX }
+            }
+            kr = krp >> LS_GR
+            if kp > DN_GR { kp -= DN_GR } else { kp = 0 }
+            k = kp >> LS_GR
+            if code + 1 > 0x7FFF { fail .RlgrDecode }
+            let mag: i16 = (code + 1).to_i16()
+            if sign != 0 { mag = 0i16.wrapping_sub(mag) }
+            if run > TILE_PIXELS - o { run = TILE_PIXELS - o }
+            for z in o..o + run {
+                out[z] = 0
+            }
+            o += run
+            if o < TILE_PIXELS {
+                out[o] = mag
+                o += 1
+            }
+            continue
+        }
+
+        let gvk = ref_run(mut r, data, 1)
+        if ref_left(r) < 1 { break }
+        r.pos += 1
+        if ref_left(r) < kr.to_u64() { break }
+        let rem = ref_read(mut r, data, kr.to_u64())
+        if gvk > 0xFFFF { gvk = 0xFFFF }
+        let code = (gvk.to_u32() << kr) | rem
+        if gvk == 0 {
+            if krp > 2 { krp -= 2 } else { krp = 0 }
+        } else if gvk != 1 {
+            krp += gvk.to_u32()
+            if krp > KP_MAX { krp = KP_MAX }
+        }
+        kr = krp >> LS_GR
+
+        if mode == RLGR3 {
+            let nb = bit_len_u32(code)
+            if ref_left(r) < nb { break }
+            let v1 = ref_read(mut r, data, nb)
+            if v1 > code { fail .RlgrDecode }
+            let v2 = code - v1
+            if v1 != 0 && v2 != 0 {
+                if kp > 2 * DQ_GR { kp -= 2 * DQ_GR } else { kp = 0 }
+            } else if v1 == 0 && v2 == 0 {
+                kp += 2 * UQ_GR
+                if kp > KP_MAX { kp = KP_MAX }
+            }
+            k = kp >> LS_GR
+            let m1 = ref_unmap_sign(v1)?
+            let m2 = ref_unmap_sign(v2)?
+            if o < TILE_PIXELS {
+                out[o] = m1
+                o += 1
+            }
+            if o < TILE_PIXELS {
+                out[o] = m2
+                o += 1
+            }
+            continue
+        }
+
+        if code == 0 {
+            kp += UQ_GR
+            if kp > KP_MAX { kp = KP_MAX }
+        } else if kp > DQ_GR {
+            kp -= DQ_GR
+        } else {
+            kp = 0
+        }
+        k = kp >> LS_GR
+        out[o] = ref_unmap_sign(code)?
+        o += 1
+    }
+    for z in o..TILE_PIXELS {
+        out[z] = 0
+    }
+}
+
+priv fn clamp8_ref(v: i32) -> u8 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() }
+}
+
+@overflow(wrap)
+priv fn ycbcr_to_rgba_ref(y: [i16], cb: [i16], cr: [i16], mut out: [u8]) {
+    let half: i32 = 1 << 20
+    for i in 0..TILE_PIXELS {
+        let yv: i32 = ((y[i].to_i32() + 4096) << 16)
+        let cbv: i32 = cb[i].to_i32()
+        let crv: i32 = cr[i].to_i32()
+        let base = i * 4
+        out[base] = clamp8_ref((yv + crv * 91916 + half) >> 21)
+        out[base + 1] = clamp8_ref((yv - cbv * 22527 - crv * 46819 + half) >> 21)
+        out[base + 2] = clamp8_ref((yv + cbv * 115992 + half) >> 21)
+        out[base + 3] = 255
+    }
+}
+
+priv fn make_i16_vec(n: u64, init: i16) -> Vec<i16> {
+    let v = Vec.with_capacity<i16>(n)
+    for _ in 0..n { v.push(init) }
+    v
+}
+
+priv fn assert_slice_i16_eq(a: [i16], b: [i16]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i] == b[i]
+    }
+}
+
+priv fn assert_slice_u8_eq(a: [u8], b: [u8]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i] == b[i]
+    }
+}
+
+test "SIMD kernels match scalar references bit-exactly" {
+    let extremes: [i16; 12] = [-32768, -32767, -16384, -4096, -1, 0, 1, 4095, 4096, 16384, 32766, 32767]
+
+    // 1. ycbcr_to_rgba_simd vs ycbcr_to_rgba_scalar
+    let rng1: u64 = 401
+    let y = make_i16_vec(TILE_PIXELS, 0)
+    let cb = make_i16_vec(TILE_PIXELS, 0)
+    let cr = make_i16_vec(TILE_PIXELS, 0)
+    let got_px = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
+    let want_px = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
+    for iter in 0..60u64 {
+        for i in 0..TILE_PIXELS {
+            if iter < 15 {
+                y[i] = extremes[test_rng_u64(mut rng1, 12)]
+                cb[i] = extremes[test_rng_u64(mut rng1, 12)]
+                cr[i] = extremes[test_rng_u64(mut rng1, 12)]
+            } else if iter < 35 {
+                y[i] = test_rng_i16(mut rng1)
+                cb[i] = test_rng_i16(mut rng1)
+                cr[i] = test_rng_i16(mut rng1)
+            } else {
+                y[i] = (test_rng_u64(mut rng1, 12000).to_i32() - 6000).to_i16()
+                cb[i] = (test_rng_u64(mut rng1, 12000).to_i32() - 6000).to_i16()
+                cr[i] = (test_rng_u64(mut rng1, 12000).to_i32() - 6000).to_i16()
+            }
+        }
+        ycbcr_to_rgba_simd(y, cb, cr, mut got_px.slice_mut(0, TILE_RGBA_SIZE))
+        ycbcr_to_rgba_scalar(y, cb, cr, mut want_px.slice_mut(0, TILE_RGBA_SIZE))
+        assert_slice_u8_eq(got_px, want_px)
+    }
+
+    // 2. shl_i16_simd vs shl_i16_scalar (guards + n in {64, 256, 1024} + sh in 0..=16)
+    let small = make_i16_vec(63, 0)
+    let small_want = make_i16_vec(63, 0)
+    for i in 0..63u64 {
+        small[i] = (i + 1).to_i16()
+        small_want[i] = (i + 1).to_i16()
+    }
+    shl_i16_simd(mut small.slice_mut(0, 63), 0, 3)
+    shl_i16_simd(mut small.slice_mut(0, 63), 63, 3)
+    assert_slice_i16_eq(small, small_want)
+
+    let rng2: u64 = 402
+    let ns: [u64; 3] = [64, 256, 1024]
+    for ni in 0..3u64 {
+        let n = ns[ni]
+        let got_s = make_i16_vec(n, 0)
+        let want_s = make_i16_vec(n, 0)
+        for sh in 0..=16u64 {
+            for i in 0..n {
+                let v = if i < 12 { extremes[i] } else { test_rng_i16(mut rng2) }
+                got_s[i] = v
+                want_s[i] = v
+            }
+            shl_i16_simd(mut got_s.slice_mut(0, n), n, sh)
+            shl_i16_scalar(mut want_s.slice_mut(0, n), n, sh)
+            assert_slice_i16_eq(got_s, want_s)
+        }
+    }
+
+    // 3. idwt_vertical_simd vs idwt_vertical_scalar (guards + sw in {8, 16, 32})
+    let dummy = make_i16_vec(64, 0)
+    let dummy_want = make_i16_vec(64, 0)
+    for i in 0..64u64 {
+        let v = (i.to_i32() - 32).to_i16()
+        dummy[i] = v
+        dummy_want[i] = v
+    }
+    let bad_sws: [u64; 4] = [0, 7, 15, 33]
+    for bi in 0..4u64 {
+        idwt_vertical_simd(dummy_want, dummy_want, mut dummy.slice_mut(0, 64), bad_sws[bi])
+        assert_slice_i16_eq(dummy, dummy_want)
+        idwt_horiz_rows_simd(dummy_want, dummy_want, mut dummy.slice_mut(0, 64), bad_sws[bi])
+        assert_slice_i16_eq(dummy, dummy_want)
+    }
+
+    let rng3: u64 = 403
+    let sws: [u64; 3] = [8, 16, 32]
+    for si in 0..3u64 {
+        let sw = sws[si]
+        let tw = sw * 2
+        let half = sw * tw
+        let tot = tw * tw
+        let l_dst = make_i16_vec(half, 0)
+        let h_dst = make_i16_vec(half, 0)
+        let got_v = make_i16_vec(tot, 0)
+        let want_v = make_i16_vec(tot, 0)
+        for iter in 0..50u64 {
+            for i in 0..half {
+                if iter < 15 {
+                    l_dst[i] = extremes[test_rng_u64(mut rng3, 12)]
+                    h_dst[i] = extremes[test_rng_u64(mut rng3, 12)]
+                } else {
+                    l_dst[i] = test_rng_i16(mut rng3)
+                    h_dst[i] = test_rng_i16(mut rng3)
+                }
+            }
+            idwt_vertical_simd(l_dst, h_dst, mut got_v.slice_mut(0, tot), sw)
+            idwt_vertical_scalar(l_dst, h_dst, mut want_v.slice_mut(0, tot), sw)
+            assert_slice_i16_eq(got_v, want_v)
+        }
+    }
+
+    // 4. idwt_horiz_rows_simd vs idwt_horiz_rows_scalar (sw in {8, 16, 32})
+    let rng4: u64 = 404
+    for si in 0..3u64 {
+        let sw = sws[si]
+        let tw = sw * 2
+        let n2 = sw * sw
+        let half = sw * tw
+        let low = make_i16_vec(n2, 0)
+        let high = make_i16_vec(n2, 0)
+        let got_h = make_i16_vec(half, 0)
+        let want_h = make_i16_vec(half, 0)
+        for iter in 0..50u64 {
+            for i in 0..n2 {
+                if iter < 15 {
+                    low[i] = extremes[test_rng_u64(mut rng4, 12)]
+                    high[i] = extremes[test_rng_u64(mut rng4, 12)]
+                } else {
+                    low[i] = test_rng_i16(mut rng4)
+                    high[i] = test_rng_i16(mut rng4)
+                }
+            }
+            idwt_horiz_rows_simd(low, high, mut got_h.slice_mut(0, half), sw)
+            idwt_horiz_rows_scalar(low, high, mut want_h.slice_mut(0, half), sw)
+            assert_slice_i16_eq(got_h, want_h)
+        }
+    }
+}
+
+test "ycbcr_to_rgba matches reference" {
+    let rng: u64 = 1
+    let y = make_i16_vec(TILE_PIXELS, 0)
+    let cb = make_i16_vec(TILE_PIXELS, 0)
+    let cr = make_i16_vec(TILE_PIXELS, 0)
+    let a = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
+    let b = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
+    for iter in 0..50u64 {
+        for j in 0..TILE_PIXELS {
+            let yv = test_rng_i16(mut rng)
+            let cbv = test_rng_i16(mut rng)
+            let crv = test_rng_i16(mut rng)
+            if iter % 2 == 0 {
+                y[j] = yv >> 3
+                cb[j] = cbv >> 3
+                cr[j] = crv >> 3
+            } else {
+                y[j] = yv
+                cb[j] = cbv
+                cr[j] = crv
+            }
+        }
+        ycbcr_to_rgba_ref(y, cb, cr, mut a.slice_mut(0, TILE_RGBA_SIZE))
+        ycbcr_to_rgba(y, cb, cr, mut b.slice_mut(0, TILE_RGBA_SIZE))
+        assert_slice_u8_eq(a, b)
+    }
+}
+
+test "rlgr3 code FFFF parity" {
+    let inp = make_i16_vec(TILE_PIXELS, 0)
+    inp[0] = 1
+    inp[1] = 1
+    inp[2] = 16
+    inp[3] = 1
+    inp[4] = 1024
+    inp[5] = -1
+    inp[6] = 32767
+    for i in 7..71u64 {
+        inp[i] = 1
+    }
+    let enc = rlgr_encode_test(RLGR3, inp)
+    let got = make_i16_vec(TILE_PIXELS, 0)
+    let want = make_i16_vec(TILE_PIXELS, 0)
+    rlgr_decode(RLGR3, enc, mut got.slice_mut(0, TILE_PIXELS))?
+    rlgr_decode_ref(RLGR3, enc, mut want.slice_mut(0, TILE_PIXELS))?
+    assert_slice_i16_eq(got, want)
+    assert got[5] == -1
+    assert got[6] == 32767
+
+    // code=0xFFFF with v1=0 (so v2=0xFFFF): both reject with .RlgrDecode.
+    let bad = std.bytes.Bytes.new()
+    let acc: u64 = 0
+    let nacc: u64 = 0
+    bit_put(mut bad, mut acc, mut nacc, 5, 0b10000)
+    bit_put_rep(mut bad, mut acc, mut nacc, 34, 1)
+    bit_put(mut bad, mut acc, mut nacc, 1, 0)
+    bit_put(mut bad, mut acc, mut nacc, 6, 2)
+    bit_put_rep(mut bad, mut acc, mut nacc, 64, 1)
+    bit_put(mut bad, mut acc, mut nacc, 1, 0)
+    bit_put(mut bad, mut acc, mut nacc, 5, 2)
+    bit_put(mut bad, mut acc, mut nacc, 12, 2)
+    bit_put_rep(mut bad, mut acc, mut nacc, 63, 1)
+    bit_put(mut bad, mut acc, mut nacc, 1, 0)
+    bit_put(mut bad, mut acc, mut nacc, 10, 1023)
+    bit_put(mut bad, mut acc, mut nacc, 16, 0)
+    for _ in 0..16u64 {
+        bit_put(mut bad, mut acc, mut nacc, 8, 0)
+    }
+    if nacc > 0 {
+        bad.push_byte((acc << (8 - nacc)).to_u8())
+    }
+    let bad_vec = std.bytes.Bytes.into_vec(move bad)
+    let rg = try rlgr_decode(RLGR3, bad_vec, mut got.slice_mut(0, TILE_PIXELS))
+    let rw = try rlgr_decode_ref(RLGR3, bad_vec, mut want.slice_mut(0, TILE_PIXELS))
+    match rg {
+        .Err(e) => assert e == .RlgrDecode,
+        .Ok(_) => assert false,
+    }
+    match rw {
+        .Err(e) => assert e == .RlgrDecode,
+        .Ok(_) => assert false,
+    }
+}
+
+@derive(Eq, Show)
+priv enum RlgrOutcome {
+    Ok { coeffs: Vec<i16> }
+    Err(Error)
+}
+
+test "rlgr_decode matches rlgr_decode_ref on seeded corpus" {
+    let rng: u64 = 3
+    let a = make_i16_vec(TILE_PIXELS, 0)
+    let b = make_i16_vec(TILE_PIXELS, 0)
+    let c = make_i16_vec(TILE_PIXELS, 0)
+    let modes: [u8; 2] = [RLGR1, RLGR3]
+
+    for it in 0..600u64 {
+        let data: Vec<u8> = if it % 3 == 0 {
+            let len = 1 + test_rng_u64(mut rng, 64)
+            let buf = std.bytes.Bytes.with_capacity(len)
+            for _ in 0..len { buf.push_byte(test_rng_u64(mut rng, 256).to_u8()) }
+            std.bytes.Bytes.into_vec(move buf)
+        } else if it % 3 == 1 {
+            for i in 0..TILE_PIXELS {
+                if test_rng_u64(mut rng, 4) == 0 {
+                    c[i] = (test_rng_u64(mut rng, 2001).to_i32() - 1000).to_i16()
+                } else {
+                    c[i] = 0
+                }
+            }
+            let enc_mode: u8 = if it % 2 == 0 { RLGR3 } else { RLGR1 }
+            let enc = rlgr_encode_test(enc_mode, c)
+            if it % 5 == 0 && enc.len() > 0 {
+                let cut = 1 + test_rng_u64(mut rng, enc.len())
+                let buf = std.bytes.Bytes.with_capacity(cut)
+                buf.push_bytes(enc.view_of()[0..cut])
+                std.bytes.Bytes.into_vec(move buf)
+            } else {
+                enc
+            }
+        } else {
+            let len = 1 + test_rng_u64(mut rng, 1024)
+            let buf = std.bytes.Bytes.with_capacity(len)
+            for _ in 0..len {
+                if test_rng_u64(mut rng, 5) == 0 {
+                    buf.push_byte(0xFF)
+                } else {
+                    buf.push_byte(test_rng_u64(mut rng, 4).to_u8())
+                }
+            }
+            std.bytes.Bytes.into_vec(move buf)
+        }
+
+        for mi in 0..2u64 {
+            let mode = modes[mi]
+            let r1 = try rlgr_decode_ref(mode, data, mut a.slice_mut(0, TILE_PIXELS))
+            let r2 = try rlgr_decode(mode, data, mut b.slice_mut(0, TILE_PIXELS))
+            assert r1.is_ok() == r2.is_ok()
+            if r1.is_ok() {
+                assert_slice_i16_eq(a, b)
+            } else {
+                match (r1, r2) {
+                    (.Err(e1), .Err(e2)) => assert e1 == e2,
+                    _ => assert false,
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy, Show)
+priv struct SimdSeed {
+    priv seed: u64
+    priv sw_idx: u64
+    priv shift: u64
+}
+
+@derive(Copy, Show)
+priv struct RlgrInput {
+    priv mode: u8
+    priv data_seed: u64
+    priv data_len: u64
+}
+
+test "verify.compare SIMD kernels and RLGR against scalar references" {
+    verify.compare(
+        verify.TrialOptions { seed: 501, trials: 40, name: "rfx_ycbcr_simd_vs_scalar" },
+        { mut t => SimdSeed { seed: t.draw<u64>(), sw_idx: 0, shift: 0 } },
+        { s =>
+            let rng = s.seed
+            let y = make_i16_vec(TILE_PIXELS, 0)
+            let cb = make_i16_vec(TILE_PIXELS, 0)
+            let cr = make_i16_vec(TILE_PIXELS, 0)
+            for i in 0..TILE_PIXELS {
+                y[i] = test_rng_i16(mut rng)
+                cb[i] = test_rng_i16(mut rng)
+                cr[i] = test_rng_i16(mut rng)
+            }
+            let out = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
+            ycbcr_to_rgba_simd(y, cb, cr, mut out.slice_mut(0, TILE_RGBA_SIZE))
+            out
+        },
+        { s =>
+            let rng = s.seed
+            let y = make_i16_vec(TILE_PIXELS, 0)
+            let cb = make_i16_vec(TILE_PIXELS, 0)
+            let cr = make_i16_vec(TILE_PIXELS, 0)
+            for i in 0..TILE_PIXELS {
+                y[i] = test_rng_i16(mut rng)
+                cb[i] = test_rng_i16(mut rng)
+                cr[i] = test_rng_i16(mut rng)
+            }
+            let out = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
+            ycbcr_to_rgba_scalar(y, cb, cr, mut out.slice_mut(0, TILE_RGBA_SIZE))
+            out
+        },
+    )
+
+    verify.compare(
+        verify.TrialOptions { seed: 502, trials: 40, name: "rfx_shl_simd_vs_scalar" },
+        { mut t => SimdSeed { seed: t.draw<u64>(), sw_idx: t.draw<u64>() % 3, shift: t.draw<u64>() % 17 } },
+        { s =>
+            let ns: [u64; 3] = [64, 256, 1024]
+            let n = ns[s.sw_idx]
+            let rng = s.seed
+            let buf = make_i16_vec(n, 0)
+            for i in 0..n { buf[i] = test_rng_i16(mut rng) }
+            shl_i16_simd(mut buf.slice_mut(0, n), n, s.shift)
+            buf
+        },
+        { s =>
+            let ns: [u64; 3] = [64, 256, 1024]
+            let n = ns[s.sw_idx]
+            let rng = s.seed
+            let buf = make_i16_vec(n, 0)
+            for i in 0..n { buf[i] = test_rng_i16(mut rng) }
+            shl_i16_scalar(mut buf.slice_mut(0, n), n, s.shift)
+            buf
+        },
+    )
+
+    verify.compare(
+        verify.TrialOptions { seed: 503, trials: 40, name: "rfx_idwt_vert_simd_vs_scalar" },
+        { mut t => SimdSeed { seed: t.draw<u64>(), sw_idx: t.draw<u64>() % 3, shift: 0 } },
+        { s =>
+            let sws: [u64; 3] = [8, 16, 32]
+            let sw = sws[s.sw_idx]
+            let half = sw * (sw * 2)
+            let tot = half * 2
+            let rng = s.seed
+            let l = make_i16_vec(half, 0)
+            let h = make_i16_vec(half, 0)
+            for i in 0..half {
+                l[i] = test_rng_i16(mut rng)
+                h[i] = test_rng_i16(mut rng)
+            }
+            let out = make_i16_vec(tot, 0)
+            idwt_vertical_simd(l, h, mut out.slice_mut(0, tot), sw)
+            out
+        },
+        { s =>
+            let sws: [u64; 3] = [8, 16, 32]
+            let sw = sws[s.sw_idx]
+            let half = sw * (sw * 2)
+            let tot = half * 2
+            let rng = s.seed
+            let l = make_i16_vec(half, 0)
+            let h = make_i16_vec(half, 0)
+            for i in 0..half {
+                l[i] = test_rng_i16(mut rng)
+                h[i] = test_rng_i16(mut rng)
+            }
+            let out = make_i16_vec(tot, 0)
+            idwt_vertical_scalar(l, h, mut out.slice_mut(0, tot), sw)
+            out
+        },
+    )
+
+    verify.compare(
+        verify.TrialOptions { seed: 504, trials: 40, name: "rfx_idwt_horiz_simd_vs_scalar" },
+        { mut t => SimdSeed { seed: t.draw<u64>(), sw_idx: t.draw<u64>() % 3, shift: 0 } },
+        { s =>
+            let sws: [u64; 3] = [8, 16, 32]
+            let sw = sws[s.sw_idx]
+            let n2 = sw * sw
+            let half = sw * (sw * 2)
+            let rng = s.seed
+            let l = make_i16_vec(n2, 0)
+            let h = make_i16_vec(n2, 0)
+            for i in 0..n2 {
+                l[i] = test_rng_i16(mut rng)
+                h[i] = test_rng_i16(mut rng)
+            }
+            let out = make_i16_vec(half, 0)
+            idwt_horiz_rows_simd(l, h, mut out.slice_mut(0, half), sw)
+            out
+        },
+        { s =>
+            let sws: [u64; 3] = [8, 16, 32]
+            let sw = sws[s.sw_idx]
+            let n2 = sw * sw
+            let half = sw * (sw * 2)
+            let rng = s.seed
+            let l = make_i16_vec(n2, 0)
+            let h = make_i16_vec(n2, 0)
+            for i in 0..n2 {
+                l[i] = test_rng_i16(mut rng)
+                h[i] = test_rng_i16(mut rng)
+            }
+            let out = make_i16_vec(half, 0)
+            idwt_horiz_rows_scalar(l, h, mut out.slice_mut(0, half), sw)
+            out
+        },
+    )
+
+    verify.compare(
+        verify.TrialOptions { seed: 505, trials: 60, name: "rfx_rlgr_fast_vs_ref" },
+        { mut t =>
+            let mode: u8 = if (t.draw<u8>() & 1) == 0 { RLGR1 } else { RLGR3 }
+            let dlen = 1 + (t.draw<u64>() % 96)
+            RlgrInput { mode, data_seed: t.draw<u64>(), data_len: dlen }
+        },
+        { inp =>
+            let rng = inp.data_seed
+            let b = std.bytes.Bytes.with_capacity(inp.data_len)
+            for _ in 0..inp.data_len { b.push_byte(test_rng_u64(mut rng, 256).to_u8()) }
+            let out = make_i16_vec(TILE_PIXELS, 0)
+            try {
+                rlgr_decode(inp.mode, b, mut out.slice_mut(0, TILE_PIXELS))?
+                RlgrOutcome.Ok { coeffs: out }
+            } catch {
+                e => RlgrOutcome.Err(e),
+            }
+        },
+        { inp =>
+            let rng = inp.data_seed
+            let b = std.bytes.Bytes.with_capacity(inp.data_len)
+            for _ in 0..inp.data_len { b.push_byte(test_rng_u64(mut rng, 256).to_u8()) }
+            let out = make_i16_vec(TILE_PIXELS, 0)
+            try {
+                rlgr_decode_ref(inp.mode, b, mut out.slice_mut(0, TILE_PIXELS))?
+                RlgrOutcome.Ok { coeffs: out }
+            } catch {
+                e => RlgrOutcome.Err(e),
+            }
+        },
+    )
+}

@@ -1,0 +1,185 @@
+namespace mcs
+
+/// Decoded MCS Connect Response PDU (T.125).
+@derive(Eq, Show)
+pub struct ConnectResponse {
+    pub result: u8
+    pub called_connect_id: i64
+    pub domain_parameters: DomainParameters
+    pub gcc: gcc.ConferenceCreateResponse
+}
+
+/// Encodes an MCS Connect Initial PDU wrapping GCC `user_data` into `out`.
+pub fn encode_connect_initial_into(user_data: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    let body = std.bytes.Bytes.with_capacity(96 + user_data.len())
+    let tmp = std.bytes.Bytes.with_capacity(48)
+
+    if (try encoding.ber_write_octet_string_into([0x01], mut body)) is .Err(e) {
+        fail .Encoding(e)
+    }
+    if (try encoding.ber_write_octet_string_into([0x01], mut body)) is .Err(e) {
+        fail .Encoding(e)
+    }
+    encoding.ber_write_boolean_into(true, mut body)
+
+    DomainParameters.target_default().encode_into(mut tmp)
+    if (try encoding.ber_write_sequence_into(tmp.view_of(), mut body)) is .Err(e) {
+        fail .Encoding(e)
+    }
+    tmp.clear()
+    DomainParameters.minimum_default().encode_into(mut tmp)
+    if (try encoding.ber_write_sequence_into(tmp.view_of(), mut body)) is .Err(e) {
+        fail .Encoding(e)
+    }
+    tmp.clear()
+    DomainParameters.maximum_default().encode_into(mut tmp)
+    if (try encoding.ber_write_sequence_into(tmp.view_of(), mut body)) is .Err(e) {
+        fail .Encoding(e)
+    }
+
+    let gcc_buf = std.bytes.Bytes.with_capacity(24 + user_data.len())
+    if (try gcc.encode_conference_create_request_into(user_data, mut gcc_buf)) is .Err(e) {
+        fail .Gcc(e)
+    }
+    if (try encoding.ber_write_octet_string_into(gcc_buf.view_of(), mut body)) is .Err(e) {
+        fail .Encoding(e)
+    }
+
+    if (try encoding.ber_write_application_tag_into(CONNECT_INITIAL, body.len(), mut out)) is .Err(e) {
+        fail .Encoding(e)
+    }
+    out.push_bytes(body.view_of())
+}
+
+/// Encodes an MCS Connect Initial PDU wrapping GCC `user_data` into a new `Vec<u8>`.
+pub fn encode_connect_initial(user_data: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(112 + user_data.len())
+    encode_connect_initial_into(user_data, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes an MCS Connect Response PDU from `data`.
+pub fn decode_connect_response(data: [u8]) -> ConnectResponse fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    let app = match (try encoding.ber_read_application_tag(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    let _ = match (try encoding.ber_read_length(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    if app != CONNECT_RESPONSE {
+        fail .UnknownConnectApplication { application: app }
+    }
+
+    let result = match (try encoding.ber_read_enumerated(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    let called_connect_id = match (try encoding.ber_read_integer(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    let seq_ok = match (try encoding.ber_read_universal_tag(encoding.TAG_SEQUENCE, true, mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    if !seq_ok {
+        fail .Malformed { msg: "mcs: expected BER sequence for domain parameters" }
+    }
+    let _ = match (try encoding.ber_read_length(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    let domain_parameters = DomainParameters.decode(mut r)?
+
+    let oct_ok = match (try encoding.ber_read_universal_tag(encoding.TAG_OCTET_STRING, false, mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    if !oct_ok {
+        fail .Malformed { msg: "mcs: expected BER octet string for GCC response" }
+    }
+    let _ = match (try encoding.ber_read_length(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Encoding(e),
+    }
+    let gcc_resp = match (try gcc.decode_conference_create_response_reader(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .Gcc(e),
+    }
+
+    ConnectResponse {
+        result,
+        called_connect_id,
+        domain_parameters,
+        gcc: gcc_resp,
+    }
+}
+
+/// Sends an MCS Connect Initial PDU carrying `user_data`.
+pub fn Protocol.send_connect_initial(
+    mut p: Protocol,
+    user_data: [u8],
+) needs { wire.Transport } fails { Error } {
+    let req = encode_connect_initial(user_data)?
+    if (try p.x224.send(req)) is .Err(e) {
+        fail .X224(e)
+    }
+}
+
+/// Reads and validates an MCS Connect Response PDU directly from `wire.Transport`,
+/// returning the server GCC user data slice as an owned `Vec<u8>`.
+pub fn Protocol.receive_connect_response(
+    mut p: Protocol,
+) -> Vec<u8> needs { wire.Transport } fails { Error } {
+    let pkt = match (try p.x224.receive_bytes()) {
+        .Ok(v) => v,
+        .Err(e) => fail .X224(e),
+    }
+    let resp = decode_connect_response(pkt)?
+    if resp.result != RT_SUCCESSFUL {
+        fail .UnsuccessfulConnect { result: resp.result }
+    }
+    let off = resp.gcc.user_data_offset
+    let end = off + resp.gcc.user_data_len
+    copy_bytes_to_vec(pkt[off..end])
+}
+
+/// Reads and validates an MCS Connect Response PDU via `r`, returning the server GCC user data.
+pub fn Protocol.receive_connect_response_with_reader(
+    mut p: Protocol,
+    mut r: wire.ByteBufReader,
+) -> Vec<u8> needs { wire.Transport } fails { Error } {
+    let pkt = match (try p.x224.receive_bytes_with_reader(mut r)) {
+        .Ok(v) => v,
+        .Err(e) => fail .X224(e),
+    }
+    let resp = decode_connect_response(pkt)?
+    if resp.result != RT_SUCCESSFUL {
+        fail .UnsuccessfulConnect { result: resp.result }
+    }
+    let off = resp.gcc.user_data_offset
+    let end = off + resp.gcc.user_data_len
+    copy_bytes_to_vec(pkt[off..end])
+}
+
+/// Sends MCS Connect Initial and receives MCS Connect Response.
+pub fn Protocol.connect(
+    mut p: Protocol,
+    user_data: [u8],
+) -> Vec<u8> needs { wire.Transport } fails { Error } {
+    p.send_connect_initial(user_data)?
+    p.receive_connect_response()?
+}
+
+/// Sends MCS Connect Initial and receives MCS Connect Response via `r`.
+pub fn Protocol.connect_with_reader(
+    mut p: Protocol,
+    mut r: wire.ByteBufReader,
+    user_data: [u8],
+) -> Vec<u8> needs { wire.Transport } fails { Error } {
+    p.send_connect_initial(user_data)?
+    p.receive_connect_response_with_reader(mut r)?
+}
