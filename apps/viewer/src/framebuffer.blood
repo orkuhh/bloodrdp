@@ -382,7 +382,6 @@ priv fn apply_surface_commands(mut fb: Framebuffer, payload: [u8]) -> bool {
                     cw,
                     ch,
                 )
-                fb.frames_decoded += 1
                 fb.last_codec = "NSCodec"
                 changed = true
             }
@@ -399,7 +398,6 @@ priv fn apply_surface_commands(mut fb: Framebuffer, payload: [u8]) -> bool {
                     dest_bottom,
                     fb.rfx_frame,
                 ) {
-                    fb.frames_decoded += 1
                     fb.last_codec = "RemoteFX"
                     changed = true
                 }
@@ -435,11 +433,13 @@ priv fn apply_surface_commands(mut fb: Framebuffer, payload: [u8]) -> bool {
                     cw,
                     ch,
                 )
-                fb.frames_decoded += 1
                 fb.last_codec = "SurfaceRaw"
                 changed = true
             }
         }
+    }
+    if changed {
+        fb.frames_decoded += 1
     }
     changed
 }
