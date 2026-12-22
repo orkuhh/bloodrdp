@@ -23,5 +23,6 @@ Workspace {
         "pkg/licensing",
         "pkg/rdp",
         "examples/connect",
+        "apps/viewer",
     ]
 }

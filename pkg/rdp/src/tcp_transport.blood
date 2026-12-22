@@ -10,13 +10,22 @@ pub struct TcpConn {
     priv state: Shared<Mutex<TcpState>>
 }
 
+priv fn format_io_error(err: std.sys.IoError) -> str {
+    if err.path.is_empty() {
+        std.text.show(err)
+    } else {
+        "${std.text.show(err.kind)}: ${err.path}"
+    }
+}
+
 priv fn io_err_to_transport(err: std.sys.IoError) -> wire.TransportError {
+    let detail = format_io_error(err)
     match err.kind {
-        .TimedOut => wire.TransportError.timeout(err.path),
-        .BrokenPipe => wire.TransportError { kind: .BrokenPipe, msg: err.path.clone() },
+        .TimedOut => wire.TransportError.timeout(detail),
+        .BrokenPipe => wire.TransportError { kind: .BrokenPipe, msg: detail },
         .UnexpectedEof => wire.TransportError.eof(),
-        .Invalid => wire.TransportError.invalid(err.path),
-        _ => wire.TransportError.io_failed(err.path),
+        .Invalid => wire.TransportError.invalid(detail),
+        _ => wire.TransportError.io_failed(detail),
     }
 }
 
@@ -112,6 +121,41 @@ pub fn TcpConn.connect(addr: str, timeout_ms: u64) -> TcpConn
         }
     }
     fail last_err
+}
+
+/// Shares a reference to the underlying TCP socket handle (for event-loop polling
+/// alongside `wire.Transport.Tcp`). Callers must pair every `share` with `release`.
+pub fn TcpConn.share(conn: TcpConn) -> TcpConn {
+    TcpConn { state: conn.state.share() }
+}
+
+/// Registers the underlying TCP socket descriptor with `poller` for `Readable` readiness.
+/// Returns `false` if the socket is already closed.
+pub fn TcpConn.register_poll(
+    conn: TcpConn,
+    mut poller: std.sys.Poller,
+    token: std.sys.Token,
+) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    Shared.with_mutex(conn.state) { mut st =>
+        if st.fd is .Some(fd) {
+            std.sys.Poll.register_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Deregisters the underlying TCP socket descriptor from `poller` if still open.
+pub fn TcpConn.deregister_poll(
+    conn: TcpConn,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    Shared.with_mutex(conn.state) { mut st =>
+        if st.fd is .Some(fd) {
+            std.sys.Poll.deregister_fd(mut poller, fd.borrow())?
+        }
+    }
 }
 
 /// Idempotently closes the underlying socket descriptor without consuming `conn`.

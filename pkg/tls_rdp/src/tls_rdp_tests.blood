@@ -1054,7 +1054,10 @@ test "TLS 1.2 rejects TLS 1.0, TLS 1.1, downgrade sentinel, bad SKE sig, bad Fin
 
     assert run_neg_tls12(TestTls12Cfg { version: 0x0301 }, "rdp.test", ca_der, 1, .Tls12Only)? is .UnsupportedVersion { version: 0x0301 }
     assert run_neg_tls12(TestTls12Cfg { version: 0x0302 }, "rdp.test", ca_der, 1, .Tls12Only)? is .UnsupportedVersion { version: 0x0302 }
-    assert run_neg_tls12(TestTls12Cfg { downgrade_sentinel: .Some(b"DOWNGRD\x01") }, "rdp.test", ca_der, 0, .Tls12Or13)? is .DowngradeDetected
+    // RFC 8446 §4.1.3: a TLS 1.3-capable server sets DOWNGRD\x01 when replying to a
+    // TLS 1.2-only ClientHello; handshake and encrypted data must succeed without DowngradeDetected.
+    let d12_res = run_neg_tls12(TestTls12Cfg { downgrade_sentinel: .Some(b"DOWNGRD\x01"), app_payload: [1, 2, 3, 4], send_close_notify: true }, "rdp.test", ca_der, 0, .Tls12Or13)?
+    assert d12_res is .HandshakeFailed { .. }
     assert run_neg_tls12(TestTls12Cfg { downgrade_sentinel: .Some(b"DOWNGRD\x00") }, "rdp.test", ca_der, 0, .Tls12Only)? is .DowngradeDetected
     assert run_neg_tls12(TestTls12Cfg { corrupt_ske_sig: true }, "rdp.test", ca_der, 0, .Tls12Only)? is .SignatureInvalid { .. }
     assert run_neg_tls12(TestTls12Cfg { corrupt_finished: true }, "rdp.test", ca_der, 0, .Tls12Only)? is .HandshakeFailed { .. }

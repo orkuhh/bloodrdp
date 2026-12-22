@@ -104,9 +104,10 @@ pub struct Client {
     pub pdus_read: u64 = 0
     pub server_vc_chunk_size: u64 = CHANNEL_CHUNK_LENGTH
 
-    // Auto-detect network metrics.
+    // Auto-detect network metrics and MCS message channel.
     priv ad: AutodetectState
     pub metrics: NetMetrics = NetMetrics {}
+    pub msg_channel_id: u16 = 0
 
     // Separate MPPC histories: `bulk` for fast-path + slow-path updates, `channel_bulk` for static VCs.
     pub bulk: mppc.Decompressor
@@ -330,6 +331,18 @@ pub fn Client.display_control_ready(c: Client) -> bool {
 /// Returns the active EGFX dynamic channel ID (`0` when closed).
 pub fn Client.graphics_channel_id(c: Client) -> u32 {
     c.display_control.gfx_channel_id
+}
+
+/// Reports whether queued events, buffered plaintext bytes, or buffered TLS records
+/// are ready to process without blocking on the underlying socket.
+pub fn Client.has_buffered_data(c: Client) -> bool {
+    if c.events_pos < c.events.len() || c.rx_pos < c.rx_plain.len() {
+        return true
+    }
+    match c.tls {
+        .Plain => false
+        .Tls(sess) => sess.has_buffered_data()
+    }
 }
 
 /// Enqueues a typed event for retrieval via `pop_event`, `drain_events`, or `next_event`.

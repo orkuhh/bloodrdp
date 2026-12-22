@@ -1,0 +1,556 @@
+namespace viewer
+
+priv const POLL_TOKEN_SOCK: u64 = 1
+priv const POLL_TOKEN_WAKE: u64 = 2
+priv const POLL_TIMEOUT_NS: u64 = 50_000_000
+
+/// Connection settings collected from CLI flags, environment variables, or the GUI launcher.
+pub struct ConnectParams {
+    pub host: str
+    pub port: u64 = 3389
+    pub user: str
+    pub password: str
+    pub width: u64 = 1280
+    pub height: u64 = 720
+    pub use_nla: bool = true
+    pub insecure: bool = false
+    pub enable_rfx: bool = true
+    pub enable_compression: bool = true
+    pub enable_graphics: bool = true
+}
+
+/// Interactive input or lifecycle command sent from the UI thread to the RDP worker.
+@derive(Copy, Eq, Show)
+pub enum InputCmd {
+    MouseMove { x: u16, y: u16 }
+    MouseButton { x: u16, y: u16, button: u8, down: bool }
+    MouseWheel { x: u16, y: u16, delta: i16, horizontal: bool }
+    Key { scancode: u8, extended: bool, down: bool }
+    Unicode { code_point: u16, down: bool }
+    ModSync { shift: bool, ctrl: bool, alt: bool, win: bool }
+    CtrlAltDel
+    Resize { width: u64, height: u64 }
+    Disconnect
+}
+
+/// Shared framebuffer and connection status published by the RDP worker to the UI thread.
+pub struct SharedScreen {
+    pub width: u64
+    pub height: u64
+    pub rgba: Vec<u8>
+    pub frame_rev: u64
+    pub frames_decoded: u64
+    pub codec_label: str
+    pub status: str
+    pub error: Option<str>
+    pub connected: bool
+    pub finished: bool
+    pub display_control_ready: bool
+    pub rtt_ms: u64
+    pub waker: Option<std.sys.Waker>
+}
+
+pub fn SharedScreen.new(width: u64, height: u64) -> SharedScreen {
+    let w = if width == 0 { 1280 } else { width }
+    let h = if height == 0 { 720 } else { height }
+    SharedScreen {
+        width: w,
+        height: h,
+        rgba: make_dark_rgba(w, h),
+        frame_rev: 0,
+        frames_decoded: 0,
+        codec_label: "idle",
+        status: "Connecting...",
+        error: .None,
+        connected: false,
+        finished: false,
+        display_control_ready: false,
+        rtt_ms: 0,
+        waker: .None,
+    }
+}
+
+/// Consumes `SharedScreen` and releases any retained `std.sys.Waker`.
+pub fn SharedScreen.cleanup(move s: SharedScreen) {
+    let SharedScreen { waker, .. } = s
+    if move waker is .Some(wk) {
+        std.sys.Waker.release(move wk)
+    }
+}
+
+/// Wakes the background RDP worker's poller if one is registered.
+pub fn wake_worker(screen: Shared<Mutex<SharedScreen>>) {
+    Shared.with_mutex(screen) { s =>
+        if s.waker is .Some(wk) {
+            wk.wake()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ModState {
+    priv shift: bool = false
+    priv ctrl: bool = false
+    priv alt: bool = false
+    priv win: bool = false
+}
+
+priv fn format_host_addr(host: str, port: u64) -> str {
+    let h = host.trim()
+    if h.contains(":") && !h.starts_with("[") {
+        "[$h]:$port"
+    } else if h.contains(":") {
+        h.clone()
+    } else {
+        "$h:$port"
+    }
+}
+
+priv fn build_client_config(params: ConnectParams) -> rdp.ClientConfig {
+    let addr = format_host_addr(params.host, params.port)
+    rdp.ClientConfig.new(addr, params.user, params.password, params.width, params.height, 32)
+        .with_use_nla(params.use_nla)
+        .with_enable_rfx(params.enable_rfx)
+        .with_bulk_compression(params.enable_compression)
+        .with_tls_config(params.insecure, "")
+        .with_display_control(true)
+        .with_graphics(params.enable_graphics)
+        .with_audio(true)
+}
+
+priv fn send_scancode_key(mut client: rdp.Client, code: u8, extended: bool, down: bool)
+    needs { wire.Transport }
+    fails { rdp.Error } {
+    let flags: u8 = (if !down { fastpath.KBDFLAGS_RELEASE } else { 0u8 })
+        | (if extended { fastpath.KBDFLAGS_EXTENDED } else { 0u8 })
+    client.send_scancode(code, flags)?
+}
+
+priv fn sync_modifiers(mut client: rdp.Client, mut mods: ModState, shift: bool, ctrl: bool, alt: bool, win: bool)
+    needs { wire.Transport }
+    fails { rdp.Error } {
+    if shift != mods.shift {
+        send_scancode_key(mut client, SC_LSHIFT, false, shift)?
+        mods.shift = shift
+    }
+    if ctrl != mods.ctrl {
+        send_scancode_key(mut client, SC_LCTRL, false, ctrl)?
+        mods.ctrl = ctrl
+    }
+    if alt != mods.alt {
+        send_scancode_key(mut client, SC_LALT, false, alt)?
+        mods.alt = alt
+    }
+    if win != mods.win {
+        send_scancode_key(mut client, SC_LWIN, true, win)?
+        mods.win = win
+    }
+}
+
+priv fn apply_input_cmd(mut client: rdp.Client, mut mods: ModState, cmd: InputCmd) -> bool
+    needs { wire.Transport }
+    fails { rdp.Error } {
+    match cmd {
+        .MouseMove { x, y } => {
+            client.send_mouse(fastpath.PTRFLAGS_MOVE, x, y)?
+            true
+        }
+        .MouseButton { x, y, button, down } => {
+            let btn_flag: u16 = match button {
+                1u8 => fastpath.PTRFLAGS_BUTTON2
+                2u8 => fastpath.PTRFLAGS_BUTTON3
+                _ => fastpath.PTRFLAGS_BUTTON1
+            }
+            let flags = btn_flag | (if down { fastpath.PTRFLAGS_DOWN } else { 0u16 })
+            client.send_mouse(flags, x, y)?
+            true
+        }
+        .MouseWheel { x, y, delta, horizontal } => {
+            if delta == 0 { return true }
+            let neg = delta < 0
+            let mag_i: i64 = if neg { -(delta.to_i64()) } else { delta.to_i64() }
+            let clamped: u16 = if mag_i > 255 { 255u16 } else { mag_i.to_u16() }
+            let rot: u16 = if neg {
+                (512u16 - clamped) & fastpath.MOUSE_WHEEL_MASK
+            } else {
+                clamped & fastpath.MOUSE_WHEEL_MASK
+            }
+            let base: u16 = if horizontal { fastpath.PTRFLAGS_HWHEEL } else { fastpath.PTRFLAGS_WHEEL }
+            let neg_bit: u16 = if neg { fastpath.PTRFLAGS_WHEEL_NEGATIVE } else { 0u16 }
+            client.send_mouse(base | neg_bit | rot, x, y)?
+            true
+        }
+        .Key { scancode, extended, down } => {
+            send_scancode_key(mut client, scancode, extended, down)?
+            true
+        }
+        .Unicode { code_point, down } => {
+            client.send_unicode(code_point, !down)?
+            true
+        }
+        .ModSync { shift, ctrl, alt, win } => {
+            sync_modifiers(mut client, mut mods, shift, ctrl, alt, win)?
+            true
+        }
+        .CtrlAltDel => {
+            send_scancode_key(mut client, SC_LCTRL, false, true)?
+            send_scancode_key(mut client, SC_LALT, false, true)?
+            send_scancode_key(mut client, SC_DELETE, true, true)?
+            send_scancode_key(mut client, SC_DELETE, true, false)?
+            send_scancode_key(mut client, SC_LALT, false, false)?
+            send_scancode_key(mut client, SC_LCTRL, false, false)?
+            mods.ctrl = false
+            mods.alt = false
+            true
+        }
+        .Resize { width, height } => {
+            if client.display_control_ready() {
+                let _ = (try client.request_resize(width, height)).is_ok()
+            }
+            true
+        }
+        .Disconnect => false
+    }
+}
+
+priv fn publish_frame(screen: Shared<Mutex<SharedScreen>>, fb: Framebuffer) {
+    Shared.with_mutex(screen) { mut s =>
+        if s.width != fb.width || s.height != fb.height || s.rgba.len() != fb.rgba.len() {
+            s.width = fb.width
+            s.height = fb.height
+            s.rgba = std.Vec.zeroed_u8(fb.rgba.len())
+        }
+        let n = fb.rgba.len()
+        let _ = std.slice.copy_bytes(mut s.rgba.slice_mut(0, n), fb.rgba.view_of()[0..n])
+        s.frame_rev += 1
+        s.frames_decoded = fb.frames_decoded
+        s.codec_label = fb.last_codec.clone()
+    }
+}
+
+priv fn advertise_egfx_caps(mut client: rdp.Client) needs { wire.Transport } {
+    let flags = rdpegfx.CAP_FLAG_THIN_CLIENT | rdpegfx.CAP_FLAG_AVC_DISABLED
+    let caps: Vec<rdpegfx.CapSet> = [
+        rdpegfx.CapSet.new(rdpegfx.CAP_VERSION_107, flags),
+        rdpegfx.CapSet.new(rdpegfx.CAP_VERSION_81, flags),
+        rdpegfx.CapSet.new(rdpegfx.CAP_VERSION_8, flags),
+    ]
+    let pdu_bytes = rdpegfx.build_caps_advertise(caps.view_of())
+    let _ = (try client.send_graphics(pdu_bytes.view_of())).is_ok()
+}
+
+priv fn handle_session_event(
+    mut client: rdp.Client,
+    mut fb: Framebuffer,
+    move ev: rdp.Event,
+    screen: Shared<Mutex<SharedScreen>>,
+) needs { wire.Transport } {
+    match move ev {
+        .DisplayUpdate(data) => {
+            if fb.apply_display_update(data.view_of()) {
+                publish_frame(screen, fb)
+            }
+        }
+        .Reactivated { width, height } => {
+            fb.resize(width.to_u64(), height.to_u64())
+            publish_frame(screen, fb)
+        }
+        .GraphicsOpened => {
+            advertise_egfx_caps(mut client)
+        }
+        .GraphicsData(pdus) => {
+            let (changed, acks) = fb.apply_graphics_pdus(pdus.view_of())
+            client.recycle_graphics_buf(move pdus)
+            for fid in acks {
+                let ack = rdpegfx.build_frame_acknowledge(0, fid, fb.frames_decoded.to_u32())
+                let _ = (try client.send_graphics(ack.view_of())).is_ok()
+            }
+            if changed {
+                publish_frame(screen, fb)
+            }
+        }
+        .DisplayControlReady => {
+            Shared.with_mutex(screen) { mut s =>
+                s.display_control_ready = true
+            }
+        }
+        .NetMetricsUpdated(m) => {
+            Shared.with_mutex(screen) { mut s =>
+                s.rtt_ms = m.rtt_ns / 1_000_000
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn set_worker_error(screen: Shared<Mutex<SharedScreen>>, msg: str) {
+    Shared.with_mutex(screen) { mut s =>
+        s.error = .Some(msg.clone())
+        s.status = "Error"
+        s.connected = false
+        s.finished = true
+    }
+}
+
+priv fn run_connected_loop(
+    mut client: rdp.Client,
+    conn_poll: rdp.TcpConn,
+    screen: Shared<Mutex<SharedScreen>>,
+    cmds: std.sync.Receiver<InputCmd>,
+) needs { wire.Transport, std.sys.Clock, std.sys.Poll, std.Log } {
+    let (w, h) = client.desktop_size()
+    let fb = Framebuffer.new(w.to_u64(), h.to_u64())
+    publish_frame(screen, fb)
+    Shared.with_mutex(screen) { mut s =>
+        s.connected = true
+        s.status = "Connected"
+    }
+
+    let poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => p
+        .Err(err) => {
+            set_worker_error(screen, "poller open failed: ${std.text.show(err)}")
+            return
+        }
+    }
+    defer {
+        let _ = (try conn_poll.deregister_poll(mut poller)).is_ok()
+        let _ = (try std.sys.Poll.close(mut poller)).is_ok()
+        Shared.with_mutex(screen) { mut s =>
+            let old = std.mem.replace(mut s.waker, .None)
+            if move old is .Some(wk) {
+                std.sys.Waker.release(move wk)
+            }
+        }
+    }
+
+    let _ = (try conn_poll.register_poll(mut poller, std.sys.Token { raw: POLL_TOKEN_SOCK })).is_ok()
+    if (try poller.waker(std.sys.Token { raw: POLL_TOKEN_WAKE })) is .Ok(wk) {
+        Shared.with_mutex(screen) { mut s =>
+            let prev = std.mem.replace(mut s.waker, .Some(wk))
+            if move prev is .Some(old) {
+                std.sys.Waker.release(move old)
+            }
+        }
+    }
+
+    let mods = ModState {}
+    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let running = true
+
+    while running {
+        // 1. Drain all pending UI commands without blocking.
+        loop {
+            match cmds.try_recv() {
+                .Ok(cmd) => {
+                    match (try apply_input_cmd(mut client, mut mods, cmd)) {
+                        .Ok(keep) => {
+                            if !keep {
+                                running = false
+                                break
+                            }
+                        }
+                        .Err(err) => {
+                            set_worker_error(screen, err.message())
+                            return
+                        }
+                    }
+                }
+                .Err(.Empty) => break
+                .Err(.Closed) => {
+                    running = false
+                    break
+                }
+            }
+        }
+        if !running { break }
+
+        // 2. If decrypted or buffered bytes are already waiting, pump one event immediately.
+        if client.has_buffered_data() {
+            match (try client.next_event()) {
+                .Ok(ev) => {
+                    handle_session_event(mut client, mut fb, move ev, screen)
+                    continue
+                }
+                .Err(err) => {
+                    set_worker_error(screen, err.message())
+                    return
+                }
+            }
+        }
+
+        // 3. Sleep in kqueue/epoll until either the TCP socket is readable or UI wakes us.
+        let n = match (try std.sys.Poll.wait(mut poller, mut poll_events, .Some(POLL_TIMEOUT_NS))) {
+            .Ok(count) => count
+            .Err(_) => 0
+        }
+        let sock_ready = false
+        for i in 0..n {
+            let pe = poll_events[i]
+            if pe.token.raw == POLL_TOKEN_SOCK && (pe.readable || pe.hangup || pe.error) {
+                sock_ready = true
+            }
+        }
+        if sock_ready {
+            match (try client.next_event()) {
+                .Ok(ev) => handle_session_event(mut client, mut fb, move ev, screen)
+                .Err(err) => {
+                    set_worker_error(screen, err.message())
+                    return
+                }
+            }
+        }
+    }
+
+    let _ = (try client.disconnect()).is_ok()
+    Shared.with_mutex(screen) { mut s =>
+        s.connected = false
+        s.status = "Disconnected"
+        s.finished = true
+    }
+}
+
+/// Runs a single RDP session until disconnected or errored.
+priv fn run_single_session(
+    move params: ConnectParams,
+    screen: Shared<Mutex<SharedScreen>>,
+    cmds: std.sync.Receiver<InputCmd>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, std.Log } {
+    let insecure = params.insecure
+    let config = build_client_config(params)
+    let (dial_addr, _) = rdp.normalize_rdp_addr(config.addr)
+    let conn = match (try rdp.TcpConn.connect(dial_addr, 10_000)) {
+        .Ok(c) => c
+        .Err(err) => {
+            set_worker_error(screen, "TCP connect failed: ${err.msg}")
+            return
+        }
+    }
+    let conn_poll = conn.share()
+    defer rdp.TcpConn.release(move conn_poll)
+
+    if insecure {
+        provide { wire.Transport.Tcp(move conn), wire.CertVerifier.AllowAll } {
+            let client = rdp.Client.new(move config)
+            defer rdp.Client.close(move client)
+            match (try client.connect()) {
+                .Ok(_) => run_connected_loop(mut client, conn_poll, screen, cmds)
+                .Err(err) => set_worker_error(screen, err.message())
+            }
+        }
+    } else {
+        provide { wire.Transport.Tcp(move conn), wire.CertVerifier.RejectAll } {
+            let client = rdp.Client.new(move config)
+            defer rdp.Client.close(move client)
+            match (try client.connect()) {
+                .Ok(_) => run_connected_loop(mut client, conn_poll, screen, cmds)
+                .Err(err) => set_worker_error(screen, err.message())
+            }
+        }
+    }
+}
+
+/// Persistent background RDP worker: waits for `ConnectParams` requests on `reqs`,
+/// runs each interactive RDP session until disconnect/error, and exits when `reqs` closes.
+pub fn run_rdp_worker_loop(
+    move screen: Shared<Mutex<SharedScreen>>,
+    move reqs: std.sync.Receiver<ConnectParams>,
+    move cmds: std.sync.Receiver<InputCmd>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, std.Log } {
+    defer Shared.release_mutex_with(move screen) { move s => SharedScreen.cleanup(move s) }
+    defer std.sync.Receiver.release(move reqs)
+    defer std.sync.Receiver.release(move cmds)
+
+    loop {
+        let params = match (try reqs.recv()) {
+            .Ok(p) => p
+            .Err(_) => break
+        }
+        // Drain any stale commands left over from an earlier session.
+        loop {
+            match cmds.try_recv() {
+                .Ok(_) => ()
+                .Err(_) => break
+            }
+        }
+        run_single_session(move params, screen, cmds)
+    }
+}
+
+/// Connects headlessly, decodes up to `max_frames` frames, and writes a binary PPM screenshot.
+pub fn run_headless_screenshot(
+    move params: ConnectParams,
+    out_path: str,
+    max_frames: u64,
+) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.Log } {
+    let insecure = params.insecure
+    let config = build_client_config(params)
+    let (dial_addr, _) = rdp.normalize_rdp_addr(config.addr)
+    let conn = match (try rdp.TcpConn.connect(dial_addr, 10_000)) {
+        .Ok(c) => c
+        .Err(err) => {
+            std.sys.Stdio.eprintln("connect failed: ${err.msg}")
+            return 1u8
+        }
+    }
+    let target = if max_frames == 0 { 1 } else { max_frames }
+    let screen = Shared.new_mutex(SharedScreen.new(config.width, config.height))
+    defer Shared.release_mutex_with(move screen) { move s => SharedScreen.cleanup(move s) }
+
+    if insecure {
+        provide { wire.Transport.Tcp(move conn), wire.CertVerifier.AllowAll } {
+            let client = rdp.Client.new(move config)
+            defer rdp.Client.close(move client)
+            if (try client.connect()) is .Err(err) {
+                std.sys.Stdio.eprintln("rdp connect failed: ${err.message()}")
+                return 1u8
+            }
+            let (w, h) = client.desktop_size()
+            let fb = Framebuffer.new(w.to_u64(), h.to_u64())
+            for _ in 0..(target * 8) {
+                if fb.frames_decoded >= target { break }
+                match (try client.next_event()) {
+                    .Ok(ev) => handle_session_event(mut client, mut fb, move ev, screen)
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("event loop ended: ${err.message()}")
+                        break
+                    }
+                }
+            }
+            let _ = (try client.disconnect()).is_ok()
+            if (try fb.write_ppm(out_path)) is .Err(err) {
+                std.sys.Stdio.eprintln("write screenshot failed: ${std.text.show(err)}")
+                return 1u8
+            }
+            std.sys.Stdio.eprintln("saved ${fb.width}x${fb.height} (${fb.frames_decoded} frames, codec=${fb.last_codec}) -> $out_path")
+            return 0u8
+        }
+    }
+    provide { wire.Transport.Tcp(move conn), wire.CertVerifier.RejectAll } {
+        let client = rdp.Client.new(move config)
+        defer rdp.Client.close(move client)
+        if (try client.connect()) is .Err(err) {
+            std.sys.Stdio.eprintln("rdp connect failed: ${err.message()}")
+            return 1u8
+        }
+        let (w, h) = client.desktop_size()
+        let fb = Framebuffer.new(w.to_u64(), h.to_u64())
+        for _ in 0..(target * 8) {
+            if fb.frames_decoded >= target { break }
+            match (try client.next_event()) {
+                .Ok(ev) => handle_session_event(mut client, mut fb, move ev, screen)
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("event loop ended: ${err.message()}")
+                    break
+                }
+            }
+        }
+        let _ = (try client.disconnect()).is_ok()
+        if (try fb.write_ppm(out_path)) is .Err(err) {
+            std.sys.Stdio.eprintln("write screenshot failed: ${std.text.show(err)}")
+            return 1u8
+        }
+        std.sys.Stdio.eprintln("saved ${fb.width}x${fb.height} (${fb.frames_decoded} frames, codec=${fb.last_codec}) -> $out_path")
+        0u8
+    }
+}

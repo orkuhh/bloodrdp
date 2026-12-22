@@ -40,7 +40,6 @@ priv const TLS12_ALERT_FATAL: u8 = 2
 priv const TLS12_ALERT_CLOSE_NOTIFY: u8 = 0
 
 priv const TLS12_DOWNGRD_11: [u8; 8] = b"DOWNGRD\x00"
-priv const TLS12_DOWNGRD_12: [u8; 8] = b"DOWNGRD\x01"
 
 priv const TLS12_OFFERED_SUITES: [u16; 4] = [
     TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
@@ -454,7 +453,6 @@ priv enum Tls12Stage {
 pub struct Tls12Client {
     priv server_name: str
     priv send_sni: bool
-    priv version_policy: VersionPolicy
     priv stage: Tls12Stage
     priv client_random: [u8; 32]
     priv server_random: [u8; 32]
@@ -483,7 +481,6 @@ pub struct Tls12Client {
 
 pub fn Tls12Client.new(
     server_name: str,
-    version_policy: VersionPolicy,
     client_random: [u8; 32],
     x25519_priv: [u8; 32],
     p256_priv: [u8; 32],
@@ -495,7 +492,6 @@ pub fn Tls12Client.new(
     Tls12Client {
         server_name: server_name.clone(),
         send_sni,
-        version_policy,
         stage: .AwaitServerHello,
         client_random,
         server_random: [0; 32],
@@ -683,12 +679,12 @@ priv fn tls12_parse_server_hello(mut c: Tls12Client, body: [u8]) fails { Error }
     for i in 0..32 {
         c.server_random[i] = body[2 + i]
     }
-    // RFC 8446 §4.1.3 downgrade protection sentinels.
+    // RFC 8446 §4.1.3: a TLS 1.2 client that did not offer TLS 1.3 in ClientHello
+    // MUST allow the TLS 1.2 sentinel ("DOWNGRD\x01") emitted by TLS 1.3-capable
+    // servers (OpenSSL 3, Schannel, FreeRDP 3, xrdp), and only reject TLS <= 1.1
+    // downgrade ("DOWNGRD\x00").
     let tail = c.server_random[24..32]
     if std.bytes.eq(tail, TLS12_DOWNGRD_11) {
-        fail Error.DowngradeDetected
-    }
-    if c.version_policy is .Tls12Or13 && std.bytes.eq(tail, TLS12_DOWNGRD_12) {
         fail Error.DowngradeDetected
     }
     let sid_len = body[34].to_u64()
@@ -832,10 +828,10 @@ priv fn tls12_verify_ske_sig(
     signed_msg: [u8],
     sig: [u8],
 ) fails { Error } {
-    let cert = try {
-        tls.Cert.parse(leaf_der)?
+    let key = try {
+        extract_leaf_signing_key(leaf_der)?
     } catch {
-        tls.CertRejected { fault, depth } => fail Error.SignatureInvalid { msg: "leaf cert parse failed: ${std.text.show(fault)} at depth $depth" }
+        err => fail Error.SignatureInvalid { msg: "leaf cert key extract failed: ${std.text.show(err)}" }
     }
     let digest_buf: [u8; 64] = [0; 64]
     match auth {
@@ -845,9 +841,9 @@ priv fn tls12_verify_ske_sig(
                 0x0503 => tls.HashAlg.Sha384
                 _ => fail Error.SignatureInvalid { msg: "unsupported ECDSA signature scheme $scheme" }
             }
-            let (curve, point_span) = match cert.key {
-                tls.PublicKey.P256 { point } => (tls.Curve.P256, point)
-                tls.PublicKey.P384 { point } => (tls.Curve.P384, point)
+            let (curve, point_span) = match key {
+                LeafKey.P256 { point } => (tls.Curve.P256, point)
+                LeafKey.P384 { point } => (tls.Curve.P384, point)
                 _ => fail Error.SignatureInvalid { msg: "ECDSA cipher suite requires P-256 or P-384 leaf key" }
             }
             let dlen = tls12_digest_for_sig(hash, signed_msg, mut digest_buf)
@@ -860,8 +856,8 @@ priv fn tls12_verify_ske_sig(
             }
         }
         Tls12SuiteAuth.Rsa => {
-            let (n_span, e_span) = match cert.key {
-                tls.PublicKey.Rsa { n, e, .. } => (n, e)
+            let (n_span, e_span) = match key {
+                LeafKey.Rsa { n, e } => (n, e)
                 _ => fail Error.SignatureInvalid { msg: "RSA cipher suite requires RSA leaf key" }
             }
             let noff = n_span.off.to_u64()

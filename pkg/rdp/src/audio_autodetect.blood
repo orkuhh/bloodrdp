@@ -200,17 +200,18 @@ priv fn Client.send_autodetect(mut c: Client, seq: u16, rsp_type: u16, body: [u8
         fail Error.InvalidInput { msg: "autodetect response body too large: ${body.len()} bytes" }
     }
     let global_ch = c.channel_id_map.get_cloned("global") ?? 0
+    let target_ch = if c.msg_channel_id != 0 { c.msg_channel_id } else { global_ch }
     if body.len() <= 8 {
         let (fixed, n) = match (try pdu.encode_autodetect_response_fixed(seq, rsp_type, body)) {
             .Ok(pair) => pair
             .Err(err) => fail Error.Pdu(err)
         }
-        c.send_mcs(global_ch, fixed[0..n])?
+        c.send_mcs(target_ch, fixed[0..n])?
         return
     }
     let buf = std.bytes.Bytes.with_capacity(10 + body.len())
     if (try pdu.encode_autodetect_response_into(seq, rsp_type, body, mut buf)) is .Err(err) {
         fail Error.Pdu(err)
     }
-    c.send_mcs(global_ch, buf.view_of())?
+    c.send_mcs(target_ch, buf.view_of())?
 }

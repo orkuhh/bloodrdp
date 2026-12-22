@@ -48,9 +48,11 @@ pub const CS_SECURITY: u16 = 0xC002
 pub const CS_NET: u16 = 0xC003
 pub const CS_CLUSTER: u16 = 0xC004
 pub const CS_MONITOR: u16 = 0xC005
+pub const CS_MCS_MSGCHANNEL: u16 = 0xC006
 pub const SC_CORE: u16 = 0x0C01
 pub const SC_SECURITY: u16 = 0x0C02
 pub const SC_NET: u16 = 0x0C03
+pub const SC_MCS_MSGCHANNEL: u16 = 0x0C04
 
 /// Client Core Data (`TS_UD_CS_CORE`, MS-RDPBCGR 2.2.1.3.2).
 @derive(Eq, Show)
@@ -383,6 +385,13 @@ pub fn ClientUserDataSet.serialize(ud: ClientUserDataSet) -> Vec<u8> fails { Err
     if ud.monitor is .Some(mon) {
         mon.serialize_into(mut out)?
     }
+    if ud.core is .Some(core) && (core.early_capability_flags & ECF_SUPPORT_NETCHAR_AUTODETECT) != 0 {
+        // TS_UD_CS_MCS_MSGCHANNEL (MS-RDPBCGR 2.2.1.3.7): required by FreeRDP/Windows
+        // for Connect-Time Auto-Detect responses.
+        out.push_u16_le(CS_MCS_MSGCHANNEL)
+        out.push_u16_le(8)
+        out.push_u32_le(0)
+    }
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -487,6 +496,7 @@ pub struct ServerUserData {
     pub core: Option<ServerCoreData> = .None
     pub security: Option<ServerSecurityData> = .None
     pub network: Option<ServerNetworkData> = .None
+    pub message_channel_id: u16 = 0
 }
 
 pub fn ServerUserData.deserialize(data: [u8]) -> ServerUserData fails { Error } {
@@ -512,6 +522,11 @@ pub fn ServerUserData.deserialize(data: [u8]) -> ServerUserData fails { Error } 
             },
             SC_NET => {
                 out.network = .Some(ServerNetworkData.deserialize(block)?)
+            },
+            SC_MCS_MSGCHANNEL => {
+                if block.len() >= 2 {
+                    out.message_channel_id = std.bytes.load_u16_le(block, 0)
+                }
             },
             _ => (),
         }

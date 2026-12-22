@@ -301,6 +301,10 @@ pub fn Client.read_server_user_data(mut c: Client, data: [u8]) fails { Error } {
         fail Error.Pdu(pdu.Error.Malformed { msg: "server user data missing ServerNetworkData" })
     }
     c.init_channels(net_data)
+    c.msg_channel_id = server_ud.message_channel_id
+    if c.msg_channel_id != 0 {
+        c.channel_id_map.insert("msg", c.msg_channel_id)
+    }
     // RNS_UD_SC_SKIP_CHANNELJOIN_SUPPORTED = 0x00000008 (MS-RDPBCGR 2.2.1.4.2).
     c.skip_channel_join = match server_ud.core {
         .Some(core) => (core.early_capability_flags & 0x00000008) != 0
@@ -412,7 +416,9 @@ pub fn Client.secure_settings_exchange(mut c: Client)
     let info_pdu = pdu.ClientInfoPDU.new(domain, user, c.config.password)
     defer std.text.zeroize(mut info_pdu.info_packet.password)
     info_pdu.info_packet.extra_info.performance_flags = c.config.performance_flags
-    info_pdu.info_packet.flags |= pdu.INFO_FLAG_COMPRESSION | (pdu.COMPRESSION_TYPE_64K << 9)
+    if c.config.enable_bulk_compression {
+        info_pdu.info_packet.flags |= pdu.INFO_FLAG_COMPRESSION | (pdu.COMPRESSION_TYPE_64K << 9)
+    }
 
     let use_enhanced = c.selected_protocol.is_ssl() || c.selected_protocol.is_hybrid()
     let data = info_pdu.serialize(use_enhanced)
@@ -422,9 +428,10 @@ pub fn Client.secure_settings_exchange(mut c: Client)
     c.send_mcs(global_ch, data)?
 }
 
-/// Runs the MS-RDPELE licensing exchange over the unified plain stream.
+/// Runs the MS-RDPELE licensing exchange over the unified plain stream, answering any
+/// interleaved connect-time Network Auto-Detect requests (MS-RDPBCGR 2.2.14).
 pub fn Client.run_licensing(mut c: Client)
-    needs { wire.Transport, std.sys.Random }
+    needs { wire.Transport, std.sys.Clock, std.sys.Random, std.Log }
     fails { Error } {
     let (_, user) = parse_domain_user(c.config.domain, c.config.user)
     let machine = if c.config.workstation.is_empty() { "bloodrdp" } else { c.config.workstation.clone() }
@@ -432,7 +439,9 @@ pub fn Client.run_licensing(mut c: Client)
     let st = licensing.State.new()
     defer st.wipe()
     let rx = std.bytes.Bytes.new()
-    for _ in 0..licensing.MAX_LICENSING_PDUS {
+    let licensing_pdus: u64 = 0
+    let autodetect_pdus: u64 = 0
+    while licensing_pdus < licensing.MAX_LICENSING_PDUS {
         rx.clear()
         let _ = match (try c.receive_mcs_into(mut rx)) {
             .Ok(ch) => ch
@@ -441,6 +450,15 @@ pub fn Client.run_licensing(mut c: Client)
             }
             .Err(err) => fail err
         }
+        if is_autodetect(rx.view_of()) {
+            autodetect_pdus += 1
+            if autodetect_pdus > 64 {
+                fail Error.Licensing(licensing.Error.TooManyPdus)
+            }
+            c.handle_autodetect(rx.view_range(4, rx.len()))?
+            continue
+        }
+        licensing_pdus += 1
         let action = match (try st.handle_pdu(rx, user, machine)) {
             .Ok(a) => a
             .Err(err) => fail Error.Licensing(err)

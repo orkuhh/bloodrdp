@@ -1,4 +1,5 @@
 .blood/
 *.profdata
 *.profraw
+bloodrdp
 bloodrdp-connect

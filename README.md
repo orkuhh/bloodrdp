@@ -28,13 +28,15 @@ Install [Blood](https://github.com/anomalyco/blood) `v0.0.19`, then clone and te
 ```sh
 git clone https://github.com/orkuhh/bloodrdp && cd bloodrdp
 blood test
-blood build connect.main -o ./bloodrdp-connect
+blood build viewer.main -o ./bloodrdp
+./bloodrdp
 ```
 
-Run the example client against an RDP server:
+Or connect directly from the terminal (or capture a headless frame to PPM):
 
 ```sh
-RDP_HOST=127.0.0.1 RDP_USER=alice RDP_PASSWORD=secret ./bloodrdp-connect
+./bloodrdp --host 127.0.0.1 --user alice --password secret --connect
+./bloodrdp --host 127.0.0.1 --user alice --password secret --screenshot frame.ppm
 ```
 
 | Platform | Needs |
@@ -171,8 +173,9 @@ blood bench pkg/codec pkg/codec_clear pkg/codec_rfx pkg/codec_progressive pkg/co
 
 | Directory | Contents |
 |---|---|
+| [`apps/viewer/`](apps/viewer/) | Single-binary native GPU RDP desktop viewer (`bloodrdp`) |
 | [`pkg/`](pkg/) | 22 Blood packages covering the RDP protocol stack |
-| [`examples/connect/`](examples/connect/) | End-to-end RDP CLI client (`bloodrdp-connect`) |
+| [`examples/connect/`](examples/connect/) | Minimal headless RDP CLI client (`bloodrdp-connect`) |
 | [`workspace.blood`](workspace.blood) | Workspace manifest |
 | [`package.lock`](package.lock) | Locked Blood toolchain dependencies |
 

@@ -1,9 +1,27 @@
 namespace tls_rdp
 
+priv const DER_TAG_INTEGER: u8 = 0x02
 priv const DER_TAG_BIT_STRING: u8 = 0x03
 priv const DER_TAG_OID: u8 = 0x06
 priv const DER_TAG_SEQUENCE: u8 = 0x30
+priv const DER_TAG_CTX_VERSION: u8 = 0xA0
+priv const DER_TAG_CTX_ISSUER_UID: u8 = 0x81
+priv const DER_TAG_CTX_SUBJECT_UID: u8 = 0x82
+priv const DER_TAG_CTX_EXTENSIONS: u8 = 0xA3
 priv const MAX_DNS_HOSTNAME_LEN: u64 = 253
+
+priv const OID_RSA_ENCRYPTION: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
+priv const OID_EC_PUBLIC_KEY: [u8; 7] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]
+priv const OID_SECP256R1: [u8; 8] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
+priv const OID_SECP384R1: [u8; 5] = [0x2B, 0x81, 0x04, 0x00, 0x22]
+
+/// Parsed leaf certificate signing key (spans into the leaf DER buffer).
+@derive(Copy)
+priv enum LeafKey {
+    Rsa { n: std.bytes.Span, e: std.bytes.Span }
+    P256 { point: std.bytes.Span }
+    P384 { point: std.bytes.Span }
+}
 
 /// Strips surrounding whitespace and one matching pair of `[` `]` brackets.
 priv fn strip_host_brackets(raw: str) -> str {
@@ -114,16 +132,121 @@ pub fn extract_subject_public_key(spki_der: [u8]) -> Vec<u8> fails { Error } {
     }
 }
 
-/// Parses a DER-encoded X.509 leaf certificate via `tls.Cert.parse` and extracts its raw
+/// Walks an X.509 v1/v2/v3 DER `Certificate` via `tls.DerReader` and returns the
+/// `SubjectPublicKeyInfo` TLV item without enforcing strict WebPKI profile rules
+/// (so self-signed Windows/FreeRDP/xrdp certificates with empty Issuer/Subject or v1
+/// headers work under `InsecureSkipVerify` / `CustomVerifier`).
+priv fn parse_leaf_spki_item(leaf_cert_der: [u8]) -> tls.DerItem fails { Error } {
+    if leaf_cert_der.len() == 0 || leaf_cert_der.len() > 0xffff_ffffu64 {
+        fail Error.PublicKeyExtractFailed { msg: "leaf certificate length invalid" }
+    }
+    try {
+        let top = tls.DerReader.new(leaf_cert_der)
+        let cert_item = top.expect(leaf_cert_der, DER_TAG_SEQUENCE)?
+        top.finish()?
+        let outer = top.enter(cert_item)?
+        let tbs_item = outer.expect(leaf_cert_der, DER_TAG_SEQUENCE)?
+        let _sig_alg = outer.expect(leaf_cert_der, DER_TAG_SEQUENCE)?
+        let sig_val = outer.expect(leaf_cert_der, DER_TAG_BIT_STRING)?
+        let sig_bits = tls.der_bits(leaf_cert_der, sig_val)?
+        if sig_bits.unused != 0 {
+            fail Error.PublicKeyExtractFailed { msg: "certificate signature BIT STRING has unused bits" }
+        }
+        outer.finish()?
+
+        let tbs = outer.enter(tbs_item)?
+        if tbs.peek(leaf_cert_der) is .Some(tag) && tag == DER_TAG_CTX_VERSION {
+            let wrap = tbs.next(leaf_cert_der)?
+            let inner = tbs.enter(wrap)?
+            let _ver = tls.der_u64(leaf_cert_der, inner.expect(leaf_cert_der, DER_TAG_INTEGER)?)?
+            inner.finish()?
+        }
+        let _serial = tls.der_int(leaf_cert_der, tbs.expect(leaf_cert_der, DER_TAG_INTEGER)?)?
+        let _tbs_sig = tbs.expect(leaf_cert_der, DER_TAG_SEQUENCE)?
+        let _issuer = tbs.expect(leaf_cert_der, DER_TAG_SEQUENCE)?
+        let _validity = tbs.expect(leaf_cert_der, DER_TAG_SEQUENCE)?
+        let _subject = tbs.expect(leaf_cert_der, DER_TAG_SEQUENCE)?
+        let spki_item = tbs.expect(leaf_cert_der, DER_TAG_SEQUENCE)?
+
+        if tbs.peek(leaf_cert_der) is .Some(tag) && tag == DER_TAG_CTX_ISSUER_UID {
+            let _ = tbs.next(leaf_cert_der)?
+        }
+        if tbs.peek(leaf_cert_der) is .Some(tag) && tag == DER_TAG_CTX_SUBJECT_UID {
+            let _ = tbs.next(leaf_cert_der)?
+        }
+        if tbs.peek(leaf_cert_der) is .Some(tag) && tag == DER_TAG_CTX_EXTENSIONS {
+            let _ = tbs.next(leaf_cert_der)?
+        }
+        tbs.finish()?
+        spki_item
+    } catch {
+        tls.BadDer { at } => fail Error.PublicKeyExtractFailed { msg: "invalid X.509 DER at offset $at" }
+        err => fail err
+    }
+}
+
+/// Extracts the leaf certificate's signing key (`Rsa`, `P256`, or `P384`) directly
+/// from its DER `SubjectPublicKeyInfo` without requiring strict WebPKI profile rules.
+priv fn extract_leaf_signing_key(leaf_cert_der: [u8]) -> LeafKey fails { Error } {
+    let spki_item = parse_leaf_spki_item(leaf_cert_der)?
+    let spki_off = spki_item.whole.off.to_u64()
+    let spki_len = spki_item.whole.len.to_u64()
+    if spki_off + spki_len > leaf_cert_der.len() {
+        fail Error.PublicKeyExtractFailed { msg: "certificate SPKI span out of bounds" }
+    }
+    try {
+        let top = tls.DerReader.new(leaf_cert_der)
+        let spki_r = top.enter(spki_item)?
+        let alg_item = spki_r.expect(leaf_cert_der, DER_TAG_SEQUENCE)?
+        let bs_item = spki_r.expect(leaf_cert_der, DER_TAG_BIT_STRING)?
+        spki_r.finish()?
+        let bits = tls.der_bits(leaf_cert_der, bs_item)?
+        if bits.unused != 0 || bits.bytes.len == 0 {
+            fail Error.PublicKeyExtractFailed { msg: "SubjectPublicKey BIT STRING invalid or empty" }
+        }
+        let alg_r = spki_r.enter(alg_item)?
+        let alg_oid_sp = tls.der_oid(leaf_cert_der, alg_r.expect(leaf_cert_der, DER_TAG_OID)?)?
+        let alg_oid = leaf_cert_der[alg_oid_sp.off.to_u64()..(alg_oid_sp.off.to_u64() + alg_oid_sp.len.to_u64())]
+        if std.bytes.eq(alg_oid, OID_RSA_ENCRYPTION) {
+            let bits_off = bits.bytes.off.to_u64()
+            let bits_len = bits.bytes.len.to_u64()
+            let key_der = leaf_cert_der[bits_off..(bits_off + bits_len)]
+            let kr = tls.DerReader.new(key_der)
+            let seq = kr.expect(key_der, DER_TAG_SEQUENCE)?
+            kr.finish()?
+            let fields = kr.enter(seq)?
+            let n_rel = tls.der_uint(key_der, fields.expect(key_der, DER_TAG_INTEGER)?)?
+            let e_rel = tls.der_uint(key_der, fields.expect(key_der, DER_TAG_INTEGER)?)?
+            fields.finish()?
+            let n = std.bytes.Span { off: (bits_off + n_rel.off.to_u64()).to_u32(), len: n_rel.len }
+            let e = std.bytes.Span { off: (bits_off + e_rel.off.to_u64()).to_u32(), len: e_rel.len }
+            return LeafKey.Rsa { n, e }
+        }
+        if std.bytes.eq(alg_oid, OID_EC_PUBLIC_KEY) {
+            let curve_sp = tls.der_oid(leaf_cert_der, alg_r.expect(leaf_cert_der, DER_TAG_OID)?)?
+            alg_r.finish()?
+            let curve_oid = leaf_cert_der[curve_sp.off.to_u64()..(curve_sp.off.to_u64() + curve_sp.len.to_u64())]
+            if std.bytes.eq(curve_oid, OID_SECP256R1) {
+                return LeafKey.P256 { point: bits.bytes }
+            }
+            if std.bytes.eq(curve_oid, OID_SECP384R1) {
+                return LeafKey.P384 { point: bits.bytes }
+            }
+            fail Error.PublicKeyExtractFailed { msg: "unsupported EC curve in leaf certificate" }
+        }
+        fail Error.PublicKeyExtractFailed { msg: "unsupported public key algorithm in leaf certificate" }
+    } catch {
+        tls.BadDer { at } => fail Error.PublicKeyExtractFailed { msg: "invalid SPKI DER at offset $at" }
+        err => fail err
+    }
+}
+
+/// Parses a DER-encoded X.509 leaf certificate (v1/v2/v3) and extracts its raw
 /// `subjectPublicKey` BIT STRING bytes (for MS-CSSP `pubKeyAuth`).
 pub fn extract_leaf_public_key(leaf_cert_der: [u8]) -> Vec<u8> fails { Error } {
-    let cert = try {
-        tls.Cert.parse(leaf_cert_der)?
-    } catch {
-        tls.CertRejected { fault, depth } => fail Error.PublicKeyExtractFailed { msg: "leaf certificate parse failed: ${std.text.show(fault)} at depth $depth" }
-    }
-    let off = cert.spki.off.to_u64()
-    let len = cert.spki.len.to_u64()
+    let spki_item = parse_leaf_spki_item(leaf_cert_der)?
+    let off = spki_item.whole.off.to_u64()
+    let len = spki_item.whole.len.to_u64()
     if off + len > leaf_cert_der.len() {
         fail Error.PublicKeyExtractFailed { msg: "certificate SPKI span out of bounds" }
     }

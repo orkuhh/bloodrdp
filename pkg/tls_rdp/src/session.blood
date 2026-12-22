@@ -43,6 +43,12 @@ pub fn TlsSession.peer_public_key(s: TlsSession) -> [u8] {
     s.info.peer_public_key.view_of()
 }
 
+/// Reports whether decrypted plaintext or unread ciphertext bytes are already buffered
+/// in memory (so callers can drain them before polling the underlying socket).
+pub fn TlsSession.has_buffered_data(s: TlsSession) -> bool {
+    s.plain_pos < s.rx_plain.len() || s.rx_cipher.len() > 0
+}
+
 priv fn draw_random_array32() -> [u8; 32] needs { std.sys.Random } fails { Error } {
     let v = try {
         std.sys.Random.bytes(32)?
@@ -202,14 +208,13 @@ priv fn verify_tls12_chain(
 
 priv fn connect_tls12(
     resolved_name: str,
-    version_policy: VersionPolicy,
     move verify_mode: VerifyMode,
 ) -> TlsSession needs { wire.Transport, wire.CertVerifier, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
     let client_random = draw_random_array32()?
     let x25519_priv = draw_random_array32()?
     let p256_priv = draw_p256_scalar()?
     let p384_priv = draw_p384_scalar()?
-    let client = Tls12Client.new(resolved_name, version_policy, client_random, x25519_priv, p256_priv, p384_priv)?
+    let client = Tls12Client.new(resolved_name, client_random, x25519_priv, p256_priv, p384_priv)?
     std.mem.volatile_zero(mut x25519_priv)
     std.mem.volatile_zero(mut p256_priv)
     std.mem.volatile_zero(mut p384_priv)
@@ -389,7 +394,7 @@ pub fn connect(move config: Config) -> TlsSession
     if use_tls13 {
         connect_tls13(resolved_name, move config.verify_mode)?
     } else {
-        connect_tls12(resolved_name, config.version_policy, move config.verify_mode)?
+        connect_tls12(resolved_name, move config.verify_mode)?
     }
 }
 

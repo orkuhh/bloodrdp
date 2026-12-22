@@ -1,0 +1,204 @@
+namespace viewer
+
+/// PS/2 Set-1 keyboard scancode mapped from a `ui.KeyIn` event.
+@derive(Copy, Eq, Show)
+pub struct Scancode {
+    pub code: u8
+    pub extended: bool
+}
+
+// Modifier PS/2 Set-1 scancodes (MS-RDPBCGR 2.2.8.1.2.2.1).
+pub const SC_LSHIFT: u8 = 0x2A
+pub const SC_LCTRL: u8 = 0x1D
+pub const SC_LALT: u8 = 0x38
+pub const SC_LWIN: u8 = 0x5B
+pub const SC_DELETE: u8 = 0x53
+
+/// Maps a `ui.KeyIn` key press/release to its US QWERTY PS/2 Set-1 scancode, or
+/// `.None` for non-ASCII characters that should be forwarded via `send_unicode`.
+pub fn map_key_to_scancode(key: ui.KeyIn) -> Option<Scancode> {
+    match key {
+        .Escape => .Some(Scancode { code: 0x01, extended: false })
+        .Backspace => .Some(Scancode { code: 0x0E, extended: false })
+        .Tab => .Some(Scancode { code: 0x0F, extended: false })
+        .Enter => .Some(Scancode { code: 0x1C, extended: false })
+        .Space => .Some(Scancode { code: 0x39, extended: false })
+        .Home => .Some(Scancode { code: 0x47, extended: true })
+        .Up => .Some(Scancode { code: 0x48, extended: true })
+        .PageUp => .Some(Scancode { code: 0x49, extended: true })
+        .Left => .Some(Scancode { code: 0x4B, extended: true })
+        .Right => .Some(Scancode { code: 0x4D, extended: true })
+        .End => .Some(Scancode { code: 0x4F, extended: true })
+        .Down => .Some(Scancode { code: 0x50, extended: true })
+        .PageDown => .Some(Scancode { code: 0x51, extended: true })
+        .Delete => .Some(Scancode { code: 0x53, extended: true })
+        .F { n } => map_fn_key(n)
+        .Char { ch } => map_ascii_to_scancode(ch)
+        .Hotkey { .. } => .None
+    }
+}
+
+priv fn map_fn_key(n: u8) -> Option<Scancode> {
+    match n {
+        1u8 => .Some(Scancode { code: 0x3B, extended: false })
+        2u8 => .Some(Scancode { code: 0x3C, extended: false })
+        3u8 => .Some(Scancode { code: 0x3D, extended: false })
+        4u8 => .Some(Scancode { code: 0x3E, extended: false })
+        5u8 => .Some(Scancode { code: 0x3F, extended: false })
+        6u8 => .Some(Scancode { code: 0x40, extended: false })
+        7u8 => .Some(Scancode { code: 0x41, extended: false })
+        8u8 => .Some(Scancode { code: 0x42, extended: false })
+        9u8 => .Some(Scancode { code: 0x43, extended: false })
+        10u8 => .Some(Scancode { code: 0x44, extended: false })
+        11u8 => .Some(Scancode { code: 0x57, extended: false })
+        12u8 => .Some(Scancode { code: 0x58, extended: false })
+        _ => .None
+    }
+}
+
+priv fn map_ascii_to_scancode(ch: u32) -> Option<Scancode> {
+    let lower: u32 = if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
+    let code: u8 = match lower {
+        // Number row & shifted symbols
+        49u32 => 0x02 // '1'
+        33u32 => 0x02 // '!'
+        50u32 => 0x03 // '2'
+        64u32 => 0x03 // '@'
+        51u32 => 0x04 // '3'
+        35u32 => 0x04 // '#'
+        52u32 => 0x05 // '4'
+        36u32 => 0x05 // '$'
+        53u32 => 0x06 // '5'
+        37u32 => 0x06 // '%'
+        54u32 => 0x07 // '6'
+        94u32 => 0x07 // '^'
+        55u32 => 0x08 // '7'
+        38u32 => 0x08 // '&'
+        56u32 => 0x09 // '8'
+        42u32 => 0x09 // '*'
+        57u32 => 0x0A // '9'
+        40u32 => 0x0A // '('
+        48u32 => 0x0B // '0'
+        41u32 => 0x0B // ')'
+        45u32 => 0x0C // '-'
+        95u32 => 0x0C // '_'
+        61u32 => 0x0D // '='
+        43u32 => 0x0D // '+'
+        // Top letter row
+        113u32 => 0x10 // 'q'
+        119u32 => 0x11 // 'w'
+        101u32 => 0x12 // 'e'
+        114u32 => 0x13 // 'r'
+        116u32 => 0x14 // 't'
+        121u32 => 0x15 // 'y'
+        117u32 => 0x16 // 'u'
+        105u32 => 0x17 // 'i'
+        111u32 => 0x18 // 'o'
+        112u32 => 0x19 // 'p'
+        91u32 => 0x1A // '['
+        123u32 => 0x1A // '{'
+        93u32 => 0x1B // ']'
+        125u32 => 0x1B // '}'
+        // Home row
+        97u32 => 0x1E // 'a'
+        115u32 => 0x1F // 's'
+        100u32 => 0x20 // 'd'
+        102u32 => 0x21 // 'f'
+        103u32 => 0x22 // 'g'
+        104u32 => 0x23 // 'h'
+        106u32 => 0x24 // 'j'
+        107u32 => 0x25 // 'k'
+        108u32 => 0x26 // 'l'
+        59u32 => 0x27 // ';'
+        58u32 => 0x27 // ':'
+        39u32 => 0x28 // '\''
+        34u32 => 0x28 // '"'
+        96u32 => 0x29 // '`'
+        126u32 => 0x29 // '~'
+        92u32 => 0x2B // '\\'
+        124u32 => 0x2B // '|'
+        // Bottom row
+        122u32 => 0x2C // 'z'
+        120u32 => 0x2D // 'x'
+        99u32 => 0x2E // 'c'
+        118u32 => 0x2F // 'v'
+        98u32 => 0x30 // 'b'
+        110u32 => 0x31 // 'n'
+        109u32 => 0x32 // 'm'
+        44u32 => 0x33 // ','
+        60u32 => 0x33 // '<'
+        46u32 => 0x34 // '.'
+        62u32 => 0x34 // '>'
+        47u32 => 0x35 // '/'
+        63u32 => 0x35 // '?'
+        _ => return .None
+    }
+    .Some(Scancode { code, extended: false })
+}
+
+/// Computes the centered aspect-preserving viewport rectangle inside `(avail_x, avail_y, avail_w, avail_h)`.
+@derive(Copy, Eq, Show)
+pub struct ViewportRect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+pub fn compute_viewport(
+    avail_x: f32,
+    avail_y: f32,
+    avail_w: f32,
+    avail_h: f32,
+    desk_w: u64,
+    desk_h: u64,
+) -> ViewportRect {
+    if avail_w <= 1.0 || avail_h <= 1.0 || desk_w == 0 || desk_h == 0 {
+        return ViewportRect { x: avail_x, y: avail_y, w: 0.0, h: 0.0 }
+    }
+    let dw = desk_w.to_f32()
+    let dh = desk_h.to_f32()
+    let sx = avail_w / dw
+    let sy = avail_h / dh
+    let scale = if sx < sy { sx } else { sy }
+    let w = dw * scale
+    let h = dh * scale
+    let x = avail_x + (avail_w - w) * 0.5
+    let y = avail_y + (avail_h - h) * 0.5
+    ViewportRect { x, y, w, h }
+}
+
+/// Maps a logical window pointer `(px, py)` inside `vp` to clamped remote desktop coordinates.
+pub fn map_pointer_to_desktop(
+    px: f32,
+    py: f32,
+    vp: ViewportRect,
+    desk_w: u64,
+    desk_h: u64,
+) -> Option<(u16, u16)> {
+    if vp.w <= 0.0 || vp.h <= 0.0 || desk_w == 0 || desk_h == 0 {
+        return .None
+    }
+    if px < vp.x || py < vp.y || px > vp.x + vp.w || py > vp.y + vp.h {
+        return .None
+    }
+    let nx = (px - vp.x) / vp.w
+    let ny = (py - vp.y) / vp.h
+    let max_x = desk_w - 1
+    let max_y = desk_h - 1
+    let rx_f = nx * desk_w.to_f32()
+    let ry_f = ny * desk_h.to_f32()
+    let rx: u64 = if rx_f <= 0.0 {
+        0
+    } else {
+        let u = rx_f.to_u64()
+        if u > max_x { max_x } else { u }
+    }
+    let ry: u64 = if ry_f <= 0.0 {
+        0
+    } else {
+        let u = ry_f.to_u64()
+        if u > max_y { max_y } else { u }
+    }
+    .Some((rx.to_u16(), ry.to_u16()))
+}

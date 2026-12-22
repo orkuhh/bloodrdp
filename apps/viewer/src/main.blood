@@ -1,0 +1,786 @@
+namespace viewer
+
+priv const TOOLBAR_H: f32 = 42.0
+priv const RESIZE_DEBOUNCE_NS: u64 = 250_000_000
+priv const BLOOD_RED: u32 = 0xDC1F3A
+priv const BG_DARK: u32 = 0x0E1014
+priv const BG_BAR: u32 = 0x161920
+priv const BG_CARD: u32 = 0x171A21
+priv const BG_INPUT: u32 = 0x101319
+priv const BORDER_SUBTLE: u32 = 0x2B303C
+priv const TEXT_MAIN: u32 = 0xF2F4F8
+priv const TEXT_MUTED: u32 = 0x8F98A8
+priv const STATUS_GREEN: u32 = 0x2ECC71
+
+@derive(Eq)
+priv enum Msg {
+    SetHost(str)
+    SetPort(str)
+    SetUser(str)
+    SetPassword(str)
+    SetWidth(str)
+    SetHeight(str)
+    ToggleNla
+    ToggleInsecure
+    ToggleRfx
+    ToggleCompression
+    ToggleGraphics
+    Connect
+    Disconnect
+    CtrlAltDel
+}
+
+priv struct AppState {
+    priv host: str
+    priv port: str
+    priv user: str
+    priv password: str
+    priv width_str: str
+    priv height_str: str
+    priv use_nla: bool
+    priv insecure: bool
+    priv enable_rfx: bool
+    priv enable_compression: bool
+    priv enable_graphics: bool
+    priv auto_connect: bool
+    priv connecting: bool
+    priv connected: bool
+    priv display_control_ready: bool
+    priv desk_w: u64
+    priv desk_h: u64
+    priv frames_decoded: u64
+    priv codec_label: str
+    priv status: str
+    priv error_msg: str
+    priv win_w: f32
+    priv win_h: f32
+    priv fb_image: ui.ImageId
+    priv want_connect: bool
+    priv want_disconnect: bool
+    priv want_cad: bool
+}
+
+priv struct CliConfig {
+    priv params: ConnectParams
+    priv auto_connect: bool = false
+    priv screenshot_path: str = ""
+    priv max_frames: u64 = 3
+    priv show_help: bool = false
+}
+
+priv fn parse_u64_or(raw: str, fallback: u64) -> u64 {
+    let t = raw.trim()
+    if t.is_empty() { return fallback }
+    let parsed: Option<u64> = try std.num.parse_u64(t)
+    parsed ?? fallback
+}
+
+priv fn parse_bool_env(opt: Option<str>, fallback: bool) -> bool {
+    if opt is .Some(raw) {
+        let v = raw.trim()
+        if v == "1" || v == "true" || v == "TRUE" || v == "yes" { return true }
+        if v == "0" || v == "false" || v == "FALSE" || v == "no" { return false }
+    }
+    fallback
+}
+
+priv fn parse_cli() -> CliConfig needs { std.sys.Env } {
+    let host = std.sys.Env.var("RDP_HOST") ?? "127.0.0.1"
+    let port = parse_u64_or(std.sys.Env.var("RDP_PORT") ?? "3389", 3389)
+    let user = std.sys.Env.var("RDP_USER") ?? ""
+    let password = std.sys.Env.var("RDP_PASSWORD") ?? ""
+    let width = parse_u64_or(std.sys.Env.var("RDP_WIDTH") ?? "1280", 1280)
+    let height = parse_u64_or(std.sys.Env.var("RDP_HEIGHT") ?? "720", 720)
+    let use_nla = parse_bool_env(std.sys.Env.var("RDP_NLA"), true)
+    let insecure = parse_bool_env(std.sys.Env.var("RDP_INSECURE"), false)
+    let enable_rfx = parse_bool_env(std.sys.Env.var("RDP_RFX"), true)
+    let enable_compression = parse_bool_env(std.sys.Env.var("RDP_COMPRESSION"), true)
+    let enable_graphics = parse_bool_env(std.sys.Env.var("RDP_GRAPHICS"), true)
+    let auto_connect = false
+    let screenshot_path = ""
+    let max_frames: u64 = 3
+    let show_help = false
+
+    let args = std.os.args()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            show_help = true
+        } else if a == "--host" && i + 1 < args.len() {
+            i += 1
+            host = args[i].clone()
+        } else if a == "--port" && i + 1 < args.len() {
+            i += 1
+            port = parse_u64_or(args[i], port)
+        } else if a == "--user" && i + 1 < args.len() {
+            i += 1
+            user = args[i].clone()
+        } else if a == "--password" && i + 1 < args.len() {
+            i += 1
+            password = args[i].clone()
+        } else if a == "--width" && i + 1 < args.len() {
+            i += 1
+            width = parse_u64_or(args[i], width)
+        } else if a == "--height" && i + 1 < args.len() {
+            i += 1
+            height = parse_u64_or(args[i], height)
+        } else if a == "--nla" {
+            use_nla = true
+        } else if a == "--no-nla" {
+            use_nla = false
+        } else if a == "--insecure" {
+            insecure = true
+        } else if a == "--no-rfx" {
+            enable_rfx = false
+        } else if a == "--no-compression" {
+            enable_compression = false
+        } else if a == "--no-graphics" {
+            enable_graphics = false
+        } else if a == "--connect" {
+            auto_connect = true
+        } else if a == "--screenshot" && i + 1 < args.len() {
+            i += 1
+            screenshot_path = args[i].clone()
+        } else if a == "--max-frames" && i + 1 < args.len() {
+            i += 1
+            max_frames = parse_u64_or(args[i], max_frames)
+        }
+        i += 1
+    }
+
+    CliConfig {
+        params: ConnectParams {
+            host,
+            port,
+            user,
+            password,
+            width,
+            height,
+            use_nla,
+            insecure,
+            enable_rfx,
+            enable_compression,
+            enable_graphics,
+        },
+        auto_connect,
+        screenshot_path,
+        max_frames,
+        show_help,
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("BloodRDP — single-binary native RDP viewer")
+    std.sys.Stdio.eprintln("usage: bloodrdp [options]")
+    std.sys.Stdio.eprintln("  --host <host>           RDP host (env: RDP_HOST)")
+    std.sys.Stdio.eprintln("  --port <port>           TCP port, default 3389 (env: RDP_PORT)")
+    std.sys.Stdio.eprintln("  --user <user>           Username or DOMAIN\\\\user (env: RDP_USER)")
+    std.sys.Stdio.eprintln("  --password <pw>         Password (env: RDP_PASSWORD)")
+    std.sys.Stdio.eprintln("  --width <px>            Desktop width, default 1280")
+    std.sys.Stdio.eprintln("  --height <px>           Desktop height, default 720")
+    std.sys.Stdio.eprintln("  --nla / --no-nla        Enable or disable NLA/CredSSP (default: on)")
+    std.sys.Stdio.eprintln("  --insecure              Skip TLS certificate verification (self-signed)")
+    std.sys.Stdio.eprintln("  --no-rfx                Disable RemoteFX/NSCodec capability")
+    std.sys.Stdio.eprintln("  --no-compression        Disable MPPC bulk compression")
+    std.sys.Stdio.eprintln("  --no-graphics           Disable MS-RDPEGFX pipeline")
+    std.sys.Stdio.eprintln("  --connect               Auto-connect immediately on launch")
+    std.sys.Stdio.eprintln("  --screenshot <out.ppm>  Headless connect, decode frames, save PPM, exit")
+    std.sys.Stdio.eprintln("  --max-frames <n>        Frames to decode before --screenshot (default: 3)")
+}
+
+priv layer StderrLog: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool {
+        level.severity() >= std.log.Level.Info.severity()
+    }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        if level.severity() >= std.log.Level.Info.severity() {
+            std.sys.Stdio.eprintln("[${level.as_str()}] $msg")
+        }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+    fn end_span(move _open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = _open.into_parts()
+    }
+}
+
+priv fn draw_field_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: str,
+    label_st: ui.StyleId,
+    field_st: ui.StyleId,
+    send: |move str| -> Msg,
+) {
+    v.col("${key}-wrap", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        v.text("${key}-lbl", label, label_st)
+        v.field(key, label, value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: field_st }, send)
+    }
+}
+
+priv fn draw_connect_view(s: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BG_DARK, 1.0)) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(BG_CARD, 1.0))
+        border: .Some(ui.Color.from_rgb(BORDER_SUBTLE, 1.0))
+        border_w: 1.0
+        radius: 12.0
+        pad: ui.Insets.all(24.0)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(22.0, ui.FACE_BOLD)
+        color: .Some(ui.Color.from_rgb(BLOOD_RED, 1.0))
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(ui.Color.from_rgb(TEXT_MUTED, 1.0))
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(ui.Color.from_rgb(TEXT_MUTED, 1.0))
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(BG_INPUT, 1.0))
+        border: .Some(ui.Color.from_rgb(BORDER_SUBTLE, 1.0))
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        color: .Some(ui.Color.from_rgb(TEXT_MAIN, 1.0))
+        font: ui.Font.sized(13.5, ui.FACE_REGULAR)
+    })
+    let err_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x3B151D, 1.0))
+        border: .Some(ui.Color.from_rgb(BLOOD_RED, 0.7))
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 8.0)
+        color: .Some(ui.Color.from_rgb(0xFFB3BE, 1.0))
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+    })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: root_st }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: 460.0 }, gap: 14.0, style: card_st }) { mut v =>
+            v.col("hdr", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("brand", "BLOODRDP", title_st)
+                v.text("subtitle", "Native Blood RDP client — TLS 1.2/1.3, NLA, RemoteFX, EGFX", sub_st)
+            }
+
+            if !s.error_msg.is_empty() {
+                v.text_box("err", s.error_msg, .Fill, .Hug, err_st)
+            }
+
+            v.row("host-row", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                v.col("host-col", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    draw_field_row(mut v, "host", "Host", s.host, lbl_st, field_st) { move t => Msg.SetHost(move t) }
+                }
+                v.col("port-col", ui.Box { w: .Fixed { pt: 92.0 }, gap: 4.0 }) { mut v =>
+                    draw_field_row(mut v, "port", "Port", s.port, lbl_st, field_st) { move t => Msg.SetPort(move t) }
+                }
+            }
+
+            v.row("cred-row", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                v.col("user-col", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    draw_field_row(mut v, "user", "Username", s.user, lbl_st, field_st) { move t => Msg.SetUser(move t) }
+                }
+                v.col("pass-col", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    draw_field_row(mut v, "password", "Password", s.password, lbl_st, field_st) { move t => Msg.SetPassword(move t) }
+                }
+            }
+
+            v.row("res-row", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                v.col("w-col", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    draw_field_row(mut v, "width", "Width", s.width_str, lbl_st, field_st) { move t => Msg.SetWidth(move t) }
+                }
+                v.col("h-col", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    draw_field_row(mut v, "height", "Height", s.height_str, lbl_st, field_st) { move t => Msg.SetHeight(move t) }
+                }
+            }
+
+            v.col("opts", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                ui.kit.switch_compact(mut v, "sw-nla", "NLA / CredSSP", s.use_nla, .ToggleNla, .Dark)
+                ui.kit.switch_compact(mut v, "sw-insec", "Skip TLS certificate validation", s.insecure, .ToggleInsecure, .Dark)
+                ui.kit.switch_compact(mut v, "sw-rfx", "RemoteFX / NSCodec", s.enable_rfx, .ToggleRfx, .Dark)
+                ui.kit.switch_compact(mut v, "sw-comp", "MPPC bulk compression", s.enable_compression, .ToggleCompression, .Dark)
+                ui.kit.switch_compact(mut v, "sw-gfx", "MS-RDPEGFX pipeline", s.enable_graphics, .ToggleGraphics, .Dark)
+            }
+
+            let btn_label = if s.connecting { "Connecting..." } else { "Connect" }
+            let btn_spec = ui.kit.ButtonStyle {
+                kind: .Primary
+                size: .Lg
+                fill: true
+                disabled: s.connecting || s.host.trim().is_empty()
+            }
+            ui.kit.button(mut v, "connect-btn", btn_label, btn_spec, .Dark, .Connect)
+            v.key(.Enter, ui.Mods {}, .Connect)
+        }
+    }
+}
+
+priv fn draw_desktop_view(s: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x090B0E, 1.0)) })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(BG_BAR, 1.0))
+        border: .Some(ui.Color.from_rgb(BORDER_SUBTLE, 1.0))
+        border_w: 1.0
+        pad: ui.Insets.xy(12.0, 0.0)
+    })
+    let dot_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(STATUS_GREEN, 1.0))
+        radius: 4.0
+    })
+    let host_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(ui.Color.from_rgb(TEXT_MAIN, 1.0))
+    })
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(ui.Color.from_rgb(TEXT_MUTED, 1.0))
+    })
+
+    let avail_h = if s.win_h > TOOLBAR_H { s.win_h - TOOLBAR_H } else { 1.0 }
+    let vp = compute_viewport(0.0, TOOLBAR_H, s.win_w, avail_h, s.desk_w, s.desk_h)
+
+    v.col("desk-root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.row("toolbar", ui.Box { w: .Fill, h: .Fixed { pt: TOOLBAR_H }, gap: 10.0, align: .Center, style: bar_st }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+            v.text("target", "${s.host}:${s.port}", host_st)
+            v.text("meta", "${s.desk_w}x${s.desk_h}  ·  ${s.codec_label}  ·  ${s.frames_decoded} frames", meta_st)
+            v.row("spacer", ui.Box { w: .Fill }) { mut _v => () }
+            ui.kit.button(mut v, "cad-btn", "Ctrl+Alt+Del", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .CtrlAltDel)
+            ui.kit.button(mut v, "disc-btn", "Disconnect", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, .Disconnect)
+        }
+        v.col("viewport-wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            if vp.w > 0.0 && vp.h > 0.0 && !s.fb_image.is_none() {
+                v.image("rdp-fb", ui.Size { w: vp.w, h: vp.h }, s.fb_image)
+            } else {
+                v.text("wait", "Waiting for remote desktop frame...", meta_st)
+            }
+        }
+    }
+}
+
+priv fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    if s.connected {
+        draw_desktop_view(s, mut v)
+    } else {
+        draw_connect_view(s, mut v)
+    }
+}
+
+priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .SetHost(t) => s.host = move t
+        .SetPort(t) => s.port = move t
+        .SetUser(t) => s.user = move t
+        .SetPassword(t) => s.password = move t
+        .SetWidth(t) => s.width_str = move t
+        .SetHeight(t) => s.height_str = move t
+        .ToggleNla => s.use_nla = !s.use_nla
+        .ToggleInsecure => s.insecure = !s.insecure
+        .ToggleRfx => s.enable_rfx = !s.enable_rfx
+        .ToggleCompression => s.enable_compression = !s.enable_compression
+        .ToggleGraphics => s.enable_graphics = !s.enable_graphics
+        .Connect => {
+            if !s.connecting && !s.connected && !s.host.trim().is_empty() {
+                s.error_msg = ""
+                s.want_connect = true
+            }
+        }
+        .Disconnect => {
+            s.want_disconnect = true
+        }
+        .CtrlAltDel => {
+            s.want_cad = true
+        }
+    }
+    move cmds
+}
+
+priv fn route_ui_event(
+    mut sh: ui.Window,
+    ev: ui.engine.HostEvent,
+    mut w: ui.Scene<Msg>,
+    mut app: AppState,
+) -> bool needs { ui.WindowHost } {
+    let (drv, pump) = ui.engine.RouteDriver.begin_step(mut sh, ev, mut w)
+    let done = false
+    defer { if !done { drv.abort(mut w) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw_app(app, mut w.draft)
+                let (next_d, next_p) = ui.engine.RouteDriver.after_step_draw(move drv, mut sh, mut w)
+                drv = move next_d
+                pump = move next_p
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut w)
+                let sink2 = on_msg(mut app, move msg, move sink)
+                ui.dispatch_commit(mut w, move sink2)
+                pump = .Draw
+            }
+        }
+    }
+    done = true
+    drv.alive()
+}
+
+priv fn send_input_cmd(
+    cmd_ch: std.sync.Channel<InputCmd>,
+    screen: Shared<Mutex<SharedScreen>>,
+    cmd: InputCmd,
+) {
+    let _ = cmd_ch.try_send(cmd)
+    wake_worker(screen)
+}
+
+priv fn handle_desktop_event(
+    ev: ui.engine.HostEvent,
+    app: AppState,
+    cmd_ch: std.sync.Channel<InputCmd>,
+    screen: Shared<Mutex<SharedScreen>>,
+) -> bool {
+    let avail_h = if app.win_h > TOOLBAR_H { app.win_h - TOOLBAR_H } else { 1.0 }
+    let vp = compute_viewport(0.0, TOOLBAR_H, app.win_w, avail_h, app.desk_w, app.desk_h)
+
+    if ev.kind == ui.engine.EV_MOVE {
+        let px = ev.a.to_f32() / 16.0
+        let py = ev.b.to_f32() / 16.0
+        if py < TOOLBAR_H { return false }
+        if map_pointer_to_desktop(px, py, vp, app.desk_w, app.desk_h) is .Some((rx, ry)) {
+            send_input_cmd(cmd_ch, screen, .MouseMove { x: rx, y: ry })
+            return true
+        }
+        return false
+    }
+
+    if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+        let px = ev.a.to_f32() / 16.0
+        let py = ev.b.to_f32() / 16.0
+        if py < TOOLBAR_H { return false }
+        if map_pointer_to_desktop(px, py, vp, app.desk_w, app.desk_h) is .Some((rx, ry)) {
+            let btn: u8 = match ui.engine.button_from_mods(ev.mods) {
+                .Right => 1u8
+                .Middle => 2u8
+                _ => 0u8
+            }
+            let down = ev.kind == ui.engine.EV_DOWN
+            send_input_cmd(cmd_ch, screen, .MouseButton { x: rx, y: ry, button: btn, down })
+            return true
+        }
+        return false
+    }
+
+    if ev.kind == ui.engine.EV_SCROLL {
+        let dy = ev.b
+        let dx = ev.a
+        let rx = (app.desk_w / 2).to_u16()
+        let ry = (app.desk_h / 2).to_u16()
+        if dy != 0 {
+            let step: i16 = if dy > 0 { 120i16 } else { -120i16 }
+            send_input_cmd(cmd_ch, screen, .MouseWheel { x: rx, y: ry, delta: step, horizontal: false })
+        }
+        if dx != 0 {
+            let step: i16 = if dx > 0 { 120i16 } else { -120i16 }
+            send_input_cmd(cmd_ch, screen, .MouseWheel { x: rx, y: ry, delta: step, horizontal: true })
+        }
+        return true
+    }
+
+    if ev.kind == ui.engine.EV_MODS {
+        let m = ui.engine.mac_mods(ev.mods)
+        send_input_cmd(cmd_ch, screen, .ModSync { shift: m.shift, ctrl: m.ctrl, alt: m.opt, win: m.cmd })
+        return true
+    }
+
+    if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_KEY_UP {
+        let m = ui.engine.mac_mods(ev.mods)
+        let key = ui.engine.mac_key(ev.a)
+        let down = ev.kind == ui.engine.EV_KEY
+        // Allow Cmd+Q to close the native app cleanly.
+        if m.cmd && (key is .Char { ch: 113u32 } || key is .Char { ch: 81u32 }) {
+            return false
+        }
+        send_input_cmd(cmd_ch, screen, .ModSync { shift: m.shift, ctrl: m.ctrl, alt: m.opt, win: m.cmd })
+        match map_key_to_scancode(key) {
+            .Some(sc) => {
+                send_input_cmd(cmd_ch, screen, .Key { scancode: sc.code, extended: sc.extended, down })
+            }
+            .None => {
+                if key is .Char { ch } && ch > 0u32 && ch <= 0xFFFFu32 {
+                    send_input_cmd(cmd_ch, screen, .Unicode { code_point: ch.to_u16(), down })
+                }
+            }
+        }
+        return true
+    }
+
+    if ev.kind == ui.engine.EV_TEXT {
+        let scalar = if ev.b > 0 { ev.b.to_u32() } else { 0u32 }
+        // Only send non-ASCII via EV_TEXT; ASCII was already sent via EV_KEY scancodes.
+        if scalar >= 128u32 && scalar <= 0xFFFFu32 {
+            let cp = scalar.to_u16()
+            send_input_cmd(cmd_ch, screen, .Unicode { code_point: cp, down: true })
+            send_input_cmd(cmd_ch, screen, .Unicode { code_point: cp, down: false })
+        }
+        return true
+    }
+
+    false
+}
+
+priv fn make_connect_params(s: AppState) -> ConnectParams {
+    ConnectParams {
+        host: s.host.trim(),
+        port: parse_u64_or(s.port, 3389),
+        user: s.user.clone(),
+        password: s.password.clone(),
+        width: parse_u64_or(s.width_str, 1280),
+        height: parse_u64_or(s.height_str, 720),
+        use_nla: s.use_nla,
+        insecure: s.insecure,
+        enable_rfx: s.enable_rfx,
+        enable_compression: s.enable_compression,
+        enable_graphics: s.enable_graphics,
+    }
+}
+
+priv fn run_gui(move cli: CliConfig) -> u8
+    needs { ui.WindowHost, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, std.tasks.Tasks, std.Log } {
+    let init_w: f32 = 1280.0
+    let init_h: f32 = 762.0
+    let sh = ui.Window.open(
+        init_w,
+        init_h,
+        "BloodRDP",
+        .Dark,
+        ui.SurfaceMode.Standard { min_w_pt: 640.0, min_h_pt: 480.0 },
+    )
+    if !sh.is_open() {
+        return 2u8
+    }
+    defer sh.close()
+
+    let scene = ui.Scene.open<Msg>(1024, init_w, init_h)
+    let text = ui.OutlineText {}
+    let slot = ui.ExternalSlot.new(1u32) ?? ui.ExternalSlot { raw: 1u32 }
+    let fb_img = ui.ImageId.external(slot)
+
+    let app = AppState {
+        host: cli.params.host,
+        port: "${cli.params.port}",
+        user: cli.params.user,
+        password: cli.params.password,
+        width_str: "${cli.params.width}",
+        height_str: "${cli.params.height}",
+        use_nla: cli.params.use_nla,
+        insecure: cli.params.insecure,
+        enable_rfx: cli.params.enable_rfx,
+        enable_compression: cli.params.enable_compression,
+        enable_graphics: cli.params.enable_graphics,
+        auto_connect: cli.auto_connect,
+        connecting: false,
+        connected: false,
+        display_control_ready: false,
+        desk_w: cli.params.width,
+        desk_h: cli.params.height,
+        frames_decoded: 0,
+        codec_label: "idle",
+        status: "Ready",
+        error_msg: "",
+        win_w: init_w,
+        win_h: init_h,
+        fb_image: fb_img,
+        want_connect: cli.auto_connect,
+        want_disconnect: false,
+        want_cad: false,
+    }
+
+    let ev_buf: [ui.engine.HostEvent; 64] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }; 64]
+    let upload_buf: Vec<u8> = []
+    let last_rev: u64 = 0
+    let pending_resize_at: u64 = 0
+    let pending_resize_w: u64 = 0
+    let pending_resize_h: u64 = 0
+
+    let _ = scene.step_host_with(app, mut sh) { a, mut v => draw_app(a, mut v) }
+
+    let screen = Shared.new_mutex(SharedScreen.new(app.desk_w, app.desk_h))
+    let req_ch = std.sync.Channel.new<ConnectParams>(4)
+    let cmd_ch = std.sync.Channel.new<InputCmd>(256)
+    defer std.sync.Channel.release(move cmd_ch)
+    defer std.sync.Channel.release(move req_ch)
+    defer Shared.release_mutex_with(move screen) { move s => SharedScreen.cleanup(move s) }
+
+    scope {
+        let worker = fork {
+            let sc_w = screen.share()
+            let req_rx = req_ch.with_receiver { r => r.share() }
+            let cmd_rx = cmd_ch.with_receiver { r => r.share() }
+            run_rdp_worker_loop(move sc_w, move req_rx, move cmd_rx)
+        }
+
+        let alive = true
+        while alive && sh.is_open() {
+            // Start a new background RDP session when requested.
+            if app.want_connect {
+                app.want_connect = false
+                if !app.connecting && !app.connected {
+                    let params = make_connect_params(app)
+                    Shared.with_mutex(screen) { mut s =>
+                        s.error = .None
+                        s.status = "Connecting..."
+                        s.connected = false
+                        s.finished = false
+                        s.display_control_ready = false
+                        s.frames_decoded = 0
+                        s.codec_label = "idle"
+                    }
+                    let _ = req_ch.try_send(move params)
+                    app.connecting = true
+                    app.connected = false
+                    app.error_msg = ""
+                    app.status = "Connecting..."
+                    scene.invalidate()
+                }
+            }
+
+            // Handle Disconnect button.
+            if app.want_disconnect {
+                app.want_disconnect = false
+                send_input_cmd(cmd_ch, screen, .Disconnect)
+            }
+
+            // Handle Ctrl+Alt+Del button.
+            if app.want_cad {
+                app.want_cad = false
+                if app.connected {
+                    send_input_cmd(cmd_ch, screen, .CtrlAltDel)
+                }
+            }
+
+            // Sync framebuffer pixels & status from the background worker.
+            let need_redraw = false
+            let (conn, fin, dcr, rev, fdec, dw, dh, codec_lbl, err_opt) = Shared.with_mutex(screen) { s =>
+                let copied = false
+                if s.frame_rev != last_rev && s.rgba.len() > 0 {
+                    if upload_buf.len() != s.rgba.len() {
+                        upload_buf = std.Vec.zeroed_u8(s.rgba.len())
+                    }
+                    let n = s.rgba.len()
+                    let _ = std.slice.copy_bytes(mut upload_buf.slice_mut(0, n), s.rgba.view_of()[0..n])
+                    copied = true
+                }
+                let rev_out = if copied { s.frame_rev } else { last_rev }
+                (s.connected, s.finished, s.display_control_ready, rev_out, s.frames_decoded, s.width, s.height, s.codec_label.clone(), s.error.clone())
+            }
+            if rev != last_rev && dw > 0 && dh > 0 && upload_buf.len() >= dw * dh * 4 {
+                let _ = sh.upload_external(slot, upload_buf.view_of()[0..(dw * dh * 4)], dw, dh, .Rgba8)
+                last_rev = rev
+                app.desk_w = dw
+                app.desk_h = dh
+                app.frames_decoded = fdec
+                app.codec_label = codec_lbl
+                need_redraw = true
+            }
+            if app.connected != conn || app.display_control_ready != dcr {
+                app.connected = conn
+                app.connecting = !conn && !fin && app.connecting
+                app.display_control_ready = dcr
+                let title = if conn { "BloodRDP — ${app.host}:${app.port}" } else { "BloodRDP" }
+                let _ = sh.set_title(title)
+                need_redraw = true
+            }
+            if err_opt is .Some(emsg) && app.error_msg != emsg {
+                app.error_msg = emsg
+                need_redraw = true
+            }
+            if fin && (app.connecting || app.connected) {
+                app.connecting = false
+                app.connected = false
+                app.display_control_ready = false
+                let _ = sh.set_title("BloodRDP")
+                need_redraw = true
+            }
+
+            // Debounced dynamic resize via MS-RDPEDISP.
+            if pending_resize_at != 0 && app.connected && app.display_control_ready {
+                let now = std.sys.Clock.now()
+                if now >= pending_resize_at {
+                    pending_resize_at = 0
+                    send_input_cmd(cmd_ch, screen, .Resize { width: pending_resize_w, height: pending_resize_h })
+                }
+            }
+
+            if need_redraw {
+                scene.invalidate()
+                let _ = scene.step_host_with(app, mut sh) { a, mut v => draw_app(a, mut v) }
+            }
+
+            // Poll native macOS events (16ms budget for 60 FPS frame sync).
+            let n = sh.poll_window(16u64, mut ev_buf, mut scene, text)
+            for i in 0..n {
+                let ev = ev_buf[i]
+                if ev.kind == ui.engine.EV_QUIT {
+                    alive = false
+                    break
+                }
+                if ev.kind == ui.engine.EV_RESIZE {
+                    app.win_w = ev.a.to_f32() / 16.0
+                    app.win_h = ev.b.to_f32() / 16.0
+                    if app.connected && app.display_control_ready && app.win_w >= 200.0 && app.win_h > TOOLBAR_H + 200.0 {
+                        let rw = (app.win_w.to_u64() / 2) * 2
+                        let rh = ((app.win_h - TOOLBAR_H).to_u64() / 2) * 2
+                        if rw >= 200 && rh >= 200 {
+                            pending_resize_w = rw
+                            pending_resize_h = rh
+                            pending_resize_at = std.sys.Clock.now() + RESIZE_DEBOUNCE_NS
+                        }
+                    }
+                    if !route_ui_event(mut sh, ev, mut scene, mut app) {
+                        alive = false
+                        break
+                    }
+                    continue
+                }
+                if app.connected && handle_desktop_event(ev, app, cmd_ch, screen) {
+                    continue
+                }
+                if !route_ui_event(mut sh, ev, mut scene, mut app) {
+                    alive = false
+                    break
+                }
+            }
+            if alive && scene.wants_frame() {
+                let _ = scene.step_host_with(app, mut sh) { a, mut v => draw_app(a, mut v) }
+            }
+        }
+
+        // Signal worker to disconnect and stop before joining the scope.
+        let _ = cmd_ch.try_send(.Disconnect)
+        std.sync.Channel.close(cmd_ch)
+        std.sync.Channel.close(req_ch)
+        wake_worker(screen)
+        std.tasks.Task.join_ok(move worker)
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, StderrLog } {
+        let cli = parse_cli()
+        if cli.show_help {
+            print_usage()
+            return 0u8
+        }
+        if !cli.screenshot_path.is_empty() {
+            return run_headless_screenshot(move cli.params, cli.screenshot_path, cli.max_frames)
+        }
+        run_gui(move cli)
+    }
+}

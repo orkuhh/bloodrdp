@@ -33,6 +33,7 @@ pub struct ClientConfig {
     pub performance_flags: u32 = 0
     pub console_session: bool = false
     pub enable_rfx: bool = false
+    pub enable_bulk_compression: bool = true
     pub enable_display_control: bool = false
     pub enable_graphics: bool = false
     pub enable_audio: bool = false
@@ -115,6 +116,10 @@ pub fn ClientConfig.with_tls_verify_mode(
 
 pub fn ClientConfig.with_prefer_tls13(move c: ClientConfig, prefer: bool) -> ClientConfig {
     ClientConfig { prefer_tls13: prefer, ..c }
+}
+
+pub fn ClientConfig.with_bulk_compression(move c: ClientConfig, enable: bool) -> ClientConfig {
+    ClientConfig { enable_bulk_compression: enable, ..c }
 }
 
 pub fn ClientConfig.with_domain(move c: ClientConfig, domain: str) -> ClientConfig {

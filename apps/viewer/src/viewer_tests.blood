@@ -1,0 +1,121 @@
+namespace viewer
+
+test "keymap maps named, extended, function, and ASCII keys to PS/2 Set-1 scancodes" {
+    assert map_key_to_scancode(.Escape) == .Some(Scancode { code: 0x01, extended: false })
+    assert map_key_to_scancode(.Enter) == .Some(Scancode { code: 0x1C, extended: false })
+    assert map_key_to_scancode(.Space) == .Some(Scancode { code: 0x39, extended: false })
+    assert map_key_to_scancode(.Up) == .Some(Scancode { code: 0x48, extended: true })
+    assert map_key_to_scancode(.Delete) == .Some(Scancode { code: 0x53, extended: true })
+    assert map_key_to_scancode(.F { n: 1u8 }) == .Some(Scancode { code: 0x3B, extended: false })
+    assert map_key_to_scancode(.F { n: 12u8 }) == .Some(Scancode { code: 0x58, extended: false })
+    assert map_key_to_scancode(.Char { ch: 97u32 }) == .Some(Scancode { code: 0x1E, extended: false })
+    assert map_key_to_scancode(.Char { ch: 65u32 }) == .Some(Scancode { code: 0x1E, extended: false })
+    // Non-ASCII scalar falls back to Unicode path.
+    assert map_key_to_scancode(.Char { ch: 0x00F3u32 }) == .None
+}
+
+test "viewport aspect fit and pointer coordinate mapping clamp strictly inside desktop bounds" {
+    let vp = compute_viewport(0.0, 40.0, 1280.0, 720.0, 1280, 720)
+    assert vp.x == 0.0 && vp.y == 40.0 && vp.w == 1280.0 && vp.h == 720.0
+
+    // Letterboxed 16:9 desktop inside a taller 1280x960 container.
+    let vp2 = compute_viewport(0.0, 40.0, 1280.0, 960.0, 1280, 720)
+    assert vp2.w == 1280.0 && vp2.h == 720.0 && vp2.y == 160.0
+
+    assert map_pointer_to_desktop(0.0, 40.0, vp, 1280, 720) == .Some((0u16, 0u16))
+    assert map_pointer_to_desktop(640.0, 400.0, vp, 1280, 720) == .Some((640u16, 360u16))
+    assert map_pointer_to_desktop(1280.0, 760.0, vp, 1280, 720) == .Some((1279u16, 719u16))
+    // Above viewport (toolbar area) returns None.
+    assert map_pointer_to_desktop(100.0, 10.0, vp, 1280, 720) == .None
+}
+
+test "framebuffer applies Fast-Path raw 32bpp bitmap update and fragmented reassembly" {
+    let fb = Framebuffer.new(8, 8)
+    // Build a 2x2 raw BGRA32 bitmap rect at (2, 1)..(3, 2) with bright red (B=0, G=0, R=255, A=0).
+    let bm_payload = std.bytes.Bytes.new()
+    bm_payload.push_u16_le(fastpath.UPDATE_TYPE_BITMAP)
+    bm_payload.push_u16_le(1) // 1 rect
+    bm_payload.push_u16_le(2) // destLeft
+    bm_payload.push_u16_le(1) // destTop
+    bm_payload.push_u16_le(3) // destRight (inclusive)
+    bm_payload.push_u16_le(2) // destBottom (inclusive)
+    bm_payload.push_u16_le(2) // width
+    bm_payload.push_u16_le(2) // height
+    bm_payload.push_u16_le(32) // bpp
+    bm_payload.push_u16_le(0) // raw uncompressed
+    bm_payload.push_u16_le(16) // 2*2*4 bytes
+    for _ in 0..4 {
+        bm_payload.push_bytes([0x10u8, 0x20, 0xE0, 0x00])
+    }
+    let body = bm_payload.view_of()
+
+    // Split across FRAGMENT_FIRST and FRAGMENT_LAST to test reassembly.
+    let split = body.len() / 2
+    let p1 = std.bytes.Bytes.new()
+    p1.push_byte(fastpath.UpdateCode.Bitmap.to_u8() | (fastpath.FRAGMENT_FIRST << 4))
+    p1.push_u16_le(split.to_u16())
+    p1.push_bytes(body[0..split])
+
+    let p2 = std.bytes.Bytes.new()
+    p2.push_byte(fastpath.UpdateCode.Bitmap.to_u8() | (fastpath.FRAGMENT_LAST << 4))
+    p2.push_u16_le((body.len() - split).to_u16())
+    p2.push_bytes(body[split..body.len()])
+
+    assert !fb.apply_display_update(p1.view_of())
+    assert fb.apply_display_update(p2.view_of())
+    assert fb.frames_decoded == 1
+    assert fb.last_codec == "Bitmap"
+
+    // Check pixel at (2, 1): RGBA = (0xE0, 0x20, 0x10, 0xFF).
+    let off = (1 * 8 + 2) * 4
+    assert fb.rgba[off] == 0xE0
+    assert fb.rgba[off + 1] == 0x20
+    assert fb.rgba[off + 2] == 0x10
+    assert fb.rgba[off + 3] == 0xFF
+}
+
+test "framebuffer applies MS-RDPEGFX CreateSurface, MapSurfaceToOutput, SolidFill, and EndFrame" {
+    let fb = Framebuffer.new(16, 16)
+    let stream = std.bytes.Bytes.new()
+
+    // CreateSurface (id=1, 16x16, XRGB_8888)
+    stream.push_u16_le(rdpegfx.CMD_CREATE_SURFACE)
+    stream.push_u16_le(0)
+    stream.push_u32_le(15)
+    stream.push_u16_le(1)
+    stream.push_u16_le(16)
+    stream.push_u16_le(16)
+    stream.push_byte(rdpegfx.PIXEL_FORMAT_XRGB8888)
+
+    // MapSurfaceToOutput (id=1, origin 0,0)
+    stream.push_u16_le(rdpegfx.CMD_MAP_SURFACE_TO_OUTPUT)
+    stream.push_u16_le(0)
+    stream.push_u32_le(20)
+    stream.push_u16_le(1)
+    stream.push_u16_le(0)
+    stream.push_u32_le(0)
+    stream.push_u32_le(0)
+
+    // SolidFill on surface 1: rect (4, 4, 8, 8) with crimson (R=0xDC, G=0x1F, B=0x3A)
+    let fill = rdpegfx.build_solid_fill(
+        1,
+        rdpegfx.Color32 { b: 0x3A, g: 0x1F, r: 0xDC, xa: 0xFF },
+        [rdpegfx.Rect { left: 4, top: 4, right: 8, bottom: 8 }],
+    )
+    stream.push_bytes(fill.view_of())
+
+    // EndFrame (frame_id=42)
+    stream.push_u16_le(rdpegfx.CMD_END_FRAME)
+    stream.push_u16_le(0)
+    stream.push_u32_le(12)
+    stream.push_u32_le(42)
+
+    let (changed, acks) = fb.apply_graphics_pdus(stream.view_of())
+    assert changed
+    assert acks.len() == 1 && acks[0] == 42
+    let off = (5 * 16 + 5) * 4
+    assert fb.rgba[off] == 0xDC
+    assert fb.rgba[off + 1] == 0x1F
+    assert fb.rgba[off + 2] == 0x3A
+    assert fb.rgba[off + 3] == 0xFF
+}
