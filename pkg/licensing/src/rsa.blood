@@ -346,14 +346,12 @@ pub fn rsa_encrypt_le(key: RsaPublicKey, data: [u8]) -> Vec<u8> fails { Error } 
     let cipher_be = rsa_modpow_be(base_be, key.exponent, key.modulus_be)?
     std.mem.volatile_zero(mut base_be)
     let size = cipher_be.len()
-    let out: Vec<u8> = Vec.with_capacity<u8>(size + 8)
+    let out = std.bytes.Bytes.with_capacity(size + 8)
     let j = size
     while j > 0 {
         j -= 1
-        out.push(cipher_be[j])
+        out.push_byte(cipher_be[j])
     }
-    for _ in 0..8 {
-        out.push(0)
-    }
-    out
+    out.resize(size + 8, 0)
+    std.bytes.Bytes.into_vec(move out)
 }

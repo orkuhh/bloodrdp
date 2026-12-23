@@ -121,11 +121,9 @@ pub fn extract_subject_public_key(spki_der: [u8]) -> Vec<u8> fails { Error } {
         }
         let off = bits.bytes.off.to_u64()
         let len = bits.bytes.len.to_u64()
-        let out = Vec.with_capacity<u8>(len)
-        for i in off..(off + len) {
-            out.push(spki_der[i])
-        }
-        out
+        let out = std.bytes.Bytes.with_capacity(len)
+        out.push_bytes(spki_der[off..(off + len)])
+        std.bytes.Bytes.into_vec(move out)
     } catch {
         tls.BadDer { at } => fail Error.PublicKeyExtractFailed { msg: "invalid DER in SubjectPublicKeyInfo at offset $at" }
         err => fail err

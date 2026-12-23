@@ -118,8 +118,8 @@ pub fn ClientCoreData.new(selected_protocol: u32, desktop_width: u16, desktop_he
     let name_utf16 = wire.encode_utf16_le(PROJECT_NAME)
     let name_buf: [u8; 32] = [0; 32]
     let n = if name_utf16.len() < 32 { name_utf16.len() } else { 32 }
-    for i in 0..n {
-        name_buf[i] = name_utf16[i]
+    if n > 0 {
+        let _ = std.slice.copy_bytes(mut name_buf[0..n], name_utf16[0..n])
     }
 
     let phys_w = (desktop_width.to_f64() * 25.4 / 96.0).to_u32()

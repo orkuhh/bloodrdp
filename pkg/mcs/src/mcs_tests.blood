@@ -211,3 +211,39 @@ test "connect_initial and connect_response round-trip" {
         assert user_data.len() == 0
     }
 }
+
+test "decode_connect_response validates BER outer and userData lengths" {
+    let gcc_resp: [u8; 22] = [
+        0x00, 0x05, 0x00, 20, 124, 0, 1, 0x0E, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00,
+        'M', 'c', 'D', 'n', 0x00,
+    ]
+    let params = std.bytes.Bytes.new()
+    DomainParameters.target_default().encode_into(mut params)
+    let body = std.bytes.Bytes.new()
+    body.push_bytes([encoding.TAG_ENUMERATED, 0x01, RT_SUCCESSFUL])
+    encoding.ber_write_integer_into(0, mut body)
+    if (try encoding.ber_write_sequence_into(params.view_of(), mut body)) is .Err(e) {
+        fail Error.Encoding(e)
+    }
+    if (try encoding.ber_write_octet_string_into(gcc_resp, mut body)) is .Err(e) {
+        fail Error.Encoding(e)
+    }
+    let resp_pdu = std.bytes.Bytes.new()
+    if (try encoding.ber_write_application_tag_into(CONNECT_RESPONSE, body.len(), mut resp_pdu)) is .Err(e) {
+        fail Error.Encoding(e)
+    }
+    resp_pdu.push_bytes(body.view_of())
+
+    // 1. Inflated outer BER length exceeding packet length must fail.
+    let bad_outer = std.bytes.Bytes.new()
+    bad_outer.push_bytes(resp_pdu.view_of())
+    bad_outer.set(2, 0x7F)
+    assert (try decode_connect_response(bad_outer.view_of())) is .Err(.Malformed { .. })
+
+    // 2. Inflated inner GCC userData OCTET STRING length exceeding packet length must fail.
+    let bad_ud = std.bytes.Bytes.new()
+    bad_ud.push_bytes(resp_pdu.view_of())
+    let ud_len_off = bad_ud.len() - gcc_resp.len() - 1
+    bad_ud.set(ud_len_off, 0x7F)
+    assert (try decode_connect_response(bad_ud.view_of())) is .Err(.Malformed { .. })
+}

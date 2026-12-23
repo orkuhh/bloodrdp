@@ -166,7 +166,11 @@ pub fn ChannelDefragmenter.process(
         if d.buf.len() > 0 {
             out.push_bytes(d.buf.view_of())
         }
-        d.buf.clear()
+        if d.buf.cap() > MAX_REUSED_BUF_BYTES {
+            d.buf = std.bytes.Bytes.new()
+        } else {
+            d.buf.clear()
+        }
         return .Some(std.bytes.Bytes.into_vec(move out))
     }
     .None

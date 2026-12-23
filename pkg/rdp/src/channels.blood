@@ -145,17 +145,38 @@ pub fn Client.handle_static_channel_data(mut c: Client, channel_id: u16, data: [
     let flags = std.bytes.load_u32_le(data, 4)
     let cf = ((flags >> 16) & 0xFF).to_u8()
     let raw_chunk = data[8..data.len()]
-    let decomp_chunk: Vec<u8> = []
-    let has_decomp = false
+    let svc_dbuf = std.mem.replace(mut c.svc_decomp_buf, std.bytes.Bytes.new())
     if cf != 0 {
-        decomp_chunk = match (try c.channel_bulk.decompress(raw_chunk, cf)) {
-            .Ok(v) => v
-            .Err(err) => fail Error.Mppc(err)
+        svc_dbuf.clear()
+        if (try c.channel_bulk.decompress_into(raw_chunk, cf, mut svc_dbuf)) is .Err(err) {
+            restore_reusable_buf(mut c.svc_decomp_buf, move svc_dbuf, MAX_DECOMPRESS_BUF_RETAIN)
+            fail Error.Mppc(err)
         }
-        has_decomp = true
     }
-    let chunk: [u8] = if has_decomp { decomp_chunk.view_of() } else { raw_chunk }
+    let chunk: [u8] = if cf != 0 { svc_dbuf.view_of() } else { raw_chunk }
+    let res = try c.process_static_channel_chunk(move ch_name, flags, raw_total, chunk)
+    restore_reusable_buf(mut c.svc_decomp_buf, move svc_dbuf, MAX_DECOMPRESS_BUF_RETAIN)
+    res?
+}
 
+priv fn log_or_propagate_channel_err(label: str, move err: Error)
+    needs { std.Log }
+    fails { Error } {
+    match move err {
+        .Transport(t) => fail Error.Transport(t)
+        .Closed => fail Error.Closed
+        .Tls(t) => fail Error.Tls(t)
+        other => std.Log.debug("$label: ${other.message()}")
+    }
+}
+
+priv fn Client.process_static_channel_chunk(
+    mut c: Client,
+    move ch_name: str,
+    flags: u32,
+    raw_total: u64,
+    chunk: [u8],
+) -> bool needs { wire.Transport, std.Log } fails { Error } {
     let .Some(st) = c.static_channels.remove(ch_name) else {
         return false
     }
@@ -175,8 +196,9 @@ pub fn Client.handle_static_channel_data(mut c: Client, channel_id: u16, data: [
         }
         let pdu_bytes = chunk[0..raw_total]
         if ch_name == drdynvc.CHANNEL_NAME {
-            if (try c.handle_drdynvc(pdu_bytes)) is .Err(err) {
-                std.Log.debug("DRDYNVC: ${err.message()}")
+            let drd_res = try c.handle_drdynvc(pdu_bytes)
+            if move drd_res is .Err(err) {
+                log_or_propagate_channel_err("DRDYNVC", move err)?
             }
         } else {
             push_event(mut c, .StaticChannelData {
@@ -244,8 +266,9 @@ pub fn Client.handle_static_channel_data(mut c: Client, channel_id: u16, data: [
         st.active = false
         c.static_channels.insert(ch_name.clone(), st)
         if ch_name == drdynvc.CHANNEL_NAME {
-            if (try c.handle_drdynvc(completed)) is .Err(err) {
-                std.Log.debug("DRDYNVC: ${err.message()}")
+            let drd_res = try c.handle_drdynvc(completed)
+            if move drd_res is .Err(err) {
+                log_or_propagate_channel_err("DRDYNVC", move err)?
             }
         } else {
             push_event(mut c, .StaticChannelData {
@@ -291,6 +314,8 @@ pub fn Client.handle_drdynvc(mut c: Client, data: [u8])
         c.handle_drdynvc_data(hdr.cb_ch_id, remaining, true, hdr.sp)?
     } else if cmd == drdynvc.CMD_CLOSE {
         c.handle_drdynvc_close(hdr.cb_ch_id, remaining)?
+    } else {
+        std.Log.debug("DRDYNVC: ignoring unsupported command $cmd")
     }
 }
 
@@ -362,7 +387,11 @@ priv fn Client.handle_drdynvc_create(mut c: Client, cb_ch_id: u8, data: [u8])
             c.display_control.gfx_opened_once = true
             c.display_control.gfx_active = false
             c.display_control.gfx_total = 0
-            c.display_control.gfx_reasm.clear()
+            if c.display_control.gfx_reasm.cap() > MAX_GRAPHICS_BUF_RETAIN {
+                c.display_control.gfx_reasm = std.bytes.Bytes.new()
+            } else {
+                c.display_control.gfx_reasm.clear()
+            }
             if need_reset {
                 c.reset_graphics()
             }
@@ -457,6 +486,8 @@ priv fn Client.handle_drdynvc_data(
             c.display_control.has_pending = false
             c.request_resize(w.to_u64(), h.to_u64())?
         }
+    } else {
+        std.Log.debug("DisplayControl: ignoring pdu_type=$pdu_type")
     }
 }
 
@@ -517,13 +548,13 @@ priv fn Client.handle_gfx_drdynvc_data(
         c.display_control.gfx_active = false
         let total = c.display_control.gfx_total
         c.display_control.gfx_total = 0
-        let msg = copy_slice_vec(c.display_control.gfx_reasm.view_range(0, total))
-        if c.display_control.gfx_reasm.cap() > MAX_GRAPHICS_BUF_RETAIN {
-            c.display_control.gfx_reasm = std.bytes.Bytes.new()
-        } else {
-            c.display_control.gfx_reasm.clear()
+        let reasm = std.mem.replace(mut c.display_control.gfx_reasm, std.bytes.Bytes.new())
+        let res = try c.handle_graphics_data(reasm.view_range(0, total))
+        if reasm.cap() <= MAX_GRAPHICS_BUF_RETAIN && c.display_control.gfx_reasm.cap() == 0 {
+            reasm.clear()
+            c.display_control.gfx_reasm = reasm
         }
-        c.handle_graphics_data(msg)?
+        res?
         return
     }
 
@@ -715,11 +746,15 @@ priv fn Client.send_dynamic_raw(mut c: Client, dyn_ch_id: u32, data: [u8])
         fail Error.DisplayControl { msg: "DRDYNVC channel not initialized" }
     }
     let room = c.vc_chunk_size() - 8
-    let hdr_buf = std.bytes.Bytes.with_capacity(10)
+    let hdr_buf = std.mem.replace(mut c.dyn_hdr_buf, std.bytes.Bytes.new())
+    hdr_buf.clear()
     if data.len() <= room {
         let _ = drdynvc.encode_data_header(dyn_ch_id, mut hdr_buf)
         let total = (hdr_buf.len() + data.len()).to_u32()
-        c.send_svc_chunk(drd_ch, total, CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, hdr_buf.view_of(), data)?
+        let res = try c.send_svc_chunk(drd_ch, total, CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, hdr_buf.view_of(), data)
+        hdr_buf.clear()
+        c.dyn_hdr_buf = hdr_buf
+        res?
         return
     }
     let off: u64 = 0
@@ -735,16 +770,23 @@ priv fn Client.send_dynamic_raw(mut c: Client, dyn_ch_id: u32, data: [u8])
         let cap = room - hn
         let take = if rem < cap { rem } else { cap }
         let total = (hn + take).to_u32()
-        c.send_svc_chunk(
+        let res = try c.send_svc_chunk(
             drd_ch,
             total,
             CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST,
             hdr_buf.view_of(),
             data[off..(off + take)],
-        )?
+        )
+        if res is .Err(err) {
+            hdr_buf.clear()
+            c.dyn_hdr_buf = hdr_buf
+            fail err
+        }
         off += take
         first = false
     }
+    hdr_buf.clear()
+    c.dyn_hdr_buf = hdr_buf
 }
 
 /// Resets ZGFX history in place when the server reopens the EGFX channel.

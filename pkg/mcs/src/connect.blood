@@ -65,12 +65,17 @@ pub fn decode_connect_response(data: [u8]) -> ConnectResponse fails { Error } {
         .Ok(v) => v,
         .Err(e) => fail .Encoding(e),
     }
-    let _ = match (try encoding.ber_read_length(mut r)) {
+    let outer_len = match (try encoding.ber_read_length(mut r)) {
         .Ok(v) => v,
         .Err(e) => fail .Encoding(e),
     }
     if app != CONNECT_RESPONSE {
         fail .UnknownConnectApplication { application: app }
+    }
+    if outer_len.to_u64() > r.remaining() {
+        fail .Malformed {
+            msg: "mcs: connect response length $outer_len exceeds remaining ${r.remaining()} bytes",
+        }
     }
 
     let result = match (try encoding.ber_read_enumerated(mut r)) {
@@ -88,11 +93,20 @@ pub fn decode_connect_response(data: [u8]) -> ConnectResponse fails { Error } {
     if !seq_ok {
         fail .Malformed { msg: "mcs: expected BER sequence for domain parameters" }
     }
-    let _ = match (try encoding.ber_read_length(mut r)) {
+    let seq_len = match (try encoding.ber_read_length(mut r)) {
         .Ok(v) => v,
         .Err(e) => fail .Encoding(e),
     }
+    if seq_len.to_u64() > r.remaining() {
+        fail .Malformed {
+            msg: "mcs: domain parameters length $seq_len exceeds remaining ${r.remaining()} bytes",
+        }
+    }
+    let dp_rem_before = r.remaining()
     let domain_parameters = DomainParameters.decode(mut r)?
+    if dp_rem_before - r.remaining() > seq_len.to_u64() {
+        fail .Malformed { msg: "mcs: domain parameters exceeded declared sequence length $seq_len" }
+    }
 
     let oct_ok = match (try encoding.ber_read_universal_tag(encoding.TAG_OCTET_STRING, false, mut r)) {
         .Ok(v) => v,
@@ -101,9 +115,14 @@ pub fn decode_connect_response(data: [u8]) -> ConnectResponse fails { Error } {
     if !oct_ok {
         fail .Malformed { msg: "mcs: expected BER octet string for GCC response" }
     }
-    let _ = match (try encoding.ber_read_length(mut r)) {
+    let user_data_len = match (try encoding.ber_read_length(mut r)) {
         .Ok(v) => v,
         .Err(e) => fail .Encoding(e),
+    }
+    if user_data_len.to_u64() > r.remaining() {
+        fail .Malformed {
+            msg: "mcs: GCC user data length $user_data_len exceeds remaining ${r.remaining()} bytes",
+        }
     }
     let gcc_resp = match (try gcc.decode_conference_create_response_reader(mut r)) {
         .Ok(v) => v,

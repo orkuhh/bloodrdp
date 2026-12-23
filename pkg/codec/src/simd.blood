@@ -174,6 +174,18 @@ priv const SHUF_G_3: [u8; 16] = [
 priv const SHUF_B_3: [u8; 16] = [
     255, 255, 12, 255, 255, 255, 13, 255, 255, 255, 14, 255, 255, 255, 15, 255,
 ]
+priv const SHUF_A_0: [u8; 16] = [
+    255, 255, 255, 0, 255, 255, 255, 1, 255, 255, 255, 2, 255, 255, 255, 3,
+]
+priv const SHUF_A_1: [u8; 16] = [
+    255, 255, 255, 4, 255, 255, 255, 5, 255, 255, 255, 6, 255, 255, 255, 7,
+]
+priv const SHUF_A_2: [u8; 16] = [
+    255, 255, 255, 8, 255, 255, 255, 9, 255, 255, 255, 10, 255, 255, 255, 11,
+]
+priv const SHUF_A_3: [u8; 16] = [
+    255, 255, 255, 12, 255, 255, 255, 13, 255, 255, 255, 14, 255, 255, 255, 15,
+]
 priv const SHUF_RG_0: [u8; 16] = [
     0, 1, 255, 255, 2, 3, 255, 255, 4, 5, 255, 255, 6, 7, 255, 255,
 ]
@@ -189,8 +201,8 @@ priv const SHUF_BA_1: [u8; 16] = [
 
 @inline(always)
 @overflow(wrap)
-priv fn store_rgba16_from_planes(r: simd<u8, 16>, g: simd<u8, 16>, b: simd<u8, 16>, mut dst64: [u8])
-    requires dst64.len() >= 64
+priv fn store_rgba16_from_planes(r: simd<u8, 16>, g: simd<u8, 16>, b: simd<u8, 16>, mut dst: [u8], at: u64)
+    requires at <= dst.len() && dst.len() - at >= 64
 {
     let alpha = std.simd.u8x16.from_array(ALPHA_MASK_16)
     let p0 = std.simd.u8x16.swizzle(r, std.simd.u8x16.from_array(SHUF_R_0)) |
@@ -209,6 +221,39 @@ priv fn store_rgba16_from_planes(r: simd<u8, 16>, g: simd<u8, 16>, b: simd<u8, 1
         std.simd.u8x16.swizzle(g, std.simd.u8x16.from_array(SHUF_G_3)) |
         std.simd.u8x16.swizzle(b, std.simd.u8x16.from_array(SHUF_B_3)) |
         alpha
+    std.simd.u8x16.store(p0, mut dst, at)
+    std.simd.u8x16.store(p1, mut dst, at + 16)
+    std.simd.u8x16.store(p2, mut dst, at + 32)
+    std.simd.u8x16.store(p3, mut dst, at + 48)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_rgba16_from_planes_alpha(
+    r: simd<u8, 16>,
+    g: simd<u8, 16>,
+    b: simd<u8, 16>,
+    a: simd<u8, 16>,
+    mut dst64: [u8],
+)
+    requires dst64.len() >= 64
+{
+    let p0 = std.simd.u8x16.swizzle(r, std.simd.u8x16.from_array(SHUF_R_0)) |
+        std.simd.u8x16.swizzle(g, std.simd.u8x16.from_array(SHUF_G_0)) |
+        std.simd.u8x16.swizzle(b, std.simd.u8x16.from_array(SHUF_B_0)) |
+        std.simd.u8x16.swizzle(a, std.simd.u8x16.from_array(SHUF_A_0))
+    let p1 = std.simd.u8x16.swizzle(r, std.simd.u8x16.from_array(SHUF_R_1)) |
+        std.simd.u8x16.swizzle(g, std.simd.u8x16.from_array(SHUF_G_1)) |
+        std.simd.u8x16.swizzle(b, std.simd.u8x16.from_array(SHUF_B_1)) |
+        std.simd.u8x16.swizzle(a, std.simd.u8x16.from_array(SHUF_A_1))
+    let p2 = std.simd.u8x16.swizzle(r, std.simd.u8x16.from_array(SHUF_R_2)) |
+        std.simd.u8x16.swizzle(g, std.simd.u8x16.from_array(SHUF_G_2)) |
+        std.simd.u8x16.swizzle(b, std.simd.u8x16.from_array(SHUF_B_2)) |
+        std.simd.u8x16.swizzle(a, std.simd.u8x16.from_array(SHUF_A_2))
+    let p3 = std.simd.u8x16.swizzle(r, std.simd.u8x16.from_array(SHUF_R_3)) |
+        std.simd.u8x16.swizzle(g, std.simd.u8x16.from_array(SHUF_G_3)) |
+        std.simd.u8x16.swizzle(b, std.simd.u8x16.from_array(SHUF_B_3)) |
+        std.simd.u8x16.swizzle(a, std.simd.u8x16.from_array(SHUF_A_3))
     std.simd.u8x16.store(p0, mut dst64, 0)
     std.simd.u8x16.store(p1, mut dst64, 16)
     std.simd.u8x16.store(p2, mut dst64, 32)
@@ -217,8 +262,34 @@ priv fn store_rgba16_from_planes(r: simd<u8, 16>, g: simd<u8, 16>, b: simd<u8, 1
 
 @inline(always)
 @overflow(wrap)
-priv fn store_u16_rg_ba_16(rg: simd<u16, 16>, ba: simd<u16, 16>, mut dst64: [u8])
-    requires dst64.len() >= 64
+priv fn store_i16_rg_ba_16(rg: simd<i16, 16>, ba: simd<i16, 16>, mut dst: [u8], at: u64)
+    requires at <= dst.len() && dst.len() - at >= 64
+{
+    let tmp_rg: [u8; 32] = [0; 32]
+    let tmp_ba: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(rg, mut tmp_rg, 0)
+    std.simd.i16x16.store(ba, mut tmp_ba, 0)
+
+    let rg0 = std.simd.u8x16.load(tmp_rg, 0)
+    let ba0 = std.simd.u8x16.load(tmp_ba, 0)
+    let rg1 = std.simd.u8x16.load(tmp_rg, 16)
+    let ba1 = std.simd.u8x16.load(tmp_ba, 16)
+
+    let m_rg0 = std.simd.u8x16.from_array(SHUF_RG_0)
+    let m_ba0 = std.simd.u8x16.from_array(SHUF_BA_0)
+    let m_rg1 = std.simd.u8x16.from_array(SHUF_RG_1)
+    let m_ba1 = std.simd.u8x16.from_array(SHUF_BA_1)
+
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(rg0, m_rg0) | std.simd.u8x16.swizzle(ba0, m_ba0), mut dst, at)
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(rg0, m_rg1) | std.simd.u8x16.swizzle(ba0, m_ba1), mut dst, at + 16)
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(rg1, m_rg0) | std.simd.u8x16.swizzle(ba1, m_ba0), mut dst, at + 32)
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(rg1, m_rg1) | std.simd.u8x16.swizzle(ba1, m_ba1), mut dst, at + 48)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_u16_rg_ba_16(rg: simd<u16, 16>, ba: simd<u16, 16>, mut dst: [u8], at: u64)
+    requires at <= dst.len() && dst.len() - at >= 64
 {
     let tmp_rg: [u8; 32] = [0; 32]
     let tmp_ba: [u8; 32] = [0; 32]
@@ -235,26 +306,25 @@ priv fn store_u16_rg_ba_16(rg: simd<u16, 16>, ba: simd<u16, 16>, mut dst64: [u8]
     let m_rg1 = std.simd.u8x16.from_array(SHUF_RG_1)
     let m_ba1 = std.simd.u8x16.from_array(SHUF_BA_1)
 
-    std.simd.u8x16.store(std.simd.u8x16.swizzle(rg0, m_rg0) | std.simd.u8x16.swizzle(ba0, m_ba0), mut dst64, 0)
-    std.simd.u8x16.store(std.simd.u8x16.swizzle(rg0, m_rg1) | std.simd.u8x16.swizzle(ba0, m_ba1), mut dst64, 16)
-    std.simd.u8x16.store(std.simd.u8x16.swizzle(rg1, m_rg0) | std.simd.u8x16.swizzle(ba1, m_ba0), mut dst64, 32)
-    std.simd.u8x16.store(std.simd.u8x16.swizzle(rg1, m_rg1) | std.simd.u8x16.swizzle(ba1, m_ba1), mut dst64, 48)
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(rg0, m_rg0) | std.simd.u8x16.swizzle(ba0, m_ba0), mut dst, at)
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(rg0, m_rg1) | std.simd.u8x16.swizzle(ba0, m_ba1), mut dst, at + 16)
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(rg1, m_rg0) | std.simd.u8x16.swizzle(ba1, m_ba0), mut dst, at + 32)
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(rg1, m_rg1) | std.simd.u8x16.swizzle(ba1, m_ba1), mut dst, at + 48)
 }
 
 @overflow(wrap)
 @inline(always)
-priv fn ycocg_clamp_store_16_slice(
+priv fn ycocg_clamp_store_16_i16(
     yv: simd<u8, 16>,
-    co_i8: simd<i8, 16>,
-    cg_i8: simd<i8, 16>,
+    co16: simd<i16, 16>,
+    cg16: simd<i16, 16>,
     swap_rb: bool,
-    mut dst64: [u8],
+    mut dst: [u8],
+    at: u64,
 )
-    requires dst64.len() >= 64
+    requires at <= dst.len() && dst.len() - at >= 64
 {
     let y16 = std.simd.i16x16.widen_u8(yv)
-    let co16 = std.simd.i16x16.widen_i8(co_i8)
-    let cg16 = std.simd.i16x16.widen_i8(cg_i8)
     let zero = std.simd.i16x16.splat(0)
     let c255 = std.simd.i16x16.splat(255)
     let ff_hi = std.simd.i16x16.splat(-256)
@@ -269,51 +339,47 @@ priv fn ycocg_clamp_store_16_slice(
 
     let rg = ch0 | (g16 << 8)
     let ba = ch2 | ff_hi
-    let tmp_rg: [u8; 32] = [0; 32]
-    let tmp_ba: [u8; 32] = [0; 32]
-    std.simd.i16x16.store(rg, mut tmp_rg, 0)
-    std.simd.i16x16.store(ba, mut tmp_ba, 0)
-
-    let rg0 = std.simd.u8x16.load(tmp_rg, 0)
-    let ba0 = std.simd.u8x16.load(tmp_ba, 0)
-    let rg1 = std.simd.u8x16.load(tmp_rg, 16)
-    let ba1 = std.simd.u8x16.load(tmp_ba, 16)
-
-    let m_rg0 = std.simd.u8x16.from_array(SHUF_RG_0)
-    let m_ba0 = std.simd.u8x16.from_array(SHUF_BA_0)
-    let m_rg1 = std.simd.u8x16.from_array(SHUF_RG_1)
-    let m_ba1 = std.simd.u8x16.from_array(SHUF_BA_1)
-
-    std.simd.u8x16.store(std.simd.u8x16.swizzle(rg0, m_rg0) | std.simd.u8x16.swizzle(ba0, m_ba0), mut dst64, 0)
-    std.simd.u8x16.store(std.simd.u8x16.swizzle(rg0, m_rg1) | std.simd.u8x16.swizzle(ba0, m_ba1), mut dst64, 16)
-    std.simd.u8x16.store(std.simd.u8x16.swizzle(rg1, m_rg0) | std.simd.u8x16.swizzle(ba1, m_ba0), mut dst64, 32)
-    std.simd.u8x16.store(std.simd.u8x16.swizzle(rg1, m_rg1) | std.simd.u8x16.swizzle(ba1, m_ba1), mut dst64, 48)
+    store_i16_rg_ba_16(rg, ba, mut dst, at)
 }
 
 @overflow(wrap)
 @inline(always)
-priv fn ycocg_clamp_store_16(
+priv fn ycocg_clamp_store_16_alpha(
     yv: simd<u8, 16>,
-    co_i8: simd<i8, 16>,
-    cg_i8: simd<i8, 16>,
+    co16: simd<i16, 16>,
+    cg16: simd<i16, 16>,
+    av: simd<u8, 16>,
     swap_rb: bool,
-    mut out: [u8],
+    mut dst: [u8],
     at: u64,
-) {
-    ycocg_clamp_store_16_slice(yv, co_i8, cg_i8, swap_rb, mut out[at..at + 64])
+)
+    requires at <= dst.len() && dst.len() - at >= 64
+{
+    let y16 = std.simd.i16x16.widen_u8(yv)
+    let a16 = std.simd.i16x16.widen_u8(av)
+    let zero = std.simd.i16x16.splat(0)
+    let c255 = std.simd.i16x16.splat(255)
+
+    let g16 = std.simd.i16x16.min(std.simd.i16x16.max(y16 + cg16, zero), c255)
+    let t16 = y16 - cg16
+    let r_raw = std.simd.i16x16.min(std.simd.i16x16.max(t16 + co16, zero), c255)
+    let b_raw = std.simd.i16x16.min(std.simd.i16x16.max(t16 - co16, zero), c255)
+
+    let ch0 = if swap_rb { b_raw } else { r_raw }
+    let ch2 = if swap_rb { r_raw } else { b_raw }
+
+    let rg = ch0 | (g16 << 8)
+    let ba = ch2 | (a16 << 8)
+    store_i16_rg_ba_16(rg, ba, mut dst, at)
 }
 
 @overflow(wrap)
 @inline(always)
-priv fn shift_bytes_as_i8x16(v: simd<u8, 16>, shift: u8) -> simd<i8, 16> {
-    let sv = if shift == 0 {
-        v
-    } else {
-        v << std.simd.u8x16.splat(shift)
-    }
-    let tmp: [u8; 16] = [0; 16]
-    std.simd.u8x16.store(sv, mut tmp, 0)
-    std.simd.i8x16.load(tmp, 0)
+priv fn widen_shifted_i16x16(v: simd<u8, 16>, shift: u8) -> simd<i16, 16> {
+    let w = std.simd.i16x16.widen_u8(v)
+    let lsh = std.simd.i16x16.splat((8 + shift).to_i16())
+    let rsh = std.simd.i16x16.splat(8)
+    (w << lsh) >> rsh
 }
 
 @overflow(wrap)
@@ -368,7 +434,9 @@ priv fn y_co_cg_420_row_opaque_simd_inner(
     fast_n: u64,
     shift: u8,
     swap_rb: bool,
-) {
+)
+    requires y_s.len() >= n16 * 16 && co_row.len() >= n16 * 8 && cg_row.len() >= n16 * 8 && out_s.len() >= n16 * 64 && fast_n <= n16
+{
     let dup = std.simd.u8x16.from_array(SHUF_DUP_LO8)
     if fast_n > 0 {
         let co_s = co_row[0..fast_n * 8 + 8]
@@ -379,9 +447,9 @@ priv fn y_co_cg_420_row_opaque_simd_inner(
             let yv = std.simd.u8x16.load(y_s, x)
             let co_u8 = std.simd.u8x16.swizzle(std.simd.u8x16.load(co_s, cx), dup)
             let cg_u8 = std.simd.u8x16.swizzle(std.simd.u8x16.load(cg_s, cx), dup)
-            let co_i8 = shift_bytes_as_i8x16(co_u8, shift)
-            let cg_i8 = shift_bytes_as_i8x16(cg_u8, shift)
-            ycocg_clamp_store_16(yv, co_i8, cg_i8, swap_rb, mut out_s, x * 4)
+            let co16 = widen_shifted_i16x16(co_u8, shift)
+            let cg16 = widen_shifted_i16x16(cg_u8, shift)
+            ycocg_clamp_store_16_i16(yv, co16, cg16, swap_rb, mut out_s, x * 4)
         }
     }
     if fast_n < n16 {
@@ -394,9 +462,9 @@ priv fn y_co_cg_420_row_opaque_simd_inner(
         let yv = std.simd.u8x16.load(y_s, x)
         let co_u8 = std.simd.u8x16.swizzle(std.simd.u8x16.load(co_buf, 0), dup)
         let cg_u8 = std.simd.u8x16.swizzle(std.simd.u8x16.load(cg_buf, 0), dup)
-        let co_i8 = shift_bytes_as_i8x16(co_u8, shift)
-        let cg_i8 = shift_bytes_as_i8x16(cg_u8, shift)
-        ycocg_clamp_store_16(yv, co_i8, cg_i8, swap_rb, mut out_s, x * 4)
+        let co16 = widen_shifted_i16x16(co_u8, shift)
+        let cg16 = widen_shifted_i16x16(cg_u8, shift)
+        ycocg_clamp_store_16_i16(yv, co16, cg16, swap_rb, mut out_s, x * 4)
     }
 }
 
@@ -456,6 +524,66 @@ pub fn y_co_cg_420_row2_opaque_scalar(
 }
 
 /// Internal helper writing two rows sharing a 2x2 subsampled chroma row at separate offsets in `out`.
+@inline(always)
+priv fn y_co_cg_420_row2_opaque_simd_at_inner(
+    y0_s: [u8],
+    y1_s: [u8],
+    co_row: [u8],
+    cg_row: [u8],
+    mut out: [u8],
+    out0_off: u64,
+    out1_off: u64,
+    n16: u64,
+    fast_n: u64,
+    shift: u8,
+    swap_rb: bool,
+)
+    requires
+        y0_s.len() >= n16 * 16 &&
+        y1_s.len() >= n16 * 16 &&
+        co_row.len() >= n16 * 8 &&
+        cg_row.len() >= n16 * 8 &&
+        out0_off <= out.len() &&
+        out.len() - out0_off >= n16 * 64 &&
+        out1_off <= out.len() &&
+        out.len() - out1_off >= n16 * 64 &&
+        fast_n <= n16
+{
+    let dup = std.simd.u8x16.from_array(SHUF_DUP_LO8)
+    if fast_n > 0 {
+        let co_s = co_row[0..fast_n * 8 + 8]
+        let cg_s = cg_row[0..fast_n * 8 + 8]
+        for g in 0..fast_n {
+            let x = g * 16
+            let cx = g * 8
+            let co_u8 = std.simd.u8x16.swizzle(std.simd.u8x16.load(co_s, cx), dup)
+            let cg_u8 = std.simd.u8x16.swizzle(std.simd.u8x16.load(cg_s, cx), dup)
+            let co16 = widen_shifted_i16x16(co_u8, shift)
+            let cg16 = widen_shifted_i16x16(cg_u8, shift)
+            let yv0 = std.simd.u8x16.load(y0_s, x)
+            let yv1 = std.simd.u8x16.load(y1_s, x)
+            ycocg_clamp_store_16_i16(yv0, co16, cg16, swap_rb, mut out, out0_off + x * 4)
+            ycocg_clamp_store_16_i16(yv1, co16, cg16, swap_rb, mut out, out1_off + x * 4)
+        }
+    }
+    if fast_n < n16 {
+        let x = fast_n * 16
+        let cx = fast_n * 8
+        let co_buf: [u8; 16] = [0; 16]
+        let cg_buf: [u8; 16] = [0; 16]
+        write_u64_le_slice(mut co_buf, 0, read_u64_le_slice(co_row, cx))
+        write_u64_le_slice(mut cg_buf, 0, read_u64_le_slice(cg_row, cx))
+        let co_u8 = std.simd.u8x16.swizzle(std.simd.u8x16.load(co_buf, 0), dup)
+        let cg_u8 = std.simd.u8x16.swizzle(std.simd.u8x16.load(cg_buf, 0), dup)
+        let co16 = widen_shifted_i16x16(co_u8, shift)
+        let cg16 = widen_shifted_i16x16(cg_u8, shift)
+        let yv0 = std.simd.u8x16.load(y0_s, x)
+        let yv1 = std.simd.u8x16.load(y1_s, x)
+        ycocg_clamp_store_16_i16(yv0, co16, cg16, swap_rb, mut out, out0_off + x * 4)
+        ycocg_clamp_store_16_i16(yv1, co16, cg16, swap_rb, mut out, out1_off + x * 4)
+    }
+}
+
 priv fn y_co_cg_420_row2_opaque_simd_at(
     y_row0: [u8],
     y_row1: [u8],
@@ -479,42 +607,20 @@ priv fn y_co_cg_420_row2_opaque_simd_at(
         return
     }
     let shift = (shift8 - 8).to_u8()
-    let dup = std.simd.u8x16.from_array(SHUF_DUP_LO8)
-    let y0_s = y_row0[0..pixels]
-    let y1_s = y_row1[0..pixels]
     let fast_n = if co_row.len() >= cw + 8 && cg_row.len() >= cw + 8 { n16 } else { n16 - 1 }
-    if fast_n > 0 {
-        let co_s = co_row[0..fast_n * 8 + 8]
-        let cg_s = cg_row[0..fast_n * 8 + 8]
-        for g in 0..fast_n {
-            let x = g * 16
-            let cx = g * 8
-            let co_u8 = std.simd.u8x16.swizzle(std.simd.u8x16.load(co_s, cx), dup)
-            let cg_u8 = std.simd.u8x16.swizzle(std.simd.u8x16.load(cg_s, cx), dup)
-            let co_i8 = shift_bytes_as_i8x16(co_u8, shift)
-            let cg_i8 = shift_bytes_as_i8x16(cg_u8, shift)
-            let yv0 = std.simd.u8x16.load(y0_s, x)
-            let yv1 = std.simd.u8x16.load(y1_s, x)
-            ycocg_clamp_store_16(yv0, co_i8, cg_i8, swap_rb, mut out, out0_off + x * 4)
-            ycocg_clamp_store_16(yv1, co_i8, cg_i8, swap_rb, mut out, out1_off + x * 4)
-        }
-    }
-    if fast_n < n16 {
-        let x = fast_n * 16
-        let cx = fast_n * 8
-        let co_buf: [u8; 16] = [0; 16]
-        let cg_buf: [u8; 16] = [0; 16]
-        write_u64_le_slice(mut co_buf, 0, read_u64_le_slice(co_row, cx))
-        write_u64_le_slice(mut cg_buf, 0, read_u64_le_slice(cg_row, cx))
-        let co_u8 = std.simd.u8x16.swizzle(std.simd.u8x16.load(co_buf, 0), dup)
-        let cg_u8 = std.simd.u8x16.swizzle(std.simd.u8x16.load(cg_buf, 0), dup)
-        let co_i8 = shift_bytes_as_i8x16(co_u8, shift)
-        let cg_i8 = shift_bytes_as_i8x16(cg_u8, shift)
-        let yv0 = std.simd.u8x16.load(y0_s, x)
-        let yv1 = std.simd.u8x16.load(y1_s, x)
-        ycocg_clamp_store_16(yv0, co_i8, cg_i8, swap_rb, mut out, out0_off + x * 4)
-        ycocg_clamp_store_16(yv1, co_i8, cg_i8, swap_rb, mut out, out1_off + x * 4)
-    }
+    y_co_cg_420_row2_opaque_simd_at_inner(
+        y_row0[0..pixels],
+        y_row1[0..pixels],
+        co_row,
+        cg_row,
+        mut out,
+        out0_off,
+        out1_off,
+        n16,
+        fast_n,
+        shift,
+        swap_rb,
+    )
 }
 
 @inline(always)
@@ -539,12 +645,12 @@ priv fn y_co_cg_420_row2_opaque_simd_inner(
             let cx = g * 8
             let co_u8 = std.simd.u8x16.swizzle(std.simd.u8x16.load(co_s, cx), dup)
             let cg_u8 = std.simd.u8x16.swizzle(std.simd.u8x16.load(cg_s, cx), dup)
-            let co_i8 = shift_bytes_as_i8x16(co_u8, shift)
-            let cg_i8 = shift_bytes_as_i8x16(cg_u8, shift)
+            let co16 = widen_shifted_i16x16(co_u8, shift)
+            let cg16 = widen_shifted_i16x16(cg_u8, shift)
             let yv0 = std.simd.u8x16.load(y0_s, x)
             let yv1 = std.simd.u8x16.load(y1_s, x)
-            ycocg_clamp_store_16(yv0, co_i8, cg_i8, swap_rb, mut o0_s, x * 4)
-            ycocg_clamp_store_16(yv1, co_i8, cg_i8, swap_rb, mut o1_s, x * 4)
+            ycocg_clamp_store_16_i16(yv0, co16, cg16, swap_rb, mut o0_s, x * 4)
+            ycocg_clamp_store_16_i16(yv1, co16, cg16, swap_rb, mut o1_s, x * 4)
         }
     }
     if fast_n < n16 {
@@ -556,12 +662,12 @@ priv fn y_co_cg_420_row2_opaque_simd_inner(
         write_u64_le_slice(mut cg_buf, 0, read_u64_le_slice(cg_row, cx))
         let co_u8 = std.simd.u8x16.swizzle(std.simd.u8x16.load(co_buf, 0), dup)
         let cg_u8 = std.simd.u8x16.swizzle(std.simd.u8x16.load(cg_buf, 0), dup)
-        let co_i8 = shift_bytes_as_i8x16(co_u8, shift)
-        let cg_i8 = shift_bytes_as_i8x16(cg_u8, shift)
+        let co16 = widen_shifted_i16x16(co_u8, shift)
+        let cg16 = widen_shifted_i16x16(cg_u8, shift)
         let yv0 = std.simd.u8x16.load(y0_s, x)
         let yv1 = std.simd.u8x16.load(y1_s, x)
-        ycocg_clamp_store_16(yv0, co_i8, cg_i8, swap_rb, mut o0_s, x * 4)
-        ycocg_clamp_store_16(yv1, co_i8, cg_i8, swap_rb, mut o1_s, x * 4)
+        ycocg_clamp_store_16_i16(yv0, co16, cg16, swap_rb, mut o0_s, x * 4)
+        ycocg_clamp_store_16_i16(yv1, co16, cg16, swap_rb, mut o1_s, x * 4)
     }
 }
 
@@ -634,15 +740,17 @@ priv fn y_co_cg_444_row_opaque_simd_inner(
     n16: u64,
     shift: u8,
     swap_rb: bool,
-) {
+)
+    requires y_s.len() >= n16 * 16 && co_s.len() >= n16 * 16 && cg_s.len() >= n16 * 16 && out_s.len() >= n16 * 64
+{
     for g in 0..n16 {
         let x = g * 16
         let yv = std.simd.u8x16.load(y_s, x)
         let co_u8 = std.simd.u8x16.load(co_s, x)
         let cg_u8 = std.simd.u8x16.load(cg_s, x)
-        let co_i8 = shift_bytes_as_i8x16(co_u8, shift)
-        let cg_i8 = shift_bytes_as_i8x16(cg_u8, shift)
-        ycocg_clamp_store_16(yv, co_i8, cg_i8, swap_rb, mut out_s, x * 4)
+        let co16 = widen_shifted_i16x16(co_u8, shift)
+        let cg16 = widen_shifted_i16x16(cg_u8, shift)
+        ycocg_clamp_store_16_i16(yv, co16, cg16, swap_rb, mut out_s, x * 4)
     }
 }
 
@@ -693,14 +801,217 @@ pub fn planar_rgb_row_opaque_scalar(r_row: [u8], g_row: [u8], b_row: [u8], mut o
 }
 
 @inline(always)
-priv fn planar_rgb_row_opaque_simd_inner(r_s: [u8], g_s: [u8], b_s: [u8], mut out_s: [u8], n16: u64) {
-    for g in 0..n16 {
+priv fn planar_rgb_row_opaque_simd_inner(r_s: [u8], g_s: [u8], b_s: [u8], mut out_s: [u8], n16: u64)
+    requires r_s.len() >= n16 * 16 && g_s.len() >= n16 * 16 && b_s.len() >= n16 * 16 && out_s.len() >= n16 * 64
+{
+    let g: u64 = 0
+    while g + 2 <= n16 {
+        let x0 = g * 16
+        let d0 = x0 * 4
+        let rv0 = std.simd.u8x16.load(r_s, x0)
+        let gv0 = std.simd.u8x16.load(g_s, x0)
+        let bv0 = std.simd.u8x16.load(b_s, x0)
+        store_rgba16_from_planes(rv0, gv0, bv0, mut out_s, d0)
+        let x1 = x0 + 16
+        let d1 = d0 + 64
+        let rv1 = std.simd.u8x16.load(r_s, x1)
+        let gv1 = std.simd.u8x16.load(g_s, x1)
+        let bv1 = std.simd.u8x16.load(b_s, x1)
+        store_rgba16_from_planes(rv1, gv1, bv1, mut out_s, d1)
+        g += 2
+    }
+    if g < n16 {
         let x = g * 16
         let rv = std.simd.u8x16.load(r_s, x)
         let gv = std.simd.u8x16.load(g_s, x)
         let bv = std.simd.u8x16.load(b_s, x)
         let d = x * 4
-        store_rgba16_from_planes(rv, gv, bv, mut out_s[d..d + 64])
+        store_rgba16_from_planes(rv, gv, bv, mut out_s, d)
+    }
+}
+
+@inline(always)
+priv fn planar_rgb_row_alpha_simd_inner(
+    r_s: [u8],
+    g_s: [u8],
+    b_s: [u8],
+    a_s: [u8],
+    mut out_s: [u8],
+    n16: u64,
+) {
+    for g in 0..n16 {
+        let x = g * 16
+        let rv = std.simd.u8x16.load(r_s, x)
+        let gv = std.simd.u8x16.load(g_s, x)
+        let bv = std.simd.u8x16.load(b_s, x)
+        let av = std.simd.u8x16.load(a_s, x)
+        let d = x * 4
+        store_rgba16_from_planes_alpha(rv, gv, bv, av, mut out_s[d..d + 64])
+    }
+}
+
+priv fn planar_rgb_row_alpha_simd(
+    r_row: [u8],
+    g_row: [u8],
+    b_row: [u8],
+    a_row: [u8],
+    mut out: [u8],
+    n16: u64,
+) {
+    if n16 == 0 { return }
+    let pixels = n16 * 16
+    let row_bytes = pixels * 4
+    if r_row.len() < pixels || g_row.len() < pixels || b_row.len() < pixels || a_row.len() < pixels || out.len() < row_bytes {
+        return
+    }
+    planar_rgb_row_alpha_simd_inner(r_row[0..pixels], g_row[0..pixels], b_row[0..pixels], a_row[0..pixels], mut out[0..row_bytes], n16)
+}
+
+@inline(always)
+priv fn y_co_cg_444_row_alpha_simd(
+    y_row: [u8],
+    co_row: [u8],
+    cg_row: [u8],
+    a_row: [u8],
+    mut out: [u8],
+    n16: u64,
+    shift: u8,
+    swap_rb: bool,
+) {
+    if n16 == 0 { return }
+    let pixels = n16 * 16
+    let row_bytes = pixels * 4
+    if y_row.len() < pixels || co_row.len() < pixels || cg_row.len() < pixels || a_row.len() < pixels || out.len() < row_bytes {
+        return
+    }
+    let y_s = y_row[0..pixels]
+    let co_s = co_row[0..pixels]
+    let cg_s = cg_row[0..pixels]
+    let a_s = a_row[0..pixels]
+    for g in 0..n16 {
+        let x = g * 16
+        let yv = std.simd.u8x16.load(y_s, x)
+        let co16 = widen_shifted_i16x16(std.simd.u8x16.load(co_s, x), shift)
+        let cg16 = widen_shifted_i16x16(std.simd.u8x16.load(cg_s, x), shift)
+        let av = std.simd.u8x16.load(a_s, x)
+        ycocg_clamp_store_16_alpha(yv, co16, cg16, av, swap_rb, mut out, x * 4)
+    }
+}
+
+priv fn y_co_cg_420_row_alpha_simd(
+    y_row: [u8],
+    co_row: [u8],
+    cg_row: [u8],
+    a_row: [u8],
+    mut out: [u8],
+    n16: u64,
+    shift: u8,
+    swap_rb: bool,
+) {
+    if n16 == 0 { return }
+    let pixels = n16 * 16
+    let cw = n16 * 8
+    let row_bytes = pixels * 4
+    if y_row.len() < pixels || co_row.len() < cw || cg_row.len() < cw || a_row.len() < pixels || out.len() < row_bytes {
+        return
+    }
+    let y_s = y_row[0..pixels]
+    let a_s = a_row[0..pixels]
+    let dup = std.simd.u8x16.from_array(SHUF_DUP_LO8)
+    let fast_n = if co_row.len() >= cw + 8 && cg_row.len() >= cw + 8 { n16 } else { n16 - 1 }
+    if fast_n > 0 {
+        let co_s = co_row[0..fast_n * 8 + 8]
+        let cg_s = cg_row[0..fast_n * 8 + 8]
+        for g in 0..fast_n {
+            let x = g * 16
+            let cx = g * 8
+            let yv = std.simd.u8x16.load(y_s, x)
+            let av = std.simd.u8x16.load(a_s, x)
+            let co16 = widen_shifted_i16x16(std.simd.u8x16.swizzle(std.simd.u8x16.load(co_s, cx), dup), shift)
+            let cg16 = widen_shifted_i16x16(std.simd.u8x16.swizzle(std.simd.u8x16.load(cg_s, cx), dup), shift)
+            ycocg_clamp_store_16_alpha(yv, co16, cg16, av, swap_rb, mut out, x * 4)
+        }
+    }
+    if fast_n < n16 {
+        let x = fast_n * 16
+        let cx = fast_n * 8
+        let co_buf: [u8; 16] = [0; 16]
+        let cg_buf: [u8; 16] = [0; 16]
+        write_u64_le_slice(mut co_buf, 0, read_u64_le_slice(co_row, cx))
+        write_u64_le_slice(mut cg_buf, 0, read_u64_le_slice(cg_row, cx))
+        let yv = std.simd.u8x16.load(y_s, x)
+        let av = std.simd.u8x16.load(a_s, x)
+        let co16 = widen_shifted_i16x16(std.simd.u8x16.swizzle(std.simd.u8x16.load(co_buf, 0), dup), shift)
+        let cg16 = widen_shifted_i16x16(std.simd.u8x16.swizzle(std.simd.u8x16.load(cg_buf, 0), dup), shift)
+        ycocg_clamp_store_16_alpha(yv, co16, cg16, av, swap_rb, mut out, x * 4)
+    }
+}
+
+priv fn y_co_cg_420_row2_alpha_simd_at(
+    y_row0: [u8],
+    y_row1: [u8],
+    co_row: [u8],
+    cg_row: [u8],
+    a_row0: [u8],
+    a_row1: [u8],
+    mut out: [u8],
+    out0_off: u64,
+    out1_off: u64,
+    n16: u64,
+    shift: u8,
+    swap_rb: bool,
+) {
+    if n16 == 0 { return }
+    let pixels = n16 * 16
+    let cw = n16 * 8
+    let row_bytes = pixels * 4
+    if y_row0.len() < pixels || y_row1.len() < pixels || co_row.len() < cw || cg_row.len() < cw || a_row0.len() < pixels || a_row1.len() < pixels {
+        return
+    }
+    if out0_off > out.len() || row_bytes > out.len() - out0_off || out1_off > out.len() || row_bytes > out.len() - out1_off {
+        return
+    }
+    let dup = std.simd.u8x16.from_array(SHUF_DUP_LO8)
+    let y0_s = y_row0[0..pixels]
+    let y1_s = y_row1[0..pixels]
+    let a0_s = a_row0[0..pixels]
+    let a1_s = a_row1[0..pixels]
+    let fast_n = if co_row.len() >= cw + 8 && cg_row.len() >= cw + 8 { n16 } else { n16 - 1 }
+    if fast_n > 0 {
+        let co_s = co_row[0..fast_n * 8 + 8]
+        let cg_s = cg_row[0..fast_n * 8 + 8]
+        for g in 0..fast_n {
+            let x = g * 16
+            let cx = g * 8
+            let co16 = widen_shifted_i16x16(std.simd.u8x16.swizzle(std.simd.u8x16.load(co_s, cx), dup), shift)
+            let cg16 = widen_shifted_i16x16(std.simd.u8x16.swizzle(std.simd.u8x16.load(cg_s, cx), dup), shift)
+            let yv0 = std.simd.u8x16.load(y0_s, x)
+            let yv1 = std.simd.u8x16.load(y1_s, x)
+            let av0 = std.simd.u8x16.load(a0_s, x)
+            let av1 = std.simd.u8x16.load(a1_s, x)
+            let o0 = out0_off + x * 4
+            let o1 = out1_off + x * 4
+            ycocg_clamp_store_16_alpha(yv0, co16, cg16, av0, swap_rb, mut out, o0)
+            ycocg_clamp_store_16_alpha(yv1, co16, cg16, av1, swap_rb, mut out, o1)
+        }
+    }
+    if fast_n < n16 {
+        let x = fast_n * 16
+        let cx = fast_n * 8
+        let co_buf: [u8; 16] = [0; 16]
+        let cg_buf: [u8; 16] = [0; 16]
+        write_u64_le_slice(mut co_buf, 0, read_u64_le_slice(co_row, cx))
+        write_u64_le_slice(mut cg_buf, 0, read_u64_le_slice(cg_row, cx))
+        let co16 = widen_shifted_i16x16(std.simd.u8x16.swizzle(std.simd.u8x16.load(co_buf, 0), dup), shift)
+        let cg16 = widen_shifted_i16x16(std.simd.u8x16.swizzle(std.simd.u8x16.load(cg_buf, 0), dup), shift)
+        let yv0 = std.simd.u8x16.load(y0_s, x)
+        let yv1 = std.simd.u8x16.load(y1_s, x)
+        let av0 = std.simd.u8x16.load(a0_s, x)
+        let av1 = std.simd.u8x16.load(a1_s, x)
+        let o0 = out0_off + x * 4
+        let o1 = out1_off + x * 4
+        ycocg_clamp_store_16_alpha(yv0, co16, cg16, av0, swap_rb, mut out, o0)
+        ycocg_clamp_store_16_alpha(yv1, co16, cg16, av1, swap_rb, mut out, o1)
     }
 }
 
@@ -779,7 +1090,9 @@ pub fn bgr24_to_rgba_scalar(src: [u8], mut dst: [u8], n4: u64) {
 }
 
 @inline(always)
-priv fn bgr24_to_rgba_16_inner(src_s: [u8], mut dst_s: [u8], n16: u64) {
+priv fn bgr24_to_rgba_16_inner(src_s: [u8], mut dst_s: [u8], n16: u64)
+    requires src_s.len() >= n16 * 48 && dst_s.len() >= n16 * 64
+{
     let shuf_lo = std.simd.u8x16.from_array(SHUF_BGR24_16)
     let shuf_hi = std.simd.u8x16.from_array(SHUF_BGR24_HI4)
     let alpha = std.simd.u8x16.from_array(ALPHA_MASK_16)
@@ -857,8 +1170,8 @@ pub fn rgb565_to_rgba_scalar(src: [u8], mut dst: [u8], n16: u64) {
 
 @inline(always)
 @overflow(wrap)
-priv fn rgb565_16_step(p: simd<u16, 16>, mut dst64: [u8])
-    requires dst64.len() >= 64
+priv fn rgb565_16_step(p: simd<u16, 16>, mut dst: [u8], at: u64)
+    requires at <= dst.len() && dst.len() - at >= 64
 {
     let m_f8 = std.simd.u16x16.splat(0x00F8)
     let m_07 = std.simd.u16x16.splat(0x0007)
@@ -873,17 +1186,27 @@ priv fn rgb565_16_step(p: simd<u16, 16>, mut dst64: [u8])
     let s13 = std.simd.u16x16.splat(13)
     let rg = ((p >> s8) & m_f8) | (p >> s13) | ((p << s5) & m_fc00) | ((p >> s1) & m_0300)
     let ba = ((p << s3) & m_f8) | ((p >> s2) & m_07) | m_ff00
-    store_u16_rg_ba_16(rg, ba, mut dst64)
+    store_u16_rg_ba_16(rg, ba, mut dst, at)
 }
 
 @inline(always)
 priv fn rgb565_to_rgba_simd_inner(src_s: [u8], mut dst_s: [u8], n16: u64)
     requires src_s.len() >= n16 * 32 && dst_s.len() >= n16 * 64
 {
-    for g in 0..n16 {
+    let g: u64 = 0
+    while g + 2 <= n16 {
+        let s = g * 32
+        let d = g * 64
+        let p0 = std.simd.u16x16.load(src_s, s)
+        let p1 = std.simd.u16x16.load(src_s, s + 32)
+        rgb565_16_step(p0, mut dst_s, d)
+        rgb565_16_step(p1, mut dst_s, d + 64)
+        g += 2
+    }
+    if g < n16 {
         let p = std.simd.u16x16.load(src_s, g * 32)
         let d = g * 64
-        rgb565_16_step(p, mut dst_s[d..d + 64])
+        rgb565_16_step(p, mut dst_s, d)
     }
 }
 
@@ -914,8 +1237,8 @@ pub fn rgb555_to_rgba_scalar(src: [u8], mut dst: [u8], n16: u64) {
 
 @inline(always)
 @overflow(wrap)
-priv fn rgb555_16_step(p: simd<u16, 16>, mut dst64: [u8])
-    requires dst64.len() >= 64
+priv fn rgb555_16_step(p: simd<u16, 16>, mut dst: [u8], at: u64)
+    requires at <= dst.len() && dst.len() - at >= 64
 {
     let m_f8 = std.simd.u16x16.splat(0x00F8)
     let m_07 = std.simd.u16x16.splat(0x0007)
@@ -930,17 +1253,27 @@ priv fn rgb555_16_step(p: simd<u16, 16>, mut dst64: [u8])
     let s12 = std.simd.u16x16.splat(12)
     let rg = ((p >> s7) & m_f8) | ((p >> s12) & m_07) | ((p << s6) & m_f800) | ((p << s1) & m_0700)
     let ba = ((p << s3) & m_f8) | ((p >> s2) & m_07) | m_ff00
-    store_u16_rg_ba_16(rg, ba, mut dst64)
+    store_u16_rg_ba_16(rg, ba, mut dst, at)
 }
 
 @inline(always)
 priv fn rgb555_to_rgba_simd_inner(src_s: [u8], mut dst_s: [u8], n16: u64)
     requires src_s.len() >= n16 * 32 && dst_s.len() >= n16 * 64
 {
-    for g in 0..n16 {
+    let g: u64 = 0
+    while g + 2 <= n16 {
+        let s = g * 32
+        let d = g * 64
+        let p0 = std.simd.u16x16.load(src_s, s)
+        let p1 = std.simd.u16x16.load(src_s, s + 32)
+        rgb555_16_step(p0, mut dst_s, d)
+        rgb555_16_step(p1, mut dst_s, d + 64)
+        g += 2
+    }
+    if g < n16 {
         let p = std.simd.u16x16.load(src_s, g * 32)
         let d = g * 64
-        rgb555_16_step(p, mut dst_s[d..d + 64])
+        rgb555_16_step(p, mut dst_s, d)
     }
 }
 
@@ -1004,15 +1337,18 @@ pub fn planar_decode_delta_rows_simd(src: [u8], mut dst: [u8], w: u64, rows: u64
 }
 
 @overflow(wrap)
-priv fn planar_decode_delta_rows_simd_inner(src: [u8], mut dst: [u8], w: u64, rows: u64) -> i64 {
+priv fn planar_decode_delta_rows_simd_inner(src: [u8], mut dst: [u8], w: u64, rows: u64) -> i64
+    requires w > 0 && rows > 0 && rows < std.u64.MAX / w && dst.len() >= (rows + 1) * w
+{
     let src_len = src.len()
     let pos: u64 = 0
     let one = std.simd.u8x16.splat(1)
     let zero = std.simd.u8x16.splat(0)
     let s1 = std.simd.u8x16.splat(1)
-    let prev_off: u64 = 0
-    let row_off = w
-    for _ in 0..rows {
+    for y in 0..rows {
+        let prev_off = y * w
+        let row_off = prev_off + w
+        if prev_off > row_off || row_off > dst.len() || dst.len() - row_off < w { return -1 }
         let dp: u8 = 0
         let x: u64 = 0
         while x < w {
@@ -1045,51 +1381,72 @@ priv fn planar_decode_delta_rows_simd_inner(src: [u8], mut dst: [u8], w: u64, ro
             if run > 0 {
                 let p_base = prev_off + x
                 let r_base = row_off + x
+                let rem_run_w = w - x
                 if dp == 0 {
-                    let k: u64 = 0
-                    while k + 32 <= run {
-                        let pv = std.simd.u8x32.load(dst, p_base + k)
-                        std.simd.u8x32.store(pv, mut dst, r_base + k)
-                        k += 32
-                    }
-                    if k + 16 <= run {
-                        let pv = std.simd.u8x16.load(dst, p_base + k)
-                        std.simd.u8x16.store(pv, mut dst, r_base + k)
-                        k += 16
-                    }
-                    if k + 8 <= run {
-                        let wv = read_u64_le_slice(dst, p_base + k)
-                        write_u64_le_slice(mut dst, r_base + k, wv)
-                        k += 8
-                    }
-                    while k < run {
-                        dst[r_base + k] = dst[p_base + k]
-                        k += 1
+                    if run <= 16 && rem_run_w >= 16 {
+                        std.simd.u8x16.store(std.simd.u8x16.load(dst, p_base), mut dst, r_base)
+                    } else if run <= 32 && rem_run_w >= 32 {
+                        std.simd.u8x32.store(std.simd.u8x32.load(dst, p_base), mut dst, r_base)
+                    } else if rem_run_w >= 48 {
+                        std.simd.u8x32.store(std.simd.u8x32.load(dst, p_base), mut dst, r_base)
+                        std.simd.u8x16.store(std.simd.u8x16.load(dst, p_base + 32), mut dst, r_base + 32)
+                    } else {
+                        let k: u64 = 0
+                        while k + 32 <= run {
+                            let pv = std.simd.u8x32.load(dst, p_base + k)
+                            std.simd.u8x32.store(pv, mut dst, r_base + k)
+                            k += 32
+                        }
+                        if k + 16 <= run {
+                            let pv = std.simd.u8x16.load(dst, p_base + k)
+                            std.simd.u8x16.store(pv, mut dst, r_base + k)
+                            k += 16
+                        }
+                        if k + 8 <= run {
+                            let wv = read_u64_le_slice(dst, p_base + k)
+                            write_u64_le_slice(mut dst, r_base + k, wv)
+                            k += 8
+                        }
+                        while k < run {
+                            dst[r_base + k] = dst[p_base + k]
+                            k += 1
+                        }
                     }
                 } else {
-                    let dv32 = std.simd.u8x32.splat(dp)
-                    let dv16 = std.simd.u8x16.splat(dp)
-                    let k: u64 = 0
-                    while k + 32 <= run {
-                        let pv = std.simd.u8x32.load(dst, p_base + k)
-                        std.simd.u8x32.store(std.simd.u8x32.wrapping_add(pv, dv32), mut dst, r_base + k)
-                        k += 32
-                    }
-                    if k + 16 <= run {
-                        let pv = std.simd.u8x16.load(dst, p_base + k)
-                        std.simd.u8x16.store(std.simd.u8x16.wrapping_add(pv, dv16), mut dst, r_base + k)
-                        k += 16
-                    }
-                    while k < run {
-                        dst[r_base + k] = dst[p_base + k] + dp
-                        k += 1
+                    if run <= 16 && rem_run_w >= 16 {
+                        let pv = std.simd.u8x16.load(dst, p_base)
+                        std.simd.u8x16.store(std.simd.u8x16.wrapping_add(pv, std.simd.u8x16.splat(dp)), mut dst, r_base)
+                    } else if run <= 32 && rem_run_w >= 32 {
+                        let pv = std.simd.u8x32.load(dst, p_base)
+                        std.simd.u8x32.store(std.simd.u8x32.wrapping_add(pv, std.simd.u8x32.splat(dp)), mut dst, r_base)
+                    } else if rem_run_w >= 48 {
+                        let pv0 = std.simd.u8x32.load(dst, p_base)
+                        let pv1 = std.simd.u8x16.load(dst, p_base + 32)
+                        std.simd.u8x32.store(std.simd.u8x32.wrapping_add(pv0, std.simd.u8x32.splat(dp)), mut dst, r_base)
+                        std.simd.u8x16.store(std.simd.u8x16.wrapping_add(pv1, std.simd.u8x16.splat(dp)), mut dst, r_base + 32)
+                    } else {
+                        let dv32 = std.simd.u8x32.splat(dp)
+                        let dv16 = std.simd.u8x16.splat(dp)
+                        let k: u64 = 0
+                        while k + 32 <= run {
+                            let pv = std.simd.u8x32.load(dst, p_base + k)
+                            std.simd.u8x32.store(std.simd.u8x32.wrapping_add(pv, dv32), mut dst, r_base + k)
+                            k += 32
+                        }
+                        if k + 16 <= run {
+                            let pv = std.simd.u8x16.load(dst, p_base + k)
+                            std.simd.u8x16.store(std.simd.u8x16.wrapping_add(pv, dv16), mut dst, r_base + k)
+                            k += 16
+                        }
+                        while k < run {
+                            dst[r_base + k] = dst[p_base + k] + dp
+                            k += 1
+                        }
                     }
                 }
                 x += run
             }
         }
-        prev_off = row_off
-        row_off += w
     }
     pos.to_i64()
 }

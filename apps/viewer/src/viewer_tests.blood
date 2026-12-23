@@ -61,8 +61,10 @@ test "framebuffer applies Fast-Path raw 32bpp bitmap update and fragmented reass
     p2.push_u16_le((body.len() - split).to_u16())
     p2.push_bytes(body[split..body.len()])
 
-    assert !fb.apply_display_update(p1.view_of())
-    assert fb.apply_display_update(p2.view_of())
+    provide { std.Log.Null } {
+        assert !fb.apply_display_update(p1.view_of())
+        assert fb.apply_display_update(p2.view_of())
+    }
     assert fb.frames_decoded == 1
     assert fb.last_codec == "Bitmap"
 
@@ -110,7 +112,9 @@ test "framebuffer applies MS-RDPEGFX CreateSurface, MapSurfaceToOutput, SolidFil
     stream.push_u32_le(12)
     stream.push_u32_le(42)
 
-    let (changed, acks) = fb.apply_graphics_pdus(stream.view_of())
+    let (changed, acks) = provide { std.Log.Null } {
+        fb.apply_graphics_pdus(stream.view_of())
+    }
     assert changed
     assert acks.len() == 1 && acks[0] == 42
     let off = (5 * 16 + 5) * 4
@@ -172,7 +176,10 @@ test "headless UI connect screen renders cleanly and handles Msg transitions" {
 }
 
 test "headless UI desktop view gates unbound external slot and renders bound GPU texture cleanly" {
-    let slot = ui.ExternalSlot { raw: 1u32 }
+    let .Some(slot) = ui.ExternalSlot.new(1u32) else {
+        assert false
+        return
+    }
     let app = make_test_app_state()
     app.connected = true
     app.frames_decoded = 3
@@ -203,7 +210,407 @@ test "fuzz framebuffer untrusted DisplayUpdate and EGFX bytes never trap" (seed:
     let _ = seed
     let fb = Framebuffer.new(32, 32)
     let raw = t.bytes(256)
-    let _ = fb.apply_display_update(raw.view_of())
-    let (_, _) = fb.apply_graphics_pdus(raw.view_of())
+    provide { std.Log.Null } {
+        let _ = fb.apply_display_update(raw.view_of())
+        let (_, _) = fb.apply_graphics_pdus(raw.view_of())
+    }
     assert fb.rgba.len() == fb.width * fb.height * 4
+}
+
+priv fn push_egfx_create_and_map(mut out: std.bytes.Bytes, sid: u16, w: u16, h: u16) {
+    out.push_u16_le(rdpegfx.CMD_CREATE_SURFACE)
+    out.push_u16_le(0)
+    out.push_u32_le(15)
+    out.push_u16_le(sid)
+    out.push_u16_le(w)
+    out.push_u16_le(h)
+    out.push_byte(rdpegfx.PIXEL_FORMAT_XRGB8888)
+
+    out.push_u16_le(rdpegfx.CMD_MAP_SURFACE_TO_OUTPUT)
+    out.push_u16_le(0)
+    out.push_u32_le(20)
+    out.push_u16_le(sid)
+    out.push_u16_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+}
+
+priv fn push_egfx_w2s1(
+    mut out: std.bytes.Bytes,
+    sid: u16,
+    codec_id: u16,
+    left: u16,
+    top: u16,
+    right: u16,
+    bottom: u16,
+    bm: [u8],
+) {
+    let payload_len = 17 + bm.len()
+    out.push_u16_le(rdpegfx.CMD_WIRE_TO_SURFACE_1)
+    out.push_u16_le(0)
+    out.push_u32_le((8 + payload_len).to_u32())
+    out.push_u16_le(sid)
+    out.push_u16_le(codec_id)
+    out.push_byte(rdpegfx.PIXEL_FORMAT_XRGB8888)
+    out.push_u16_le(left)
+    out.push_u16_le(top)
+    out.push_u16_le(right)
+    out.push_u16_le(bottom)
+    out.push_u32_le(bm.len().to_u32())
+    out.push_bytes(bm)
+}
+
+priv fn push_egfx_end_frame(mut out: std.bytes.Bytes, frame_id: u32) {
+    out.push_u16_le(rdpegfx.CMD_END_FRAME)
+    out.push_u16_le(0)
+    out.push_u32_le(12)
+    out.push_u32_le(frame_id)
+}
+
+priv fn make_raw_bitmap_update(w: u16, h: u16, b: u8, g: u8, r: u8) -> Vec<u8> {
+    let bm = std.bytes.Bytes.new()
+    bm.push_u16_le(fastpath.UPDATE_TYPE_BITMAP)
+    bm.push_u16_le(1)
+    bm.push_u16_le(0)
+    bm.push_u16_le(0)
+    bm.push_u16_le(w - 1)
+    bm.push_u16_le(h - 1)
+    bm.push_u16_le(w)
+    bm.push_u16_le(h)
+    bm.push_u16_le(32)
+    bm.push_u16_le(0)
+    let pix_bytes = (w.to_u64() * h.to_u64() * 4).to_u16()
+    bm.push_u16_le(pix_bytes)
+    for _ in 0..(w.to_u64() * h.to_u64()) {
+        bm.push_bytes([b, g, r, 0x00])
+    }
+    let body = bm.view_of()
+    let pkt = std.bytes.Bytes.new()
+    pkt.push_byte(fastpath.UpdateCode.Bitmap.to_u8() | (fastpath.FRAGMENT_SINGLE << 4))
+    pkt.push_u16_le(body.len().to_u16())
+    pkt.push_bytes(body)
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+test "parse_cli_args preserves defaults, env vars, all 17 flags, and rejects invalid flags or missing values" {
+    provide { std.sys.Env.Empty } {
+        let empty: [str] = []
+        let .Ok(def) = parse_cli_args(empty) else { assert false; return }
+        assert def.params.host == "127.0.0.1"
+        assert def.params.port == 3389
+        assert def.params.width == 1280
+        assert def.params.height == 720
+        assert def.params.use_nla
+        assert !def.params.insecure
+        assert def.params.enable_rfx
+        assert def.params.enable_compression
+        assert def.params.enable_graphics
+        assert !def.auto_connect
+        assert def.screenshot_path == ""
+        assert def.max_frames == 3
+        assert !def.show_help
+
+        let all_flags: [str] = [
+            "--host", "10.0.0.5",
+            "--port", "3390",
+            "--user", "bob",
+            "--password", "secret",
+            "--width", "1920",
+            "--height", "1080",
+            "--no-nla",
+            "--nla",
+            "--no-nla",
+            "--insecure",
+            "--no-rfx",
+            "--no-compression",
+            "--no-graphics",
+            "--connect",
+            "--screenshot", "/tmp/out.ppm",
+            "--max-frames", "5",
+            "-h",
+        ]
+        let .Ok(cfg) = parse_cli_args(all_flags) else { assert false; return }
+        assert cfg.params.host == "10.0.0.5"
+        assert cfg.params.port == 3390
+        assert cfg.params.user == "bob"
+        assert cfg.params.password == "secret"
+        assert cfg.params.width == 1920
+        assert cfg.params.height == 1080
+        assert !cfg.params.use_nla
+        assert cfg.params.insecure
+        assert !cfg.params.enable_rfx
+        assert !cfg.params.enable_compression
+        assert !cfg.params.enable_graphics
+        assert cfg.auto_connect
+        assert cfg.screenshot_path == "/tmp/out.ppm"
+        assert cfg.max_frames == 5
+        assert cfg.show_help
+
+        // Invalid flags, positional args, missing values, and bad numeric arguments must fail cleanly.
+        assert parse_cli_args(["--widht", "1024"]) is .Err(_)
+        assert parse_cli_args(["-x"]) is .Err(_)
+        assert parse_cli_args(["stray_positional"]) is .Err(_)
+        assert parse_cli_args(["--host"]) is .Err(_)
+        assert parse_cli_args(["--port"]) is .Err(_)
+        assert parse_cli_args(["--user"]) is .Err(_)
+        assert parse_cli_args(["--password"]) is .Err(_)
+        assert parse_cli_args(["--width"]) is .Err(_)
+        assert parse_cli_args(["--height"]) is .Err(_)
+        assert parse_cli_args(["--screenshot"]) is .Err(_)
+        assert parse_cli_args(["--max-frames"]) is .Err(_)
+        assert parse_cli_args(["--port", "abc"]) is .Err(_)
+        assert parse_cli_args(["--port", "0"]) is .Err(_)
+        assert parse_cli_args(["--port", "70000"]) is .Err(_)
+        assert parse_cli_args(["--width", "0"]) is .Err(_)
+        assert parse_cli_args(["--height", "9000"]) is .Err(_)
+        assert parse_cli_args(["--max-frames", "nope"]) is .Err(_)
+    }
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("RDP_HOST", "env.host")
+        std.sys.Env.Test.set("RDP_PORT", "4489")
+        std.sys.Env.Test.set("RDP_USER", "envuser")
+        std.sys.Env.Test.set("RDP_PASSWORD", "envpass")
+        std.sys.Env.Test.set("RDP_WIDTH", "1600")
+        std.sys.Env.Test.set("RDP_HEIGHT", "900")
+        std.sys.Env.Test.set("RDP_NLA", "0")
+        std.sys.Env.Test.set("RDP_INSECURE", "true")
+        std.sys.Env.Test.set("RDP_RFX", "false")
+        std.sys.Env.Test.set("RDP_COMPRESSION", "no")
+        std.sys.Env.Test.set("RDP_GRAPHICS", "0")
+        let empty2: [str] = []
+        let .Ok(ecfg) = parse_cli_args(empty2) else { assert false; return }
+        assert ecfg.params.host == "env.host"
+        assert ecfg.params.port == 4489
+        assert ecfg.params.user == "envuser"
+        assert ecfg.params.password == "envpass"
+        assert ecfg.params.width == 1600
+        assert ecfg.params.height == 900
+        assert !ecfg.params.use_nla
+        assert ecfg.params.insecure
+        assert !ecfg.params.enable_rfx
+        assert !ecfg.params.enable_compression
+        assert !ecfg.params.enable_graphics
+    }
+}
+
+test "CMD_RESET_GRAPHICS clears fb.rgba even when dimensions are unchanged" {
+    let fb = Framebuffer.new(16, 16)
+    let draw = std.bytes.Bytes.new()
+    push_egfx_create_and_map(mut draw, 1, 16, 16)
+    let fill = rdpegfx.build_solid_fill(
+        1,
+        rdpegfx.Color32 { b: 0xAA, g: 0xBB, r: 0xCC, xa: 0xFF },
+        [rdpegfx.Rect { left: 0, top: 0, right: 16, bottom: 16 }],
+    )
+    draw.push_bytes(fill.view_of())
+    push_egfx_end_frame(mut draw, 1)
+
+    let reset = std.bytes.Bytes.new()
+    reset.push_u16_le(rdpegfx.CMD_RESET_GRAPHICS)
+    reset.push_u16_le(0)
+    reset.push_u32_le(340)
+    reset.push_u32_le(16)
+    reset.push_u32_le(16)
+    reset.push_u32_le(0)
+    for _ in 0..320 {
+        reset.push_byte(0)
+    }
+
+    provide { std.Log.Null } {
+        let (c1, _) = fb.apply_graphics_pdus(draw.view_of())
+        assert c1
+        assert fb.rgba[0] == 0xCC && fb.rgba[1] == 0xBB && fb.rgba[2] == 0xAA
+
+        let (c2, _) = fb.apply_graphics_pdus(reset.view_of())
+        assert c2
+        assert fb.width == 16 && fb.height == 16
+        assert fb.rgba[0] == 0x12 && fb.rgba[1] == 0x14 && fb.rgba[2] == 0x18 && fb.rgba[3] == 0xFF
+        let last = fb.rgba.len() - 4
+        assert fb.rgba[last] == 0x12 && fb.rgba[last + 1] == 0x14 && fb.rgba[last + 2] == 0x18 && fb.rgba[last + 3] == 0xFF
+    }
+}
+
+test "EGFX direct decode and dirty-rect present parity across Raw, Planar, and Clear" {
+    let fb = Framebuffer.new(16, 16)
+    let stream = std.bytes.Bytes.new()
+    push_egfx_create_and_map(mut stream, 1, 16, 16)
+
+    // 1. CODEC_UNCOMPRESSED sub-rect (2, 3) -> (6, 5) = 4x2 BGRA32.
+    let raw_bm = std.bytes.Bytes.new()
+    for _ in 0..8 {
+        raw_bm.push_bytes([0x11, 0x22, 0x33, 0x00])
+    }
+    push_egfx_w2s1(mut stream, 1, rdpegfx.CODEC_UNCOMPRESSED, 2, 3, 6, 5, raw_bm.view_of())
+    push_egfx_end_frame(mut stream, 10)
+
+    provide { std.Log.Null } {
+        let (ch1, ack1) = fb.apply_graphics_pdus(stream.view_of())
+        assert ch1 && ack1.len() == 1 && ack1[0] == 10
+        assert fb.last_codec == "EGFX/Raw"
+        let p_raw = (3 * 16 + 2) * 4
+        assert fb.rgba[p_raw] == 0x33 && fb.rgba[p_raw + 1] == 0x22 && fb.rgba[p_raw + 2] == 0x11 && fb.rgba[p_raw + 3] == 0xFF
+        // Untouched pixel remains dark slate.
+        assert fb.rgba[0] == 0x12 && fb.rgba[1] == 0x14 && fb.rgba[2] == 0x18 && fb.rgba[3] == 0xFF
+
+        // 2. CODEC_PLANAR sub-rect (8, 8) -> (12, 12) = 4x4 uncompressed NO_ALPHA planar (cll=0).
+        let planar_bm = std.bytes.Bytes.new()
+        planar_bm.push_byte(codec.PLANAR_FLAG_NO_ALPHA)
+        for _ in 0..16 { planar_bm.push_byte(0xAA) } // R
+        for _ in 0..16 { planar_bm.push_byte(0x55) } // G
+        for _ in 0..16 { planar_bm.push_byte(0x0F) } // B
+        let p2 = std.bytes.Bytes.new()
+        push_egfx_w2s1(mut p2, 1, rdpegfx.CODEC_PLANAR, 8, 8, 12, 12, planar_bm.view_of())
+        push_egfx_end_frame(mut p2, 11)
+        let (ch2, ack2) = fb.apply_graphics_pdus(p2.view_of())
+        assert ch2 && ack2.len() == 1 && ack2[0] == 11
+        assert fb.last_codec == "EGFX/Planar"
+        let p_pl = (9 * 16 + 9) * 4
+        assert fb.rgba[p_pl] == 0xAA && fb.rgba[p_pl + 1] == 0x55 && fb.rgba[p_pl + 2] == 0x0F && fb.rgba[p_pl + 3] == 0xFF
+        // Previous dirty region stays preserved.
+        assert fb.rgba[p_raw] == 0x33 && fb.rgba[p_raw + 1] == 0x22 && fb.rgba[p_raw + 2] == 0x11
+
+        // 3. CODEC_CLEAR sub-rect (0, 0) -> (2, 2) = 2x2 ClearCodec with RAW subcodec.
+        let clear_bm = std.bytes.Bytes.new()
+        clear_bm.push_byte(0) // glyph_flags = 0
+        clear_bm.push_byte(0) // seq = 0
+        clear_bm.push_u32_le(0) // residual_len = 0
+        clear_bm.push_u32_le(0) // bands_len = 0
+        clear_bm.push_u32_le(13 + 12) // subcodec_len = header(13) + 2*2*3(12)
+        clear_bm.push_u16_le(0) // xStart
+        clear_bm.push_u16_le(0) // yStart
+        clear_bm.push_u16_le(2) // width
+        clear_bm.push_u16_le(2) // height
+        clear_bm.push_u32_le(12) // bitmapDataByteCount
+        clear_bm.push_byte(codec_clear.SUBCODEC_RAW)
+        for _ in 0..4 {
+            clear_bm.push_bytes([0x10, 0x80, 0xE0]) // BGR
+        }
+        let p3 = std.bytes.Bytes.new()
+        push_egfx_w2s1(mut p3, 1, rdpegfx.CODEC_CLEAR, 0, 0, 2, 2, clear_bm.view_of())
+        push_egfx_end_frame(mut p3, 12)
+        let (ch3, ack3) = fb.apply_graphics_pdus(p3.view_of())
+        assert ch3 && ack3.len() == 1 && ack3[0] == 12
+        assert fb.last_codec == "EGFX/Clear"
+        assert fb.rgba[0] == 0xE0 && fb.rgba[1] == 0x80 && fb.rgba[2] == 0x10 && fb.rgba[3] == 0xFF
+        assert fb.rgba[p_pl] == 0xAA && fb.rgba[p_raw] == 0x33
+
+        // 4. Empty EndFrame with no dirty rect returns changed=false but emits ack.
+        let p4 = std.bytes.Bytes.new()
+        push_egfx_end_frame(mut p4, 13)
+        let (ch4, ack4) = fb.apply_graphics_pdus(p4.view_of())
+        assert !ch4 && ack4.len() == 1 && ack4[0] == 13
+    }
+}
+
+test "screenshot event loop tolerates > target*8 control events before target frames and fails on budget expiry" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    provide { wire.Transport.Memory(move pipe), std.sys.Clock.Fixed, std.Log.Null } {
+        let cfg = rdp.ClientConfig.new("127.0.0.1:3389", "u", "p", 8, 8, 32)
+        let client = rdp.Client.new(move cfg)
+        defer rdp.Client.close(move client)
+
+        // Push 30 control events (exceeding old target*8 = 24 cap) followed by 3 DisplayUpdate frames.
+        for _ in 0..30 {
+            client.events.push(.DisplayControlReady)
+        }
+        let frame_pkt = make_raw_bitmap_update(2, 2, 0x10, 0x20, 0xE0)
+        for _ in 0..3 {
+            client.events.push(.DisplayUpdate(frame_pkt.clone()))
+        }
+
+        let fb = Framebuffer.new(8, 8)
+        let screen = Shared.new_mutex(SharedScreen.new(8, 8))
+        defer Shared.release_mutex_with(move screen) { move s => SharedScreen.cleanup(move s) }
+
+        let res = pump_screenshot_frames(mut client, mut fb, screen, 3, 128, 10_000_000_000)
+        assert res.is_ok()
+        assert fb.frames_decoded == 3
+
+        // Budget exhaustion fails cleanly instead of returning success with 0 frames.
+        let client2 = rdp.Client.new(rdp.ClientConfig.new("127.0.0.1:3389", "u", "p", 8, 8, 32))
+        defer rdp.Client.close(move client2)
+        for _ in 0..10 {
+            client2.events.push(.DisplayControlReady)
+        }
+        let fb2 = Framebuffer.new(8, 8)
+        let res2 = pump_screenshot_frames(mut client2, mut fb2, screen, 3, 5, 10_000_000_000)
+        assert res2 is .Err(_)
+    }
+}
+
+test "SharedScreen double-buffer swap and UI scroll/ModSync coalescing work cleanly" {
+    let screen = Shared.new_mutex(SharedScreen.new(4, 4))
+    defer Shared.release_mutex_with(move screen) { move s => SharedScreen.cleanup(move s) }
+
+    let fb = Framebuffer.new(4, 4)
+    let staging: Vec<u8> = []
+    fb.rgba[0] = 0xAB
+    publish_frame_buffered(screen, fb, mut staging)
+
+    let upload_buf: Vec<u8> = []
+    Shared.with_mutex(screen) { mut s =>
+        assert s.frame_rev == 1
+        upload_buf = std.mem.replace(mut s.rgba, move upload_buf)
+    }
+    assert upload_buf.len() == 64 && upload_buf[0] == 0xAB
+
+    // Subsequent publish recycles swapped buffers without losing pixels.
+    fb.rgba[0] = 0xCD
+    publish_frame_buffered(screen, fb, mut staging)
+    Shared.with_mutex(screen) { mut s =>
+        assert s.frame_rev == 2
+        upload_buf = std.mem.replace(mut s.rgba, move upload_buf)
+    }
+    assert upload_buf[0] == 0xCD
+
+    // Cursor tracking for EV_SCROLL and ModSync coalescing.
+    let app = make_test_app_state()
+    app.connected = true
+    let cmd_ch = std.sync.Channel.new<InputCmd>(16)
+    defer std.sync.Channel.release(move cmd_ch)
+    let need_wake = false
+
+    provide { std.Log.Null } {
+        // Move cursor to (320, 180) in desktop space (y = 42 + 180 = 222 in window).
+        let mv = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 320 * 16, b: 222 * 16, t_ns: 0u64 }
+        assert handle_desktop_event(mv, mut app, cmd_ch, mut need_wake)
+        assert need_wake
+
+        let sc = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 0, b: 1, t_ns: 0u64 }
+        assert handle_desktop_event(sc, mut app, cmd_ch, mut need_wake)
+
+        // Two consecutive EV_KEY events with unchanged modifiers emit 0 ModSync + 2 Key commands.
+        let k1 = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: 97, b: 0, t_ns: 0u64 }
+        let k2 = ui.engine.HostEvent { kind: ui.engine.EV_KEY_UP, mods: 0u32, a: 97, b: 0, t_ns: 0u64 }
+        // Changing modifier (Shift = bit 1 = 2u32) emits 1 ModSync, then next key with Shift unchanged emits none.
+        let k3 = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 2u32, a: 65, b: 0, t_ns: 0u64 }
+        let k4 = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 2u32, a: 66, b: 0, t_ns: 0u64 }
+        assert handle_desktop_event(k1, mut app, cmd_ch, mut need_wake)
+        assert handle_desktop_event(k2, mut app, cmd_ch, mut need_wake)
+        assert handle_desktop_event(k3, mut app, cmd_ch, mut need_wake)
+        assert handle_desktop_event(k4, mut app, cmd_ch, mut need_wake)
+    }
+
+    let c1 = cmd_ch.try_recv()
+    let c2 = cmd_ch.try_recv()
+    assert c1 is .Ok(.MouseMove { x: 320u16, y: 180u16 })
+    assert c2 is .Ok(.MouseWheel { x: 320u16, y: 180u16, delta: 120i16, horizontal: false })
+    let c3 = cmd_ch.try_recv()
+    let c4 = cmd_ch.try_recv()
+    let c5 = cmd_ch.try_recv()
+    let c6 = cmd_ch.try_recv()
+    let c7 = cmd_ch.try_recv()
+    assert c3 is .Ok(.Key { scancode: 0x1Eu8, extended: false, down: true })
+    assert c4 is .Ok(.Key { scancode: 0x1Eu8, extended: false, down: false })
+    assert c5 is .Ok(.ModSync { shift: true, ctrl: false, alt: false, win: false })
+    assert c6 is .Ok(.Key { scancode: 0x1Eu8, extended: false, down: true })
+    assert c7 is .Ok(.Key { scancode: 0x30u8, extended: false, down: true })
+    assert cmd_ch.try_recv() is .Err(.Empty)
+}
+
+test "parse_cli_args rejects out-of-range --max-frames 0" {
+    provide { std.sys.Env.Empty } {
+        assert parse_cli_args(["--max-frames", "0"]) is .Err(_)
+    }
 }

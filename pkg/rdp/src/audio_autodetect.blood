@@ -72,11 +72,15 @@ pub fn Client.handle_autodetect(mut c: Client, req: [u8])
     needs { wire.Transport, std.sys.Clock, std.Log }
     fails { Error } {
     if req.len() < 6 {
+        std.Log.debug("Auto-detect: truncated request (${req.len()} bytes, need >= 6)")
         return
     }
     let parsed = match (try pdu.parse_autodetect_request(req)) {
         .Ok(r) => r
-        .Err(_) => return
+        .Err(err) => {
+            std.Log.debug("Auto-detect: malformed request: ${err.message()}")
+            return
+        }
     }
     let seq = parsed.sequence_number
     let typ = parsed.request_type
@@ -100,11 +104,13 @@ pub fn Client.handle_autodetect(mut c: Client, req: [u8])
     }
 
     if typ == pdu.AUTODETECT_BW_PAYLOAD {
-        if req.len() >= 8 {
-            let pl = std.bytes.load_u16_le(req, 6).to_u64()
-            let avail = req.len() - 8
-            c.ad.payload_bytes += if pl > avail { avail } else { pl }
+        if req.len() < 8 {
+            std.Log.debug("Auto-detect: truncated BW_PAYLOAD (${req.len()} bytes, need >= 8)")
+            return
         }
+        let pl = std.bytes.load_u16_le(req, 6).to_u64()
+        let avail = req.len() - 8
+        c.ad.payload_bytes += if pl > avail { avail } else { pl }
         return
     }
 
@@ -113,12 +119,17 @@ pub fn Client.handle_autodetect(mut c: Client, req: [u8])
         || typ == pdu.AUTODETECT_BW_STOP_UDP
     {
         if !c.ad.active {
+            std.Log.debug("Auto-detect: BW_STOP received while inactive (type=$typ)")
             return
         }
-        if typ == pdu.AUTODETECT_BW_STOP_CONNECT && req.len() >= 8 {
-            let pl = std.bytes.load_u16_le(req, 6).to_u64()
-            let avail = req.len() - 8
-            c.ad.payload_bytes += if pl > avail { avail } else { pl }
+        if typ == pdu.AUTODETECT_BW_STOP_CONNECT {
+            if req.len() >= 8 {
+                let pl = std.bytes.load_u16_le(req, 6).to_u64()
+                let avail = req.len() - 8
+                c.ad.payload_bytes += if pl > avail { avail } else { pl }
+            } else {
+                std.Log.debug("Auto-detect: short BW_STOP_CONNECT (${req.len()} bytes)")
+            }
         }
         let now_ns = std.sys.Clock.now()
         let elapsed_ms = if now_ns >= c.ad.start_ns {
@@ -153,38 +164,46 @@ pub fn Client.handle_autodetect(mut c: Client, req: [u8])
 
     let updated = false
     if typ == pdu.AUTODETECT_NET_CHAR_RESULT {
-        if req.len() >= 14 {
-            let base_ms = std.bytes.load_u32_le(req, 6).to_u64()
-            let avg_ms = std.bytes.load_u32_le(req, 10).to_u64()
-            c.metrics.base_rtt_ns = base_ms * 1_000_000
-            c.metrics.rtt_ns = avg_ms * 1_000_000
-            c.metrics.has_base_rtt = true
-            c.metrics.has_rtt = true
-            updated = true
+        if req.len() < 14 {
+            std.Log.debug("Auto-detect: truncated NET_CHAR_RESULT (${req.len()} bytes, need >= 14)")
+            return
         }
+        let base_ms = std.bytes.load_u32_le(req, 6).to_u64()
+        let avg_ms = std.bytes.load_u32_le(req, 10).to_u64()
+        c.metrics.base_rtt_ns = base_ms * 1_000_000
+        c.metrics.rtt_ns = avg_ms * 1_000_000
+        c.metrics.has_base_rtt = true
+        c.metrics.has_rtt = true
+        updated = true
     } else if typ == pdu.AUTODETECT_NET_CHAR_RESULT_BW {
-        if req.len() >= 14 {
-            let bw = std.bytes.load_u32_le(req, 6)
-            let avg_ms = std.bytes.load_u32_le(req, 10).to_u64()
-            c.metrics.bandwidth_kbps = bw
-            c.metrics.rtt_ns = avg_ms * 1_000_000
-            c.metrics.has_bandwidth = true
-            c.metrics.has_rtt = true
-            updated = true
+        if req.len() < 14 {
+            std.Log.debug("Auto-detect: truncated NET_CHAR_RESULT_BW (${req.len()} bytes, need >= 14)")
+            return
         }
+        let bw = std.bytes.load_u32_le(req, 6)
+        let avg_ms = std.bytes.load_u32_le(req, 10).to_u64()
+        c.metrics.bandwidth_kbps = bw
+        c.metrics.rtt_ns = avg_ms * 1_000_000
+        c.metrics.has_bandwidth = true
+        c.metrics.has_rtt = true
+        updated = true
     } else if typ == pdu.AUTODETECT_NET_CHAR_RESULT_ALL {
-        if req.len() >= 18 {
-            let base_ms = std.bytes.load_u32_le(req, 6).to_u64()
-            let bw = std.bytes.load_u32_le(req, 10)
-            let avg_ms = std.bytes.load_u32_le(req, 14).to_u64()
-            c.metrics.base_rtt_ns = base_ms * 1_000_000
-            c.metrics.bandwidth_kbps = bw
-            c.metrics.rtt_ns = avg_ms * 1_000_000
-            c.metrics.has_base_rtt = true
-            c.metrics.has_bandwidth = true
-            c.metrics.has_rtt = true
-            updated = true
+        if req.len() < 18 {
+            std.Log.debug("Auto-detect: truncated NET_CHAR_RESULT_ALL (${req.len()} bytes, need >= 18)")
+            return
         }
+        let base_ms = std.bytes.load_u32_le(req, 6).to_u64()
+        let bw = std.bytes.load_u32_le(req, 10)
+        let avg_ms = std.bytes.load_u32_le(req, 14).to_u64()
+        c.metrics.base_rtt_ns = base_ms * 1_000_000
+        c.metrics.bandwidth_kbps = bw
+        c.metrics.rtt_ns = avg_ms * 1_000_000
+        c.metrics.has_base_rtt = true
+        c.metrics.has_bandwidth = true
+        c.metrics.has_rtt = true
+        updated = true
+    } else {
+        std.Log.debug("Auto-detect: ignoring unknown request type $typ")
     }
     if updated {
         let snap = c.metrics
@@ -199,8 +218,11 @@ priv fn Client.send_autodetect(mut c: Client, seq: u16, rsp_type: u16, body: [u8
     if body.len() > 22 {
         fail Error.InvalidInput { msg: "autodetect response body too large: ${body.len()} bytes" }
     }
-    let global_ch = c.channel_id_map.get_cloned("global") ?? 0
-    let target_ch = if c.msg_channel_id != 0 { c.msg_channel_id } else { global_ch }
+    let target_ch = if c.msg_channel_id != 0 {
+        c.msg_channel_id
+    } else {
+        c.global_channel_id()?
+    }
     if body.len() <= 8 {
         let (fixed, n) = match (try pdu.encode_autodetect_response_fixed(seq, rsp_type, body)) {
             .Ok(pair) => pair

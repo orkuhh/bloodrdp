@@ -176,6 +176,28 @@ test "example1 glyph hit, replay, and empty cache rejection" {
     assert (try d.decompress(EXAMPLE1, w, h)) is .Err(.InvalidGlyphIndex { index: 0x0011, .. })
 }
 
+test "invalid band headers and VBAR_CACHE_HIT avoid unnecessary V-bar allocations" {
+    let d = Decoder.new()
+    let dst = make_image(4, 4, 0)
+    // Truncated band header (only 4 bytes) must not allocate V-bar caches.
+    let trunc_band = make_composition(0, 0, [], [0u8, 0, 0, 0], [])
+    assert (try d.decompress_into(mut dst.slice_mut(0, dst.len()), 16, trunc_band, 4, 4)) is .Err(.Truncated { .. })
+    assert d.vbar_rgba.len() == 0
+    assert d.short_vbar_rgba.len() == 0
+
+    // Invalid band dimensions must not allocate V-bar caches.
+    let bad_band = make_composition(0, 1, [], [5u8, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0], [])
+    assert (try d.decompress_into(mut dst.slice_mut(0, dst.len()), 16, bad_band, 4, 4)) is .Err(.InvalidBand { .. })
+    assert d.vbar_rgba.len() == 0
+    assert d.short_vbar_rgba.len() == 0
+
+    // VBAR_CACHE_HIT-only band allocates vbar_rgba without allocating short_vbar_rgba.
+    let hit_only = make_composition(0, 2, [], [0u8, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0x00, 0x80], [])
+    d.decompress_into(mut dst.slice_mut(0, dst.len()), 16, hit_only, 4, 4)?
+    assert d.vbar_rgba.len() > 0
+    assert d.short_vbar_rgba.len() == 0
+}
+
 test "example4 first column matches short V-bar BGR triples" {
     let w: u64 = 7
     let h: u64 = 15

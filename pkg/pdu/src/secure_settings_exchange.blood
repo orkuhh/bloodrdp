@@ -138,9 +138,7 @@ pub fn ExtraInfo.serialize_into(p: ExtraInfo, mut out: std.bytes.Bytes) {
     out.push_u16_le(0)                           // ClientAddress (UTF-16LE null)
     out.push_u16_le(2)                           // cbClientDir
     out.push_u16_le(0)                           // ClientDir (UTF-16LE null)
-    for _ in 0..172 {
-        out.push_byte(0)                         // ClientTimeZone
-    }
+    out.resize(out.len() + 172, 0)               // ClientTimeZone
     out.push_u32_le(0)                           // ClientSessionId
     out.push_u32_le(p.performance_flags)
 }

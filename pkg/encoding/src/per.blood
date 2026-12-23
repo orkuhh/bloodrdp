@@ -129,8 +129,8 @@ pub fn per_write_numeric_string_into(n_str: [u8], min_value: u64, mut out: std.b
 
 /// Writes `length` zero padding bytes into `out`.
 pub fn per_write_padding_into(length: u64, mut out: std.bytes.Bytes) {
-    for _ in 0..length {
-        out.push_byte(0)
+    if length > 0 {
+        out.resize(out.len() + length, 0)
     }
 }
 

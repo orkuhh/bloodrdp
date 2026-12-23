@@ -5,9 +5,20 @@ namespace codec_rfx
 pub fn inverse_dwt(mut buf: [i16], mut tmp: [i16])
     requires buf.len() >= TILE_PIXELS && tmp.len() >= TILE_PIXELS
 {
-    idwt_block(mut buf[OFFSET_HL3..TILE_PIXELS], mut tmp[0..TILE_PIXELS], 8)
-    idwt_block(mut buf[OFFSET_HL2..TILE_PIXELS], mut tmp[0..TILE_PIXELS], 16)
-    idwt_block(mut buf[OFFSET_HL1..TILE_PIXELS], mut tmp[0..TILE_PIXELS], 32)
+    // Level 3: sw = 8 (256 elements at OFFSET_HL3..TILE_PIXELS).
+    idwt_horiz_rows_8(buf[4032..4096], buf[3840..3904], mut tmp[0..128])
+    idwt_horiz_rows_8(buf[3904..3968], buf[3968..4032], mut tmp[128..256])
+    idwt_vertical_8(tmp[0..128], tmp[128..256], mut buf[3840..4096])
+
+    // Level 2: sw = 16 (1024 elements at OFFSET_HL2..TILE_PIXELS).
+    idwt_horiz_rows_16(buf[3840..4096], buf[3072..3328], mut tmp[0..512])
+    idwt_horiz_rows_16(buf[3328..3584], buf[3584..3840], mut tmp[512..1024])
+    idwt_vertical_16(tmp[0..512], tmp[512..1024], mut buf[3072..4096])
+
+    // Level 1: sw = 32 (4096 elements at 0..TILE_PIXELS).
+    idwt_horiz_rows_32(buf[3072..4096], buf[0..1024], mut tmp[0..2048])
+    idwt_horiz_rows_32(buf[1024..2048], buf[2048..3072], mut tmp[2048..4096])
+    idwt_vertical_32(tmp[0..2048], tmp[2048..4096], mut buf[0..4096])
 }
 
 /// Combines four `sw * sw` subbands at `buf` (HL, LH, HH, LL) into one `2*sw * 2*sw` block.

@@ -110,15 +110,16 @@ pub fn decode_connection_confirm(data: [u8]) -> (ConnectionConfirm, u64) fails {
     if li < CR_FIXED_PART_LEN || li == 0xFF {
         fail .SmallConnectionConfirmLength { length: li }
     }
-    if data.len() < 7 {
-        fail .ShortPacket { got: data.len(), need: 7 }
+    let need = li.to_u64() + 1
+    if need > data.len() {
+        fail .ShortPacket { got: data.len(), need }
     }
     let cc_cdt = data[1]
     if (cc_cdt & 0xF0) != TPDU_CONNECTION_CONFIRM {
         fail .WrongConnectionConfirmCode { got: cc_cdt }
     }
-    let dst_ref: u16 = (data[2].to_u16() << 8) | data[3].to_u16()
-    let src_ref: u16 = (data[4].to_u16() << 8) | data[5].to_u16()
+    let dst_ref = std.bytes.load_u16_be(data, 2)
+    let src_ref = std.bytes.load_u16_be(data, 4)
     let class_option = data[6]
     (ConnectionConfirm { li, cc_cdt, dst_ref, src_ref, class_option }, 7)
 }

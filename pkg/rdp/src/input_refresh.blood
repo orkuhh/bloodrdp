@@ -95,7 +95,7 @@ pub fn Client.suppress_output(mut c: Client, allow: bool, width: u64, height: u6
         .Ok(v) => v
         .Err(err) => fail Error.Pdu(err)
     }
-    let global_ch = c.channel_id_map.get_cloned("global") ?? 0
+    let global_ch = c.global_channel_id()?
     c.send_mcs(global_ch, pkt)?
 }
 
@@ -121,6 +121,6 @@ pub fn Client.refresh_rect_size(mut c: Client, width: u64, height: u64)
         .Ok(v) => v
         .Err(err) => fail Error.Pdu(err)
     }
-    let global_ch = c.channel_id_map.get_cloned("global") ?? 0
+    let global_ch = c.global_channel_id()?
     c.send_mcs(global_ch, pkt)?
 }

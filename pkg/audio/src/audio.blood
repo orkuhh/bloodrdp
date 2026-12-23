@@ -52,16 +52,26 @@ pub fn apply_pcm_volume_into(
         return false
     }
 
+    let stereo = channels >= 2
+    let even_len = n - (n & 1)
+    let muted_all_16 = bits_per_sample == 16 && vol_left == 0 && (!stereo || vol_right == 0)
+    if muted_all_16 {
+        dst.clear()
+        dst.resize(even_len, 0)
+        if even_len < n {
+            dst.push_byte(data[even_len])
+        }
+        return true
+    }
+
     dst.clear()
     if dst.cap() < n {
         dst.reserve(n)
     }
     dst.push_bytes(data)
-    let stereo = channels >= 2
     let out = dst.slice_mut(0, n)
 
     if bits_per_sample == 16 {
-        let even_len = n - (n & 1)
         if stereo {
             let idx: u64 = 0
             while idx < even_len {
@@ -72,12 +82,6 @@ pub fn apply_pcm_volume_into(
                     std.bytes.store_u16_le_slice(mut out, idx, scaled)
                 }
                 idx += 2
-            }
-        } else if vol_left == 0 {
-            let idx: u64 = 0
-            while idx < even_len {
-                out[idx] = 0
-                idx += 1
             }
         } else {
             let idx: u64 = 0

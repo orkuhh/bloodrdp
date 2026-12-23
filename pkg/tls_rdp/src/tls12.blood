@@ -430,9 +430,9 @@ pub fn Tls12CertChain.into_chain_vecs(c: Tls12CertChain) -> Vec<Vec<u8>> {
         let off = sp.off.to_u64()
         let len = sp.len.to_u64()
         let src = c.raw_buf.view_range(off, off + len)
-        let cert = Vec.with_capacity<u8>(len)
-        for j in 0..len { cert.push(src[j]) }
-        out.push(cert)
+        let cert_buf = std.bytes.Bytes.with_capacity(len)
+        cert_buf.push_bytes(src)
+        out.push(std.bytes.Bytes.into_vec(move cert_buf))
     }
     out
 }
@@ -658,8 +658,11 @@ priv fn tls12_take_hs_msg(mut c: Tls12Client) -> (u8, Vec<u8>) {
     let body_len = tls12_read_u24_be(hdr, 1)
     let full = c.hs_buf.view_range(c.hs_pos, c.hs_pos + 4 + body_len)
     tls12_transcript_update(mut c.transcript, full)
-    let body = Vec.with_capacity<u8>(body_len)
-    for i in 4..(4 + body_len) { body.push(full[i]) }
+    let body_buf = std.bytes.Bytes.with_capacity(body_len)
+    if body_len > 0 {
+        body_buf.push_bytes(full[4..(4 + body_len)])
+    }
+    let body = std.bytes.Bytes.into_vec(move body_buf)
     c.hs_pos += 4 + body_len
     if c.hs_pos == c.hs_buf.len() {
         c.hs_buf.clear()
@@ -798,8 +801,9 @@ priv fn tls12_parse_certificate(mut c: Tls12Client, body: [u8]) -> Tls12CertChai
     let leaf_off = leaf_sp.off.to_u64()
     let leaf_len = leaf_sp.len.to_u64()
     let leaf_slice = raw_buf.view_range(leaf_off, leaf_off + leaf_len)
-    c.leaf_der = Vec.with_capacity<u8>(leaf_len)
-    for i in 0..leaf_len { c.leaf_der.push(leaf_slice[i]) }
+    let leaf_buf = std.bytes.Bytes.with_capacity(leaf_len)
+    leaf_buf.push_bytes(leaf_slice)
+    c.leaf_der = std.bytes.Bytes.into_vec(move leaf_buf)
     c.leaf_pub_key = extract_leaf_public_key(c.leaf_der.view_of())?
     Tls12CertChain { raw_buf, spans }
 }
@@ -818,6 +822,28 @@ priv fn tls12_digest_for_sig(hash: tls.HashAlg, msg: [u8], mut out: [u8; 64]) ->
             std.crypto.sha512_into(msg, mut out[0..64])
             64
         }
+    }
+}
+
+priv fn tls12_verify_rsa_sig(
+    n: [u8],
+    e: [u8],
+    hash: tls.HashAlg,
+    pss: bool,
+    label: str,
+    signed_msg: [u8],
+    sig: [u8],
+    mut digest_buf: [u8; 64],
+) fails { Error } {
+    let dlen = tls12_digest_for_sig(hash, signed_msg, mut digest_buf)
+    try {
+        if pss {
+            tls.rsa_pss_verify(n, e, hash, digest_buf[0..dlen], sig)?
+        } else {
+            tls.rsa_pkcs1_verify(n, e, hash, digest_buf[0..dlen], sig)?
+        }
+    } catch {
+        tls.BadSignature { .. } => fail Error.SignatureInvalid { msg: "ServerKeyExchange $label signature invalid" }
     }
 }
 
@@ -867,54 +893,12 @@ priv fn tls12_verify_ske_sig(
             let n = leaf_der[noff..noff + nlen]
             let e = leaf_der[eoff..eoff + elen]
             match scheme {
-                0x0804 => {
-                    std.crypto.sha256_into(signed_msg, mut digest_buf[0..32])
-                    try {
-                        tls.rsa_pss_verify(n, e, .Sha256, digest_buf[0..32], sig)?
-                    } catch {
-                        tls.BadSignature { .. } => fail Error.SignatureInvalid { msg: "ServerKeyExchange RSA-PSS-SHA256 signature invalid" }
-                    }
-                }
-                0x0805 => {
-                    std.crypto.sha384_into(signed_msg, mut digest_buf[0..48])
-                    try {
-                        tls.rsa_pss_verify(n, e, .Sha384, digest_buf[0..48], sig)?
-                    } catch {
-                        tls.BadSignature { .. } => fail Error.SignatureInvalid { msg: "ServerKeyExchange RSA-PSS-SHA384 signature invalid" }
-                    }
-                }
-                0x0806 => {
-                    std.crypto.sha512_into(signed_msg, mut digest_buf[0..64])
-                    try {
-                        tls.rsa_pss_verify(n, e, .Sha512, digest_buf[0..64], sig)?
-                    } catch {
-                        tls.BadSignature { .. } => fail Error.SignatureInvalid { msg: "ServerKeyExchange RSA-PSS-SHA512 signature invalid" }
-                    }
-                }
-                0x0401 => {
-                    std.crypto.sha256_into(signed_msg, mut digest_buf[0..32])
-                    try {
-                        tls.rsa_pkcs1_verify(n, e, .Sha256, digest_buf[0..32], sig)?
-                    } catch {
-                        tls.BadSignature { .. } => fail Error.SignatureInvalid { msg: "ServerKeyExchange RSA-PKCS1-SHA256 signature invalid" }
-                    }
-                }
-                0x0501 => {
-                    std.crypto.sha384_into(signed_msg, mut digest_buf[0..48])
-                    try {
-                        tls.rsa_pkcs1_verify(n, e, .Sha384, digest_buf[0..48], sig)?
-                    } catch {
-                        tls.BadSignature { .. } => fail Error.SignatureInvalid { msg: "ServerKeyExchange RSA-PKCS1-SHA384 signature invalid" }
-                    }
-                }
-                0x0601 => {
-                    std.crypto.sha512_into(signed_msg, mut digest_buf[0..64])
-                    try {
-                        tls.rsa_pkcs1_verify(n, e, .Sha512, digest_buf[0..64], sig)?
-                    } catch {
-                        tls.BadSignature { .. } => fail Error.SignatureInvalid { msg: "ServerKeyExchange RSA-PKCS1-SHA512 signature invalid" }
-                    }
-                }
+                0x0804 => tls12_verify_rsa_sig(n, e, .Sha256, true, "RSA-PSS-SHA256", signed_msg, sig, mut digest_buf)?
+                0x0805 => tls12_verify_rsa_sig(n, e, .Sha384, true, "RSA-PSS-SHA384", signed_msg, sig, mut digest_buf)?
+                0x0806 => tls12_verify_rsa_sig(n, e, .Sha512, true, "RSA-PSS-SHA512", signed_msg, sig, mut digest_buf)?
+                0x0401 => tls12_verify_rsa_sig(n, e, .Sha256, false, "RSA-PKCS1-SHA256", signed_msg, sig, mut digest_buf)?
+                0x0501 => tls12_verify_rsa_sig(n, e, .Sha384, false, "RSA-PKCS1-SHA384", signed_msg, sig, mut digest_buf)?
+                0x0601 => tls12_verify_rsa_sig(n, e, .Sha512, false, "RSA-PKCS1-SHA512", signed_msg, sig, mut digest_buf)?
                 _ => fail Error.SignatureInvalid { msg: "unsupported RSA signature scheme $scheme" }
             }
         }

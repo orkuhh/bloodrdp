@@ -126,6 +126,23 @@ priv layer StderrLog: std.Log needs { std.sys.Stdio } {
     }
 }
 
+priv fn format_connect_addr(host: str, port_opt: Option<str>) -> str {
+    let (norm_addr, bare_host) = rdp.normalize_rdp_addr(host.trim())
+    if port_opt is .Some(p) {
+        let trimmed_p = p.trim()
+        if !trimmed_p.is_empty() {
+            let joined = if bare_host.contains(":") {
+                "[$bare_host]:$trimmed_p"
+            } else {
+                "$bare_host:$trimmed_p"
+            }
+            let (with_port, _) = rdp.normalize_rdp_addr(joined)
+            return with_port
+        }
+    }
+    norm_addr
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let host_opt = std.sys.Env.var("RDP_HOST")
@@ -148,19 +165,7 @@ pub fn main() -> u8 {
             return 1u8
         }
 
-        let port_opt = std.sys.Env.var("RDP_PORT")
-        let addr: str = if port_opt is .Some(p) {
-            let trimmed_p = p.trim()
-            if trimmed_p.is_empty() {
-                host.clone()
-            } else if host.contains(":") && !host.starts_with("[") {
-                "[$host]:$trimmed_p"
-            } else {
-                "$host:$trimmed_p"
-            }
-        } else {
-            host.clone()
-        }
+        let addr = format_connect_addr(host, std.sys.Env.var("RDP_PORT"))
         let width = parse_u64_or(std.sys.Env.var("RDP_WIDTH"), 1280)
         let height = parse_u64_or(std.sys.Env.var("RDP_HEIGHT"), 720)
         let use_nla = parse_bool_env(std.sys.Env.var("RDP_NLA"), true)
@@ -188,27 +193,20 @@ pub fn main() -> u8 {
             }
         }
 
-        if insecure {
-            let res = provide { wire.Transport.Tcp(move conn), wire.CertVerifier.AllowAll, StderrLog } {
+        let res: Result<(), rdp.Error> = if insecure {
+            provide { wire.Transport.Tcp(move conn), wire.CertVerifier.AllowAll, StderrLog } {
                 try run_session(move config, max_events)
-            }
-            match res {
-                .Ok(_) => 0u8
-                .Err(err) => {
-                    std.sys.Stdio.eprintln("rdp error: ${err.message()}")
-                    1u8
-                }
             }
         } else {
-            let res = provide { wire.Transport.Tcp(move conn), wire.CertVerifier.RejectAll, StderrLog } {
+            provide { wire.Transport.Tcp(move conn), wire.CertVerifier.RejectAll, StderrLog } {
                 try run_session(move config, max_events)
             }
-            match res {
-                .Ok(_) => 0u8
-                .Err(err) => {
-                    std.sys.Stdio.eprintln("rdp error: ${err.message()}")
-                    1u8
-                }
+        }
+        match res {
+            .Ok(_) => 0u8
+            .Err(err) => {
+                std.sys.Stdio.eprintln("rdp error: ${err.message()}")
+                1u8
             }
         }
     }

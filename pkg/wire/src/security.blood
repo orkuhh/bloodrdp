@@ -49,6 +49,6 @@ pub fn unwrap_security_flag(data: [u8]) -> (u16, u64) fails { FormatError } {
     if data.len() < 4 {
         fail FormatError { msg: "truncated security header (${data.len()} bytes)" }
     }
-    let flag: u16 = data[0].to_u16() | (data[1].to_u16() << 8)
+    let flag = std.bytes.load_u16_le(data, 0)
     (flag, 4)
 }

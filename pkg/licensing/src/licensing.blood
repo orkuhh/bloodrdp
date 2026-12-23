@@ -241,9 +241,7 @@ priv fn triple_hash(secret: [u8], r1: [u8], r2: [u8]) -> [u8; 48] {
 priv fn derive_keys(mut st: State) {
     let master = triple_hash(st.premaster_secret, st.client_random, st.server_random)
     let session_key_blob = triple_hash(master, st.server_random, st.client_random)
-    for i in 0..16 {
-        st.mac_salt_key[i] = session_key_blob[i]
-    }
+    let _ = std.slice.copy_bytes(mut st.mac_salt_key, session_key_blob[0..16])
     let enc_in = std.bytes.Bytes.with_capacity(16 + 32 + 32)
     enc_in.push_bytes(session_key_blob[16..32])
     enc_in.push_bytes(st.client_random)
@@ -287,13 +285,8 @@ priv fn client_hardware_id(machine: str) -> [u8; 20] {
     let sum: [u8; 16] = [0; 16]
     std.crypto.md5_into(machine, mut sum)
     let out: [u8; 20] = [0; 20]
-    out[0] = PLATFORM_ID.to_u8()
-    out[1] = (PLATFORM_ID >> 8).to_u8()
-    out[2] = (PLATFORM_ID >> 16).to_u8()
-    out[3] = (PLATFORM_ID >> 24).to_u8()
-    for i in 0..16 {
-        out[4 + i] = sum[i]
-    }
+    std.bytes.store_u32_le_slice(mut out[0..4], 0, PLATFORM_ID)
+    let _ = std.slice.copy_bytes(mut out[4..20], sum)
     out
 }
 
@@ -384,12 +377,8 @@ pub fn State.new_license_request(
     let cr: [u8; 32] = [0; 32]
     let pm: [u8; 48] = [0; 48]
     defer std.mem.volatile_zero(mut pm)
-    for i in 0..32 {
-        cr[i] = cr_vec[i]
-    }
-    for i in 0..48 {
-        pm[i] = pm_vec[i]
-    }
+    let _ = std.slice.copy_bytes(mut cr, cr_vec)
+    let _ = std.slice.copy_bytes(mut pm, pm_vec)
     std.mem.volatile_zero(mut cr_vec)
     std.mem.volatile_zero(mut pm_vec)
     st.new_license_request_with_random(body, user, machine, cr, pm)?

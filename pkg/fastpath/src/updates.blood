@@ -81,10 +81,11 @@ pub struct UpdateHeader {
 
 priv fn slice_to_vec(src: [u8], start: u64, end: u64) -> Vec<u8> {
     let len = end - start
-    let out = std.bytes.Bytes.with_capacity(len)
-    if len > 0 {
-        out.push_bytes(src[start..end])
+    if len == 0 {
+        return []
     }
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(src[start..end])
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -153,8 +154,7 @@ pub struct BitmapUpdateData {
     pub rects: Vec<BitmapRect> = []
 }
 
-/// Zero-copy parser for `TS_UPDATE_BITMAP_DATA` returning byte ranges into `payload`.
-pub fn parse_bitmap_update_spans(payload: [u8]) -> Vec<BitmapRectSpan> fails { Error } {
+priv fn validate_bitmap_update_header(payload: [u8]) -> u64 fails { Error } {
     if payload.len() < 4 {
         fail Error.Malformed { msg: "fastpath: bitmap update too short: ${payload.len()} bytes" }
     }
@@ -163,48 +163,62 @@ pub fn parse_bitmap_update_spans(payload: [u8]) -> Vec<BitmapRectSpan> fails { E
         fail Error.Malformed { msg: "fastpath: unexpected bitmap updateType $update_type" }
     }
     let count = std.bytes.load_u16_le(payload, 2).to_u64()
-    let off: u64 = 4
-    if count > (payload.len() - off) / 18 {
+    let rem = payload.len() - 4
+    if count > rem / 18 {
         fail Error.Malformed {
-            msg: "fastpath: bitmap rectangle count $count exceeds ${payload.len() - off} bytes",
+            msg: "fastpath: bitmap rectangle count $count exceeds $rem bytes",
         }
     }
+    count
+}
+
+priv fn parse_bitmap_rect_span(payload: [u8], off: u64, idx: u64) -> BitmapRectSpan fails { Error } {
+    if payload.len() - off < 18 {
+        fail Error.Malformed { msg: "fastpath: bitmap rectangle $idx header truncated" }
+    }
+    let bmp_len = std.bytes.load_u16_le(payload, off + 16).to_u64()
+    let data_start = off + 18
+    let rem = payload.len() - data_start
+    if bmp_len > rem {
+        fail Error.Malformed {
+            msg: "fastpath: bitmap rectangle $idx data length $bmp_len exceeds remaining $rem bytes",
+        }
+    }
+    BitmapRectSpan {
+        dest_left: std.bytes.load_u16_le(payload, off),
+        dest_top: std.bytes.load_u16_le(payload, off + 2),
+        dest_right: std.bytes.load_u16_le(payload, off + 4),
+        dest_bottom: std.bytes.load_u16_le(payload, off + 6),
+        width: std.bytes.load_u16_le(payload, off + 8),
+        height: std.bytes.load_u16_le(payload, off + 10),
+        bits_per_pixel: std.bytes.load_u16_le(payload, off + 12),
+        flags: std.bytes.load_u16_le(payload, off + 14),
+        data_start,
+        data_end: data_start + bmp_len,
+    }
+}
+
+/// Zero-copy parser for `TS_UPDATE_BITMAP_DATA` returning byte ranges into `payload`.
+pub fn parse_bitmap_update_spans(payload: [u8]) -> Vec<BitmapRectSpan> fails { Error } {
+    let count = validate_bitmap_update_header(payload)?
+    let off: u64 = 4
     let spans: Vec<BitmapRectSpan> = Vec.with_capacity(count)
     for i in 0..count {
-        if payload.len() - off < 18 {
-            fail Error.Malformed { msg: "fastpath: bitmap rectangle $i header truncated" }
-        }
-        let bmp_len = std.bytes.load_u16_le(payload, off + 16).to_u64()
-        let data_start = off + 18
-        let rem = payload.len() - data_start
-        if bmp_len > rem {
-            fail Error.Malformed {
-                msg: "fastpath: bitmap rectangle $i data length $bmp_len exceeds remaining $rem bytes",
-            }
-        }
-        let data_end = data_start + bmp_len
-        spans.push(BitmapRectSpan {
-            dest_left: std.bytes.load_u16_le(payload, off),
-            dest_top: std.bytes.load_u16_le(payload, off + 2),
-            dest_right: std.bytes.load_u16_le(payload, off + 4),
-            dest_bottom: std.bytes.load_u16_le(payload, off + 6),
-            width: std.bytes.load_u16_le(payload, off + 8),
-            height: std.bytes.load_u16_le(payload, off + 10),
-            bits_per_pixel: std.bytes.load_u16_le(payload, off + 12),
-            flags: std.bytes.load_u16_le(payload, off + 14),
-            data_start,
-            data_end,
-        })
-        off = data_end
+        let span = parse_bitmap_rect_span(payload, off, i)?
+        off = span.data_end
+        spans.push(span)
     }
     spans
 }
 
-/// Parses a `TS_UPDATE_BITMAP_DATA` payload into owned `BitmapRect` entries.
+/// Parses a `TS_UPDATE_BITMAP_DATA` payload into owned `BitmapRect` entries without an intermediate span `Vec`.
 pub fn parse_bitmap_update(payload: [u8]) -> Vec<BitmapRect> fails { Error } {
-    let spans = parse_bitmap_update_spans(payload)?
-    let rects: Vec<BitmapRect> = Vec.with_capacity(spans.len())
-    for s in spans {
+    let count = validate_bitmap_update_header(payload)?
+    let off: u64 = 4
+    let rects: Vec<BitmapRect> = Vec.with_capacity(count)
+    for i in 0..count {
+        let s = parse_bitmap_rect_span(payload, off, i)?
+        off = s.data_end
         rects.push(BitmapRect {
             dest_left: s.dest_left,
             dest_top: s.dest_top,

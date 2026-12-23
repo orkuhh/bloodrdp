@@ -217,12 +217,7 @@ priv fn remove_surface_at(mut surfaces: Vec<SurfaceEntry>, idx: u64) {
     }
     let last = surfaces.len() - 1
     if idx < last {
-        let popped: Result<SurfaceEntry, std.NotFound> = try {
-            .Ok(surfaces.pop()?)
-        } catch {
-            e => .Err(e),
-        }
-        if move popped is .Ok(tail) {
+        if move (try surfaces.pop()) is .Ok(tail) {
             let _ = std.mem.replace(mut surfaces[idx], move tail)
         }
     } else {

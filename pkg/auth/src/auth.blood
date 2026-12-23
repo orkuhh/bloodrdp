@@ -46,52 +46,42 @@ pub fn Error.message(e: Error) -> str {
 }
 
 priv fn read_u16_le(data: [u8], off: u64) -> u16 {
-    data[off].to_u16() | (data[off + 1].to_u16() << 8)
+    std.bytes.load_u16_le(data, off)
 }
 
 priv fn read_u32_le(data: [u8], off: u64) -> u32 {
-    data[off].to_u32()
-        | (data[off + 1].to_u32() << 8)
-        | (data[off + 2].to_u32() << 16)
-        | (data[off + 3].to_u32() << 24)
+    std.bytes.load_u32_le(data, off)
 }
 
 priv fn read_u64_le(data: [u8], off: u64) -> u64 {
-    read_u32_le(data, off).to_u64() | (read_u32_le(data, off + 4).to_u64() << 32)
+    std.bytes.load_u64_le(data, off)
 }
 
 priv fn write_u32_le(mut out: [u8], off: u64, v: u32) {
-    out[off] = (v & 0xFF).to_u8()
-    out[off + 1] = ((v >> 8) & 0xFF).to_u8()
-    out[off + 2] = ((v >> 16) & 0xFF).to_u8()
-    out[off + 3] = ((v >> 24) & 0xFF).to_u8()
+    std.bytes.store_u32_le_slice(mut out, off, v)
 }
 
 priv fn write_u64_le(mut out: [u8], off: u64, v: u64) {
-    write_u32_le(mut out, off, (v & 0xFFFF_FFFF).to_u32())
-    write_u32_le(mut out, off + 4, (v >> 32).to_u32())
+    std.bytes.store_u64_le_slice(mut out, off, v)
 }
 
 priv fn vec_from_slice(src: [u8]) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(src.len())
-    for i in 0..src.len() {
-        out.push(src[i])
+    if src.len() == 0 {
+        return []
     }
-    out
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn copy_slice_16(src: [u8]) -> [u8; 16] requires src.len() >= 16 {
     let out: [u8; 16] = [0; 16]
-    for i in 0..16 {
-        out[i] = src[i]
-    }
+    let _ = std.slice.copy_bytes(mut out, src[0..16])
     out
 }
 
 priv fn copy_slice_8(src: [u8]) -> [u8; 8] requires src.len() >= 8 {
     let out: [u8; 8] = [0; 8]
-    for i in 0..8 {
-        out[i] = src[i]
-    }
+    let _ = std.slice.copy_bytes(mut out, src[0..8])
     out
 }

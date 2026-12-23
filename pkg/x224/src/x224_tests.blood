@@ -39,6 +39,13 @@ test "connection confirm decode validates LI and code" {
     }
 
     assert (try decode_connection_confirm([6, TPDU_CONNECTION_REQUEST, 0, 0, 0, 0, 0])) is .Err(.WrongConnectionConfirmCode { got: 0xE0 })
+
+    // Regression: LI + 1 > data.len() must fail with ShortPacket.
+    assert (try decode_connection_confirm([14, TPDU_CONNECTION_CONFIRM, 0, 0, 0, 0, 0])) is .Err(.ShortPacket { got: 7, need: 15 })
+    let short14 = std.bytes.Bytes.zeroed(14)
+    short14.set(0, 14)
+    short14.set(1, TPDU_CONNECTION_CONFIRM)
+    assert (try decode_connection_confirm(short14)) is .Err(.ShortPacket { got: 14, need: 15 })
 }
 
 test "data header validation and protocol send/receive" {

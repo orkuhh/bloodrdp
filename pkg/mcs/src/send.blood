@@ -189,8 +189,8 @@ pub fn Protocol.send_svc_chunk(
         (flags >> 24).to_u8(),
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ]
-    for i in 0..prefix.len() {
-        extra[8 + i] = prefix[i]
+    if prefix.len() > 0 {
+        let _ = std.slice.copy_bytes(mut extra[8..(8 + prefix.len())], prefix)
     }
     let extra_len = 8 + prefix.len()
     if (try p.x224.send_fixed_headers(hdr[0..n], extra[0..extra_len], payload)) is .Err(e) {

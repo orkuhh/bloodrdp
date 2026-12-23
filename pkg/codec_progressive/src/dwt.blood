@@ -52,12 +52,24 @@ pub const BANDS_CLASSIC: [Band; 10] = [
 pub fn inverse_dwt_extrapolate(mut buf: [i16], mut tmp: [i16])
     requires buf.len() >= TILE_PIXELS && tmp.len() >= TILE_PIXELS
 {
-    idwt_block_extrapolate(mut buf[3807..TILE_PIXELS], mut tmp[0..TILE_PIXELS], 3)
-    idwt_block_extrapolate(mut buf[3007..TILE_PIXELS], mut tmp[0..TILE_PIXELS], 2)
-    idwt_block_extrapolate(mut buf[0..TILE_PIXELS], mut tmp[0..TILE_PIXELS], 1)
+    // Level 3: n_l = 9, n_h = 8, step = 17, tot = 289 at buf[3807..4096].
+    idwt_horiz_ex_8(buf[4015..4096], buf[3807..3879], mut tmp[0..153], 9)
+    idwt_horiz_ex_8(buf[3879..3951], buf[3951..4015], mut tmp[153..289], 8)
+    idwt_vertical_extrapolate(tmp[0..153], tmp[153..289], mut buf[3807..4096], 9, 8, 17)
+
+    // Level 2: n_l = 17, n_h = 16, step = 33, tot = 1089 at buf[3007..4096].
+    idwt_horiz_ex_16(buf[3807..4096], buf[3007..3279], mut tmp[0..561], 17)
+    idwt_horiz_ex_16(buf[3279..3551], buf[3551..3807], mut tmp[561..1089], 16)
+    idwt_vertical_extrapolate(tmp[0..561], tmp[561..1089], mut buf[3007..4096], 17, 16, 33)
+
+    // Level 1: n_l = 33, n_h = 31, step = 64, tot = 4096 at buf[0..4096].
+    idwt_horiz_ex_31(buf[3007..4096], buf[0..1023], mut tmp[0..2112], 33)
+    idwt_horiz_ex_31(buf[1023..2046], buf[2046..3007], mut tmp[2112..4096], 31)
+    idwt_vertical_extrapolate(tmp[0..2112], tmp[2112..4096], mut buf[0..4096], 33, 31, 64)
 }
 
 /// Decodes one level (`1`, `2`, or `3`) of the reduce-extrapolate 2D DWT.
+@inline
 pub fn idwt_block_extrapolate(mut buf: [i16], mut tmp: [i16], level: u64) {
     if level == 0 || level > 3 {
         return
@@ -150,9 +162,18 @@ pub fn idwt_vertical_extrapolate(
     let base = 2 * (n_h - 1)
     let pe_off = base * step
     let hl_off = (n_h - 1) * step
+    let tail_start: u64 = 0
+    if step >= 16 {
+        let vec_cols = step & ~15u64
+        idwt_vertical_ex_tail_simd(l, h, mut out, n_l, n_h, step, vec_cols)
+        tail_start = vec_cols
+        if tail_start == step {
+            return
+        }
+    }
     if n_l <= n_h {
         let odd_off = (base + 1) * step
-        for x in 0..step {
+        for x in tail_start..step {
             out[odd_off + x] = clamp16(out[pe_off + x].to_i32() + 2 * h[hl_off + x].to_i32())
         }
         return
@@ -161,7 +182,7 @@ pub fn idwt_vertical_extrapolate(
         let l_last_off = n_h * step
         let odd_off = (base + 1) * step
         let even_off = (base + 2) * step
-        for x in 0..step {
+        for x in tail_start..step {
             let hl = h[hl_off + x].to_i32()
             let x0 = clamp16(l[l_last_off + x].to_i32() - hl)
             out[odd_off + x] = clamp16(trunc_div2(x0.to_i32() + out[pe_off + x].to_i32()) + 2 * hl)
@@ -174,7 +195,7 @@ pub fn idwt_vertical_extrapolate(
     let odd1_off = (base + 1) * step
     let even_off = (base + 2) * step
     let odd2_off = (base + 3) * step
-    for x in 0..step {
+    for x in tail_start..step {
         let hl = h[hl_off + x].to_i32()
         let x0 = clamp16(l[l_pen_off + x].to_i32() - trunc_div2(hl))
         out[odd1_off + x] = clamp16(trunc_div2(x0.to_i32() + out[pe_off + x].to_i32()) + 2 * hl)

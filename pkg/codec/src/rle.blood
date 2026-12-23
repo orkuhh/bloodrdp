@@ -207,34 +207,45 @@ priv fn pack24x8(p: u32) -> (u64, u64, u64) {
     (w0, w1, w2)
 }
 
-priv fn rle_copy_prev_row(mut dest: [u8], d: u64, row_delta: u64, rem: u64) -> u64 {
-    if rem <= row_delta {
-        let s = d - row_delta
-        let i: u64 = 0
-        while i + 8 <= rem {
+@inline(always)
+priv fn rle_copy_chunk(mut dest: [u8], d: u64, s: u64, chunk: u64, row_delta: u64) {
+    let i: u64 = 0
+    if row_delta >= 32 && chunk >= 32 {
+        while i + 32 <= chunk {
+            let v = std.simd.u8x32.load(dest, s + i)
+            std.simd.u8x32.store(v, mut dest, d + i)
+            i += 32
+        }
+    }
+    if row_delta >= 16 && i + 16 <= chunk {
+        while i + 16 <= chunk {
+            let v = std.simd.u8x16.load(dest, s + i)
+            std.simd.u8x16.store(v, mut dest, d + i)
+            i += 16
+        }
+    }
+    if row_delta >= 8 {
+        while i + 8 <= chunk {
             write_u64_le_slice(mut dest, d + i, read_u64_le_slice(dest, s + i))
             i += 8
         }
-        while i < rem {
-            dest[d + i] = dest[s + i]
-            i += 1
-        }
+    }
+    while i < chunk {
+        dest[d + i] = dest[s + i]
+        i += 1
+    }
+}
+
+priv fn rle_copy_prev_row(mut dest: [u8], d: u64, row_delta: u64, rem: u64) -> u64 {
+    if rem <= row_delta {
+        rle_copy_chunk(mut dest, d, d - row_delta, rem, row_delta)
         return d + rem
     }
     let cur = d
     let left = rem
     while left > 0 {
         let chunk = if left < row_delta { left } else { row_delta }
-        let s = cur - row_delta
-        let i: u64 = 0
-        while i + 8 <= chunk {
-            write_u64_le_slice(mut dest, cur + i, read_u64_le_slice(dest, s + i))
-            i += 8
-        }
-        while i < chunk {
-            dest[cur + i] = dest[s + i]
-            i += 1
-        }
+        rle_copy_chunk(mut dest, cur, cur - row_delta, chunk, row_delta)
         cur += chunk
         left -= chunk
     }
@@ -243,6 +254,17 @@ priv fn rle_copy_prev_row(mut dest: [u8], d: u64, row_delta: u64, rem: u64) -> u
 
 priv fn rle_clear_range(mut dest: [u8], from: u64, count: u64) {
     let i: u64 = 0
+    if count >= 32 {
+        let z32 = std.simd.u8x32.splat(0)
+        while i + 32 <= count {
+            std.simd.u8x32.store(z32, mut dest, from + i)
+            i += 32
+        }
+    }
+    if i + 16 <= count {
+        std.simd.u8x16.store(std.simd.u8x16.splat(0), mut dest, from + i)
+        i += 16
+    }
     while i + 8 <= count {
         write_u64_le_slice(mut dest, from + i, 0)
         i += 8
@@ -253,8 +275,20 @@ priv fn rle_clear_range(mut dest: [u8], from: u64, count: u64) {
     }
 }
 
+@inline(always)
 priv fn rle_copy_from_src(mut dest: [u8], d: u64, src: [u8], s: u64, count: u64) {
+    if count >= 64 {
+        let _ = std.slice.copy_bytes(mut dest[d..d + count], src[s..s + count])
+        return
+    }
     let i: u64 = 0
+    if count >= 16 {
+        while i + 16 <= count {
+            let v = std.simd.u8x16.load(src, s + i)
+            std.simd.u8x16.store(v, mut dest, d + i)
+            i += 16
+        }
+    }
     while i + 8 <= count {
         write_u64_le_slice(mut dest, d + i, read_u64_le_slice(src, s + i))
         i += 8
@@ -290,6 +324,7 @@ priv fn rle_read_header(src: [u8], mut s: u64) -> (u32, i64, bool) {
     }
 }
 
+@inline(always)
 priv fn rle_fgbg1(
     mut dest: [u8],
     d: u64,
@@ -385,12 +420,43 @@ priv fn rle_decode1(src: [u8], mut dest: [u8], row_delta: u64, white: u8) -> (u6
                     let end = d + rem
                     let w = fg32.to_u64() | (fg32.to_u64() << 32)
                     if first {
+                        if rem >= 32 {
+                            let v32 = std.simd.u8x32.splat(fg)
+                            while d + 32 <= end {
+                                std.simd.u8x32.store(v32, mut dest, d)
+                                d += 32
+                            }
+                        }
+                        if d + 16 <= end {
+                            std.simd.u8x16.store(std.simd.u8x16.splat(fg), mut dest, d)
+                            d += 16
+                        }
                         while d + 8 <= end {
                             write_u64_le_slice(mut dest, d, w)
                             d += 8
                         }
                         while d < end {
                             dest[d] = fg
+                            d += 1
+                        }
+                    } else if row_delta >= 32 {
+                        let v32 = std.simd.u8x32.splat(fg)
+                        while d + 32 <= end {
+                            let pv = std.simd.u8x32.load(dest, d - row_delta)
+                            std.simd.u8x32.store(pv ^ v32, mut dest, d)
+                            d += 32
+                        }
+                        if d + 16 <= end {
+                            let pv = std.simd.u8x16.load(dest, d - row_delta)
+                            std.simd.u8x16.store(pv ^ std.simd.u8x16.splat(fg), mut dest, d)
+                            d += 16
+                        }
+                        while d + 8 <= end {
+                            write_u64_le_slice(mut dest, d, read_u64_le_slice(dest, d - row_delta) ^ w)
+                            d += 8
+                        }
+                        while d < end {
+                            dest[d] = dest[d - row_delta] ^ fg
                             d += 1
                         }
                     } else if row_delta >= 8 {
@@ -419,7 +485,15 @@ priv fn rle_decode1(src: [u8], mut dest: [u8], row_delta: u64, white: u8) -> (u6
                     let nu = n.to_u64()
                     let pairs = if nu < avail { nu } else { avail }
                     let end = d + pairs * 2
-                    if pairs >= 4 {
+                    if pairs >= 16 {
+                        let ab16 = a.to_u16() | (b.to_u16() << 8)
+                        let v32 = std.simd.u16x16.splat(ab16)
+                        while d + 32 <= end {
+                            std.simd.u16x16.store(v32, mut dest, d)
+                            d += 32
+                        }
+                    }
+                    if d + 8 <= end {
                         let ab16 = a.to_u64() | (b.to_u64() << 8)
                         let w = ab16 | (ab16 << 16) | (ab16 << 32) | (ab16 << 48)
                         while d + 8 <= end {
@@ -442,7 +516,18 @@ priv fn rle_decode1(src: [u8], mut dest: [u8], row_delta: u64, white: u8) -> (u6
                     let nu = n.to_u64()
                     let rem = if nu < avail { nu } else { avail }
                     let end = d + rem
-                    if rem >= 8 {
+                    if rem >= 32 {
+                        let v32 = std.simd.u8x32.splat(p)
+                        while d + 32 <= end {
+                            std.simd.u8x32.store(v32, mut dest, d)
+                            d += 32
+                        }
+                    }
+                    if d + 16 <= end {
+                        std.simd.u8x16.store(std.simd.u8x16.splat(p), mut dest, d)
+                        d += 16
+                    }
+                    if d + 8 <= end {
                         let w = p.to_u64().wrapping_mul(0x0101010101010101)
                         while d + 8 <= end {
                             write_u64_le_slice(mut dest, d, w)
@@ -497,6 +582,7 @@ priv fn rle_decode1(src: [u8], mut dest: [u8], row_delta: u64, white: u8) -> (u6
     (d, true)
 }
 
+@inline(always)
 priv fn rle_fgbg2(
     mut dest: [u8],
     d: u64,
@@ -607,6 +693,13 @@ priv fn rle_decode2(src: [u8], mut dest: [u8], row_delta: u64, white: u16) -> (u
                     let rem = if nb < avail { nb } else { avail }
                     let end = d + rem
                     if first {
+                        if rem >= 32 {
+                            let v32 = std.simd.u16x16.splat(fg)
+                            while d + 32 <= end {
+                                std.simd.u16x16.store(v32, mut dest, d)
+                                d += 32
+                            }
+                        }
                         while d + 8 <= end {
                             write_u64_le_slice(mut dest, d, fg64)
                             d += 8
@@ -618,7 +711,24 @@ priv fn rle_decode2(src: [u8], mut dest: [u8], row_delta: u64, white: u16) -> (u
                             dest[d + 1] = b1
                             d += 2
                         }
-                    } else if row_delta >= 8 {
+                    } else if row_delta >= 32 && (row_delta & 1) == 0 {
+                        let v32 = std.simd.u16x16.splat(fg)
+                        while d + 32 <= end {
+                            let pv = std.simd.u16x16.load(dest, d - row_delta)
+                            std.simd.u16x16.store(pv ^ v32, mut dest, d)
+                            d += 32
+                        }
+                        while d + 8 <= end {
+                            write_u64_le_slice(mut dest, d, read_u64_le_slice(dest, d - row_delta) ^ fg64)
+                            d += 8
+                        }
+                        while d < end {
+                            let p = read_u16_le_slice(dest, d - row_delta) ^ fg
+                            dest[d] = p.to_u8()
+                            dest[d + 1] = (p >> 8).to_u8()
+                            d += 2
+                        }
+                    } else if row_delta >= 8 && (row_delta & 1) == 0 {
                         while d + 8 <= end {
                             write_u64_le_slice(mut dest, d, read_u64_le_slice(dest, d - row_delta) ^ fg64)
                             d += 8
@@ -647,7 +757,14 @@ priv fn rle_decode2(src: [u8], mut dest: [u8], row_delta: u64, white: u16) -> (u
                     let nu = n.to_u64()
                     let pairs = if nu < avail { nu } else { avail }
                     let end = d + pairs * 4
-                    if pairs >= 2 {
+                    if pairs >= 8 {
+                        let v32 = std.simd.u32x8.splat(ab)
+                        while d + 32 <= end {
+                            std.simd.u32x8.store(v32, mut dest, d)
+                            d += 32
+                        }
+                    }
+                    if d + 8 <= end {
                         let ab64 = ab.to_u64() | (ab.to_u64() << 32)
                         while d + 8 <= end {
                             write_u64_le_slice(mut dest, d, ab64)
@@ -669,7 +786,15 @@ priv fn rle_decode2(src: [u8], mut dest: [u8], row_delta: u64, white: u16) -> (u
                     let nb = n.to_u64() * 2
                     let rem = if nb < avail { nb } else { avail }
                     let end = d + rem
-                    if rem >= 8 {
+                    if rem >= 32 {
+                        let p16 = b0.to_u16() | (b1.to_u16() << 8)
+                        let v32 = std.simd.u16x16.splat(p16)
+                        while d + 32 <= end {
+                            std.simd.u16x16.store(v32, mut dest, d)
+                            d += 32
+                        }
+                    }
+                    if d + 8 <= end {
                         let p16 = b0.to_u64() | (b1.to_u64() << 8)
                         let w = p16 * 0x0001000100010001
                         while d + 8 <= end {
@@ -728,6 +853,7 @@ priv fn rle_decode2(src: [u8], mut dest: [u8], row_delta: u64, white: u16) -> (u
     (d, true)
 }
 
+@inline(always)
 priv fn rle_fgbg3(
     mut dest: [u8],
     d: u64,
@@ -751,7 +877,7 @@ priv fn rle_fgbg3(
             write_u64_le_slice(mut dest, d + 16, x2)
             return d + 24
         }
-        if row_delta >= 8 {
+        if row_delta >= 24 {
             let p0 = read_u64_le_slice(dest, d - row_delta)
             write_u64_le_slice(mut dest, d, p0 ^ x0)
             let p1 = read_u64_le_slice(dest, d - row_delta + 8)
@@ -893,7 +1019,7 @@ priv fn rle_decode3(src: [u8], mut dest: [u8], row_delta: u64, white: u32) -> (u
                             dest[d + 2] = fb2
                             d += 3
                         }
-                    } else if row_delta >= 8 {
+                    } else if row_delta >= 24 {
                         while d + 24 <= end {
                             write_u64_le_slice(mut dest, d, read_u64_le_slice(dest, d - row_delta) ^ fg_w0)
                             write_u64_le_slice(mut dest, d + 8, read_u64_le_slice(dest, d + 8 - row_delta) ^ fg_w1)
@@ -1033,6 +1159,7 @@ priv fn rle_decode3(src: [u8], mut dest: [u8], row_delta: u64, white: u32) -> (u
     (d, true)
 }
 
+@inline(always)
 priv fn rle_fgbg4(
     mut dest: [u8],
     d: u64,
@@ -1056,7 +1183,7 @@ priv fn rle_fgbg4(
             write_u64_le_slice(mut dest, d + 24, m3)
             return d + 32
         }
-        if row_delta >= 8 {
+        if row_delta >= 32 || (row_delta >= 8 && (row_delta & 3) == 0) {
             let p0 = read_u64_le_slice(dest, d - row_delta)
             write_u64_le_slice(mut dest, d, p0 ^ m0)
             let p1 = read_u64_le_slice(dest, d - row_delta + 8)
@@ -1145,6 +1272,13 @@ priv fn rle_decode4(src: [u8], mut dest: [u8], row_delta: u64, white: u32) -> (u
                     let rem = if nb < avail { nb } else { avail }
                     let end = d + rem
                     if first {
+                        if rem >= 32 {
+                            let v32 = std.simd.u32x8.splat(fg)
+                            while d + 32 <= end {
+                                std.simd.u32x8.store(v32, mut dest, d)
+                                d += 32
+                            }
+                        }
                         while d + 8 <= end {
                             write_u64_le_slice(mut dest, d, fg64)
                             d += 8
@@ -1153,7 +1287,22 @@ priv fn rle_decode4(src: [u8], mut dest: [u8], row_delta: u64, white: u32) -> (u
                             write_u32_le_slice(mut dest, d, fg)
                             d += 4
                         }
-                    } else if row_delta >= 8 {
+                    } else if row_delta >= 32 {
+                        let v32 = std.simd.u32x8.splat(fg)
+                        while d + 32 <= end {
+                            let pv = std.simd.u32x8.load(dest, d - row_delta)
+                            std.simd.u32x8.store(pv ^ v32, mut dest, d)
+                            d += 32
+                        }
+                        while d + 8 <= end {
+                            write_u64_le_slice(mut dest, d, read_u64_le_slice(dest, d - row_delta) ^ fg64)
+                            d += 8
+                        }
+                        if d < end {
+                            write_u32_le_slice(mut dest, d, read_u32_le_slice(dest, d - row_delta) ^ fg)
+                            d += 4
+                        }
+                    } else if row_delta >= 8 && (row_delta & 3) == 0 {
                         while d + 8 <= end {
                             write_u64_le_slice(mut dest, d, read_u64_le_slice(dest, d - row_delta) ^ fg64)
                             d += 8
@@ -1191,10 +1340,19 @@ priv fn rle_decode4(src: [u8], mut dest: [u8], row_delta: u64, white: u32) -> (u
                     let nb = n.to_u64() * 4
                     let rem = if nb < avail { nb } else { avail }
                     let end = d + rem
-                    let w = p.to_u64() | (p.to_u64() << 32)
-                    while d + 8 <= end {
-                        write_u64_le_slice(mut dest, d, w)
-                        d += 8
+                    if rem >= 32 {
+                        let v32 = std.simd.u32x8.splat(p)
+                        while d + 32 <= end {
+                            std.simd.u32x8.store(v32, mut dest, d)
+                            d += 32
+                        }
+                    }
+                    if d + 8 <= end {
+                        let w = p.to_u64() | (p.to_u64() << 32)
+                        while d + 8 <= end {
+                            write_u64_le_slice(mut dest, d, w)
+                            d += 8
+                        }
                     }
                     if d < end {
                         write_u32_le_slice(mut dest, d, p)

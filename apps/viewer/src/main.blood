@@ -58,6 +58,13 @@ priv struct AppState {
     priv want_connect: bool
     priv want_disconnect: bool
     priv want_cad: bool
+    priv last_cursor_x: u16 = 0u16
+    priv last_cursor_y: u16 = 0u16
+    priv has_cursor: bool = false
+    priv mod_shift: bool = false
+    priv mod_ctrl: bool = false
+    priv mod_alt: bool = false
+    priv mod_win: bool = false
 }
 
 priv struct CliConfig {
@@ -75,6 +82,18 @@ priv fn parse_u64_or(raw: str, fallback: u64) -> u64 {
     parsed ?? fallback
 }
 
+priv fn parse_u64_flag(flag: str, raw: str) -> Result<u64, str> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .Err("empty integer value for $flag")
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(t)
+    match parsed {
+        .Some(v) => .Ok(v)
+        .None => .Err("invalid integer for $flag: '$raw'")
+    }
+}
+
 priv fn parse_bool_env(opt: Option<str>, fallback: bool) -> bool {
     if opt is .Some(raw) {
         let v = raw.trim()
@@ -84,7 +103,7 @@ priv fn parse_bool_env(opt: Option<str>, fallback: bool) -> bool {
     fallback
 }
 
-priv fn parse_cli() -> CliConfig needs { std.sys.Env } {
+priv fn parse_cli_args(args: [str]) -> Result<CliConfig, str> needs { std.sys.Env } {
     let host = std.sys.Env.var("RDP_HOST") ?? "127.0.0.1"
     let port = parse_u64_or(std.sys.Env.var("RDP_PORT") ?? "3389", 3389)
     let user = std.sys.Env.var("RDP_USER") ?? ""
@@ -101,30 +120,56 @@ priv fn parse_cli() -> CliConfig needs { std.sys.Env } {
     let max_frames: u64 = 3
     let show_help = false
 
-    let args = std.os.args()
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
         if a == "-h" || a == "--help" {
             show_help = true
-        } else if a == "--host" && i + 1 < args.len() {
+        } else if a == "--host" {
+            if i + 1 >= args.len() { return .Err("missing value for $a") }
             i += 1
             host = args[i].clone()
-        } else if a == "--port" && i + 1 < args.len() {
+        } else if a == "--port" {
+            if i + 1 >= args.len() { return .Err("missing value for $a") }
             i += 1
-            port = parse_u64_or(args[i], port)
-        } else if a == "--user" && i + 1 < args.len() {
+            let p = match parse_u64_flag(a, args[i]) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if p == 0 || p > 65535 {
+                return .Err("invalid port '${args[i]}': must be 1..65535")
+            }
+            port = p
+        } else if a == "--user" {
+            if i + 1 >= args.len() { return .Err("missing value for $a") }
             i += 1
             user = args[i].clone()
-        } else if a == "--password" && i + 1 < args.len() {
+        } else if a == "--password" {
+            if i + 1 >= args.len() { return .Err("missing value for $a") }
             i += 1
             password = args[i].clone()
-        } else if a == "--width" && i + 1 < args.len() {
+        } else if a == "--width" {
+            if i + 1 >= args.len() { return .Err("missing value for $a") }
             i += 1
-            width = parse_u64_or(args[i], width)
-        } else if a == "--height" && i + 1 < args.len() {
+            let w = match parse_u64_flag(a, args[i]) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if w == 0 || w > 8192 {
+                return .Err("invalid width '${args[i]}': must be 1..8192")
+            }
+            width = w
+        } else if a == "--height" {
+            if i + 1 >= args.len() { return .Err("missing value for $a") }
             i += 1
-            height = parse_u64_or(args[i], height)
+            let h = match parse_u64_flag(a, args[i]) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if h == 0 || h > 8192 {
+                return .Err("invalid height '${args[i]}': must be 1..8192")
+            }
+            height = h
         } else if a == "--nla" {
             use_nla = true
         } else if a == "--no-nla" {
@@ -139,17 +184,30 @@ priv fn parse_cli() -> CliConfig needs { std.sys.Env } {
             enable_graphics = false
         } else if a == "--connect" {
             auto_connect = true
-        } else if a == "--screenshot" && i + 1 < args.len() {
+        } else if a == "--screenshot" {
+            if i + 1 >= args.len() { return .Err("missing value for $a") }
             i += 1
             screenshot_path = args[i].clone()
-        } else if a == "--max-frames" && i + 1 < args.len() {
+        } else if a == "--max-frames" {
+            if i + 1 >= args.len() { return .Err("missing value for $a") }
             i += 1
-            max_frames = parse_u64_or(args[i], max_frames)
+            let mf = match parse_u64_flag(a, args[i]) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if mf == 0 {
+                return .Err("invalid max-frames '${args[i]}': must be >= 1")
+            }
+            max_frames = mf
+        } else if a.starts_with("-") {
+            return .Err("unknown flag '$a'")
+        } else {
+            return .Err("unexpected argument '$a'")
         }
         i += 1
     }
 
-    CliConfig {
+    .Ok(CliConfig {
         params: ConnectParams {
             host,
             port,
@@ -167,7 +225,12 @@ priv fn parse_cli() -> CliConfig needs { std.sys.Env } {
         screenshot_path,
         max_frames,
         show_help,
-    }
+    })
+}
+
+priv fn parse_cli() -> Result<CliConfig, str> needs { std.sys.Env } {
+    let args = std.os.args()
+    parse_cli_args(args.view_of())
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
@@ -430,21 +493,46 @@ priv fn route_ui_event(
     drv.alive()
 }
 
-priv fn send_input_cmd(
+priv fn queue_input_cmd(
     cmd_ch: std.sync.Channel<InputCmd>,
-    screen: Shared<Mutex<SharedScreen>>,
     cmd: InputCmd,
-) {
-    let _ = cmd_ch.try_send(cmd)
-    wake_worker(screen)
+    mut need_wake: bool,
+) -> bool needs { std.Log } {
+    match cmd_ch.try_send(cmd) {
+        .Ok(_) => {
+            need_wake = true
+            true
+        }
+        .Err(.Full { .. }) => {
+            std.Log.warn("input command channel full; dropping command")
+            false
+        }
+        .Err(.Closed { .. }) => {
+            std.Log.warn("input command channel closed")
+            false
+        }
+    }
+}
+
+priv fn resolve_scroll_coords(app: AppState) -> (u16, u16) {
+    if !app.has_cursor {
+        return ((app.desk_w / 2).to_u16(), (app.desk_h / 2).to_u16())
+    }
+    let max_x = if app.desk_w > 0 { app.desk_w - 1 } else { 0 }
+    let max_y = if app.desk_h > 0 { app.desk_h - 1 } else { 0 }
+    let cx = app.last_cursor_x.to_u64()
+    let cy = app.last_cursor_y.to_u64()
+    let rx = if cx > max_x { max_x } else { cx }
+    let ry = if cy > max_y { max_y } else { cy }
+    (rx.to_u16(), ry.to_u16())
 }
 
 priv fn handle_desktop_event(
     ev: ui.engine.HostEvent,
-    app: AppState,
+    mut app: AppState,
     cmd_ch: std.sync.Channel<InputCmd>,
-    screen: Shared<Mutex<SharedScreen>>,
-) -> bool {
+    mut need_wake: bool,
+) -> bool needs { std.Log } {
     let avail_h = if app.win_h > TOOLBAR_H { app.win_h - TOOLBAR_H } else { 1.0 }
     let vp = compute_viewport(0.0, TOOLBAR_H, app.win_w, avail_h, app.desk_w, app.desk_h)
 
@@ -453,7 +541,10 @@ priv fn handle_desktop_event(
         let py = ev.b.to_f32() / 16.0
         if py < TOOLBAR_H { return false }
         if map_pointer_to_desktop(px, py, vp, app.desk_w, app.desk_h) is .Some((rx, ry)) {
-            send_input_cmd(cmd_ch, screen, .MouseMove { x: rx, y: ry })
+            app.last_cursor_x = rx
+            app.last_cursor_y = ry
+            app.has_cursor = true
+            let _ = queue_input_cmd(cmd_ch, .MouseMove { x: rx, y: ry }, mut need_wake)
             return true
         }
         return false
@@ -464,13 +555,16 @@ priv fn handle_desktop_event(
         let py = ev.b.to_f32() / 16.0
         if py < TOOLBAR_H { return false }
         if map_pointer_to_desktop(px, py, vp, app.desk_w, app.desk_h) is .Some((rx, ry)) {
+            app.last_cursor_x = rx
+            app.last_cursor_y = ry
+            app.has_cursor = true
             let btn: u8 = match ui.engine.button_from_mods(ev.mods) {
                 .Right => 1u8
                 .Middle => 2u8
                 _ => 0u8
             }
             let down = ev.kind == ui.engine.EV_DOWN
-            send_input_cmd(cmd_ch, screen, .MouseButton { x: rx, y: ry, button: btn, down })
+            let _ = queue_input_cmd(cmd_ch, .MouseButton { x: rx, y: ry, button: btn, down }, mut need_wake)
             return true
         }
         return false
@@ -479,22 +573,28 @@ priv fn handle_desktop_event(
     if ev.kind == ui.engine.EV_SCROLL {
         let dy = ev.b
         let dx = ev.a
-        let rx = (app.desk_w / 2).to_u16()
-        let ry = (app.desk_h / 2).to_u16()
+        let (rx, ry) = resolve_scroll_coords(app)
         if dy != 0 {
             let step: i16 = if dy > 0 { 120i16 } else { -120i16 }
-            send_input_cmd(cmd_ch, screen, .MouseWheel { x: rx, y: ry, delta: step, horizontal: false })
+            let _ = queue_input_cmd(cmd_ch, .MouseWheel { x: rx, y: ry, delta: step, horizontal: false }, mut need_wake)
         }
         if dx != 0 {
             let step: i16 = if dx > 0 { 120i16 } else { -120i16 }
-            send_input_cmd(cmd_ch, screen, .MouseWheel { x: rx, y: ry, delta: step, horizontal: true })
+            let _ = queue_input_cmd(cmd_ch, .MouseWheel { x: rx, y: ry, delta: step, horizontal: true }, mut need_wake)
         }
         return true
     }
 
     if ev.kind == ui.engine.EV_MODS {
         let m = ui.engine.mac_mods(ev.mods)
-        send_input_cmd(cmd_ch, screen, .ModSync { shift: m.shift, ctrl: m.ctrl, alt: m.opt, win: m.cmd })
+        if m.shift != app.mod_shift || m.ctrl != app.mod_ctrl || m.opt != app.mod_alt || m.cmd != app.mod_win {
+            if queue_input_cmd(cmd_ch, .ModSync { shift: m.shift, ctrl: m.ctrl, alt: m.opt, win: m.cmd }, mut need_wake) {
+                app.mod_shift = m.shift
+                app.mod_ctrl = m.ctrl
+                app.mod_alt = m.opt
+                app.mod_win = m.cmd
+            }
+        }
         return true
     }
 
@@ -506,14 +606,21 @@ priv fn handle_desktop_event(
         if m.cmd && (key is .Char { ch: 113u32 } || key is .Char { ch: 81u32 }) {
             return false
         }
-        send_input_cmd(cmd_ch, screen, .ModSync { shift: m.shift, ctrl: m.ctrl, alt: m.opt, win: m.cmd })
+        if m.shift != app.mod_shift || m.ctrl != app.mod_ctrl || m.opt != app.mod_alt || m.cmd != app.mod_win {
+            if queue_input_cmd(cmd_ch, .ModSync { shift: m.shift, ctrl: m.ctrl, alt: m.opt, win: m.cmd }, mut need_wake) {
+                app.mod_shift = m.shift
+                app.mod_ctrl = m.ctrl
+                app.mod_alt = m.opt
+                app.mod_win = m.cmd
+            }
+        }
         match map_key_to_scancode(key) {
             .Some(sc) => {
-                send_input_cmd(cmd_ch, screen, .Key { scancode: sc.code, extended: sc.extended, down })
+                let _ = queue_input_cmd(cmd_ch, .Key { scancode: sc.code, extended: sc.extended, down }, mut need_wake)
             }
             .None => {
                 if key is .Char { ch } && ch > 0u32 && ch <= 0xFFFFu32 {
-                    send_input_cmd(cmd_ch, screen, .Unicode { code_point: ch.to_u16(), down })
+                    let _ = queue_input_cmd(cmd_ch, .Unicode { code_point: ch.to_u16(), down }, mut need_wake)
                 }
             }
         }
@@ -525,8 +632,8 @@ priv fn handle_desktop_event(
         // Only send non-ASCII via EV_TEXT; ASCII was already sent via EV_KEY scancodes.
         if scalar >= 128u32 && scalar <= 0xFFFFu32 {
             let cp = scalar.to_u16()
-            send_input_cmd(cmd_ch, screen, .Unicode { code_point: cp, down: true })
-            send_input_cmd(cmd_ch, screen, .Unicode { code_point: cp, down: false })
+            let _ = queue_input_cmd(cmd_ch, .Unicode { code_point: cp, down: true }, mut need_wake)
+            let _ = queue_input_cmd(cmd_ch, .Unicode { code_point: cp, down: false }, mut need_wake)
         }
         return true
     }
@@ -568,8 +675,15 @@ priv fn run_gui(move cli: CliConfig) -> u8
 
     let scene = ui.Scene.open<Msg>(1024, init_w, init_h)
     let text = ui.OutlineText {}
-    let slot = ui.ExternalSlot.new(1u32) ?? ui.ExternalSlot { raw: 1u32 }
-    let use_external = sh.has_cap(ui.CAP_EXTERNAL_TEX)
+    let slot_opt: Option<ui.ExternalSlot> = if sh.has_cap(ui.CAP_EXTERNAL_TEX) {
+        let s = ui.ExternalSlot.new(1u32)
+        if s is .None {
+            std.Log.warn("CAP_EXTERNAL_TEX is set but ExternalSlot.new(1) returned None; disabling external texture path")
+        }
+        s
+    } else {
+        .None
+    }
 
     let app = AppState {
         host: cli.params.host,
@@ -627,25 +741,51 @@ priv fn run_gui(move cli: CliConfig) -> u8
 
         let alive = true
         while alive && sh.is_open() {
+            let need_wake_pre = false
+
             // Start a new background RDP session when requested.
             if app.want_connect {
                 app.want_connect = false
                 if !app.connecting && !app.connected {
                     let params = make_connect_params(app)
-                    Shared.with_mutex(screen) { mut s =>
-                        s.error = .None
-                        s.status = "Connecting..."
-                        s.connected = false
-                        s.finished = false
-                        s.display_control_ready = false
-                        s.frames_decoded = 0
-                        s.codec_label = "idle"
+                    app.has_cursor = false
+                    app.mod_shift = false
+                    app.mod_ctrl = false
+                    app.mod_alt = false
+                    app.mod_win = false
+                    match req_ch.try_send(move params) {
+                        .Ok(_) => {
+                            Shared.with_mutex(screen) { mut s =>
+                                s.error = .None
+                                s.status = "Connecting..."
+                                s.connected = false
+                                s.finished = false
+                                s.display_control_ready = false
+                                s.frames_decoded = 0
+                                s.codec_label = "idle"
+                            }
+                            app.connecting = true
+                            app.connected = false
+                            app.error_msg = ""
+                            app.status = "Connecting..."
+                        }
+                        .Err(.Full { .. }) => {
+                            std.Log.warn("connect request channel full")
+                            app.error_msg = "Connection request queue is busy; try again"
+                            Shared.with_mutex(screen) { mut s =>
+                                s.status = "Ready"
+                                s.error = .Some(app.error_msg.clone())
+                            }
+                        }
+                        .Err(.Closed { .. }) => {
+                            std.Log.error("connect request channel closed")
+                            app.error_msg = "Background RDP worker stopped"
+                            Shared.with_mutex(screen) { mut s =>
+                                s.status = "Error"
+                                s.error = .Some(app.error_msg.clone())
+                            }
+                        }
                     }
-                    let _ = req_ch.try_send(move params)
-                    app.connecting = true
-                    app.connected = false
-                    app.error_msg = ""
-                    app.status = "Connecting..."
                     scene.invalidate()
                 }
             }
@@ -653,37 +793,38 @@ priv fn run_gui(move cli: CliConfig) -> u8
             // Handle Disconnect button.
             if app.want_disconnect {
                 app.want_disconnect = false
-                send_input_cmd(cmd_ch, screen, .Disconnect)
+                let _ = queue_input_cmd(cmd_ch, .Disconnect, mut need_wake_pre)
             }
 
             // Handle Ctrl+Alt+Del button.
             if app.want_cad {
                 app.want_cad = false
                 if app.connected {
-                    send_input_cmd(cmd_ch, screen, .CtrlAltDel)
+                    if queue_input_cmd(cmd_ch, .CtrlAltDel, mut need_wake_pre) {
+                        app.mod_ctrl = false
+                        app.mod_alt = false
+                    }
                 }
             }
 
-            // Sync framebuffer pixels & status from the background worker.
+            // Sync framebuffer pixels & status from the background worker in O(1) via buffer swap.
             let need_redraw = false
-            let (conn, fin, dcr, rev, fdec, dw, dh, codec_lbl, err_opt) = Shared.with_mutex(screen) { s =>
-                let copied = false
+            let (conn, fin, dcr, rev, fdec, dw, dh, codec_lbl, err_opt) = Shared.with_mutex(screen) { mut s =>
+                let swapped = false
                 if s.frame_rev != last_rev && s.rgba.len() > 0 {
-                    if upload_buf.len() != s.rgba.len() {
-                        upload_buf = std.Vec.zeroed_u8(s.rgba.len())
-                    }
-                    let n = s.rgba.len()
-                    let _ = std.slice.copy_bytes(mut upload_buf.slice_mut(0, n), s.rgba.view_of()[0..n])
-                    copied = true
+                    upload_buf = std.mem.replace(mut s.rgba, move upload_buf)
+                    swapped = true
                 }
-                let rev_out = if copied { s.frame_rev } else { last_rev }
+                let rev_out = if swapped { s.frame_rev } else { last_rev }
                 (s.connected, s.finished, s.display_control_ready, rev_out, s.frames_decoded, s.width, s.height, s.codec_label.clone(), s.error.clone())
             }
             if rev != last_rev && dw > 0 && dh > 0 && upload_buf.len() >= dw * dh * 4 {
                 let px = upload_buf.view_of()[0..(dw * dh * 4)]
-                if use_external {
+                if slot_opt is .Some(slot) {
                     if sh.upload_external(slot, px, dw, dh, .Rgba8) {
                         app.fb_image = ui.ImageId.external(slot)
+                    } else {
+                        std.Log.warn("upload_external failed for ${dw}x${dh} frame")
                     }
                 } else {
                     app.fb_image = sh.replace_image(app.fb_image, px, dw, dh)
@@ -711,8 +852,15 @@ priv fn run_gui(move cli: CliConfig) -> u8
                 app.connecting = false
                 app.connected = false
                 app.display_control_ready = false
+                app.has_cursor = false
+                app.mod_shift = false
+                app.mod_ctrl = false
+                app.mod_alt = false
+                app.mod_win = false
                 if app.fb_image.is_external() {
-                    sh.clear_external(slot)
+                    if slot_opt is .Some(slot) {
+                        sh.clear_external(slot)
+                    }
                 } else if !app.fb_image.is_none() {
                     sh.release_image(app.fb_image)
                 }
@@ -726,8 +874,12 @@ priv fn run_gui(move cli: CliConfig) -> u8
                 let now = std.sys.Clock.now()
                 if now >= pending_resize_at {
                     pending_resize_at = 0
-                    send_input_cmd(cmd_ch, screen, .Resize { width: pending_resize_w, height: pending_resize_h })
+                    let _ = queue_input_cmd(cmd_ch, .Resize { width: pending_resize_w, height: pending_resize_h }, mut need_wake_pre)
                 }
+            }
+
+            if need_wake_pre {
+                wake_worker(screen)
             }
 
             if need_redraw {
@@ -737,6 +889,7 @@ priv fn run_gui(move cli: CliConfig) -> u8
 
             // Poll native macOS events (16ms budget for 60 FPS frame sync).
             let n = sh.poll_window(16u64, mut ev_buf, mut scene, text)
+            let need_wake_ev = false
             for i in 0..n {
                 let ev = ev_buf[i]
                 if ev.kind == ui.engine.EV_QUIT {
@@ -761,7 +914,7 @@ priv fn run_gui(move cli: CliConfig) -> u8
                     }
                     continue
                 }
-                if app.connected && handle_desktop_event(ev, app, cmd_ch, screen) {
+                if app.connected && handle_desktop_event(ev, mut app, cmd_ch, mut need_wake_ev) {
                     continue
                 }
                 if !route_ui_event(mut sh, ev, mut scene, mut app) {
@@ -769,13 +922,18 @@ priv fn run_gui(move cli: CliConfig) -> u8
                     break
                 }
             }
+            if need_wake_ev {
+                wake_worker(screen)
+            }
             if alive && scene.wants_frame() {
                 let _ = scene.step_host_with(app, mut sh) { a, mut v => draw_app(a, mut v) }
             }
         }
 
         // Signal worker to disconnect and stop before joining the scope.
-        let _ = cmd_ch.try_send(.Disconnect)
+        if cmd_ch.try_send(.Disconnect) is .Err(.Full { .. }) {
+            std.Log.debug("disconnect command dropped on full channel; closing channels")
+        }
         std.sync.Channel.close(cmd_ch)
         std.sync.Channel.close(req_ch)
         wake_worker(screen)
@@ -786,7 +944,14 @@ priv fn run_gui(move cli: CliConfig) -> u8
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, StderrLog } {
-        let cli = parse_cli()
+        let cli = match parse_cli() {
+            .Ok(c) => move c
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                print_usage()
+                return 2u8
+            }
+        }
         if cli.show_help {
             print_usage()
             return 0u8

@@ -183,10 +183,9 @@ pub fn deserialize_update_pdu(data: [u8]) -> (UpdatePdu, u64) fails { Error } {
 }
 
 priv fn read_byte_fp(mut r: wire.ByteBufReader) -> u8 needs { wire.Transport } fails { Error } {
-    try {
-        r.read_u8()?
-    } catch {
-        e => fail Error.Transport(e),
+    match (try r.read_u8()) {
+        .Ok(v) => v,
+        .Err(e) => fail Error.Transport(e),
     }
 }
 
@@ -206,10 +205,8 @@ priv fn receive_into(
     }
     let payload_len = validate_length(length, header_len)?
     rx_buf.clear()
-    try {
-        r.read_exact_into(mut rx_buf, payload_len)?
-    } catch {
-        e => fail Error.Transport(e),
+    if (try r.read_exact_into(mut rx_buf, payload_len)) is .Err(e) {
+        fail Error.Transport(e)
     }
     (action, flags)
 }

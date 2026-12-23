@@ -424,7 +424,7 @@ pub fn Client.secure_settings_exchange(mut c: Client)
     let data = info_pdu.serialize(use_enhanced)
     defer std.mem.volatile_zero(mut data)
     defer c.pkt_buf.zeroize()
-    let global_ch = c.channel_id_map.get_cloned("global") ?? 0
+    let global_ch = c.global_channel_id()?
     c.send_mcs(global_ch, data)?
 }
 
@@ -435,7 +435,7 @@ pub fn Client.run_licensing(mut c: Client)
     fails { Error } {
     let (_, user) = parse_domain_user(c.config.domain, c.config.user)
     let machine = if c.config.workstation.is_empty() { "bloodrdp" } else { c.config.workstation.clone() }
-    let global_ch = c.channel_id_map.get_cloned("global") ?? 0
+    let global_ch = c.global_channel_id()?
     let st = licensing.State.new()
     defer st.wipe()
     let rx = std.bytes.Bytes.new()
@@ -568,7 +568,7 @@ pub fn Client.process_demand_active(mut c: Client, data: [u8])
         .Ok(v) => v
         .Err(err) => fail Error.Pdu(err)
     }
-    let global_ch = c.channel_id_map.get_cloned("global") ?? 0
+    let global_ch = c.global_channel_id()?
     c.send_mcs(global_ch, bytes)?
 }
 
@@ -577,7 +577,7 @@ pub fn Client.process_demand_active(mut c: Client, data: [u8])
 pub fn Client.connection_finalization(mut c: Client)
     needs { wire.Transport, std.sys.Clock, std.Log }
     fails { Error } {
-    let global_ch = c.channel_id_map.get_cloned("global") ?? 0
+    let global_ch = c.global_channel_id()?
 
     let sync_bytes = match (try pdu.new_synchronize_pdu(c.share_id, c.user_id).serialize()) {
         .Ok(v) => v

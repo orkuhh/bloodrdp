@@ -343,10 +343,7 @@ priv fn decode_first(
         try {
             codec_rfx.rlgr_decode(codec_rfx.RLGR1, data[d_start..d_end], mut sc.buf.slice_mut(comp_off, comp_end))?
         } catch {
-            e => {
-                let _ = e
-                fail .RlgrDecode
-            },
+            _ => fail .RlgrDecode,
         }
 
         extract_signs_simd(
@@ -401,8 +398,8 @@ priv fn decode_first(
     t.cr_quant = q[2]
     t.prog_quant = p
     t.bit_pos = bit_pos
-    let _ = std.slice.copy_bytes(mut t.sign.slice_mut(0, 3 * TILE_PIXELS), sc.sign.view_of())
-    copy_i16_simd(mut t.current.slice_mut(0, 3 * TILE_PIXELS), sc.current.view_of())
+    sc.sign = std.mem.replace(mut t.sign, move sc.sign)
+    sc.current = std.mem.replace(mut t.current, move sc.current)
     codec_rfx.ycbcr_to_rgba(
         sc.buf.view_of()[0..TILE_PIXELS],
         sc.buf.view_of()[TILE_PIXELS..2 * TILE_PIXELS],
@@ -483,8 +480,8 @@ priv fn decode_upgrade(
     t.cb_quant = q[1]
     t.cr_quant = q[2]
     t.prog_quant = p
-    let _ = std.slice.copy_bytes(mut t.sign.slice_mut(0, 3 * TILE_PIXELS), sc.sign.view_of())
-    copy_i16_simd(mut t.current.slice_mut(0, 3 * TILE_PIXELS), sc.current.view_of())
+    sc.sign = std.mem.replace(mut t.sign, move sc.sign)
+    sc.current = std.mem.replace(mut t.current, move sc.current)
     codec_rfx.ycbcr_to_rgba(
         sc.buf.view_of()[0..TILE_PIXELS],
         sc.buf.view_of()[TILE_PIXELS..2 * TILE_PIXELS],
@@ -515,69 +512,18 @@ pub fn differential_decode(mut ll3: [i16]) fails { TileCause } {
     }
 }
 
-@derive(Copy)
-priv struct BitReader {
-    priv pos: u64
-    priv end: u64
-    priv byte_i: u64
-    priv buf: u64
-    priv avail: u64
-}
-
-priv fn BitReader.new(len: u64) -> BitReader {
-    BitReader { pos: 0, end: len * 8, byte_i: 0, buf: 0, avail: 0 }
-}
-
-priv struct UpgradeState {
-    priv srl: BitReader
-    priv raw: BitReader
-    priv kp: u32
-    priv nz: u64
-    priv mode: bool
-}
-
-/// Applies one component's SRL and RAW refinement streams (always reduce-extrapolate band order).
-pub fn upgrade_component(
-    mut cur: [i16],
-    mut sign: [u8],
-    shift: codec_rfx.Quant,
-    num_bits: codec_rfx.Quant,
-    srl_data: [u8],
-    raw_data: [u8],
-) fails { TileCause }
-    requires cur.len() >= TILE_PIXELS && sign.len() >= TILE_PIXELS
-{
-    let st = UpgradeState {
-        srl: BitReader.new(srl_data.len()),
-        raw: BitReader.new(raw_data.len()),
-        kp: 8,
-        nz: 0,
-        mode: false,
-    }
-    for i in 0..10u64 {
-        let bd = BANDS_EXTRAPOLATE[i]
-        let non_ll = i < 9
-        upgrade_band(
-            mut st,
-            mut cur[bd.off..bd.off + bd.len],
-            mut sign[bd.off..bd.off + bd.len],
-            shift.values[bd.q].to_u64(),
-            num_bits.values[bd.q].to_u64(),
-            non_ll,
-            srl_data,
-            raw_data,
-        )?
-    }
-}
-
-/// Checks if `sign[at..at + 8]` are all zero bytes via a single 64-bit load.
+/// Fast 64-bit MSB-aligned refill when `byte_i <= data.len() - 8` (`avail < 64`).
 @inline(always)
-priv fn eight_zero_bytes(sign: [u8], at: u64) -> bool {
-    std.bytes.load_u64_le(sign, at) == 0
+@overflow(wrap)
+priv fn fast_refill_u64(data: [u8], byte_i: u64, buf: u64, avail: u64) -> (u64, u64, u64) {
+    let nb = buf | (read_u64_be(data, byte_i) >> avail)
+    let ni = byte_i + ((63 - avail) >> 3)
+    let na = avail | 56
+    (nb, na, ni)
 }
 
 /// Refills the bit buffer when fewer than 8 bytes remain (zero-pads past EOF).
-@inline(never)
+@cold
 priv fn refill_bit_reader_tail(data: [u8], byte_i: u64, buf: u64, avail: u64) -> (u64, u64, u64) {
     let n = data.len()
     let b = buf
@@ -592,141 +538,242 @@ priv fn refill_bit_reader_tail(data: [u8], byte_i: u64, buf: u64, avail: u64) ->
     (b, a, bi)
 }
 
-@inline
-priv fn refill_bits(data: [u8], mut r: BitReader) {
-    if data.len() >= 8 && r.byte_i <= data.len() - 8 {
-        if r.avail == 0 {
-            r.buf = read_u64_be(data, r.byte_i)
-            r.byte_i += 8
-            r.avail = 64
-        } else {
-            r.buf |= read_u64_be(data, r.byte_i) >> r.avail
-            r.byte_i += (63 - r.avail) >> 3
-            r.avail |= 56
-        }
-    } else {
-        let (nb, na, nbi) = refill_bit_reader_tail(data, r.byte_i, r.buf, r.avail)
-        r.buf = nb
-        r.avail = na
-        r.byte_i = nbi
-    }
-}
-
-/// Consumes `n` bits (1..=63) from `r`, shifting `r.buf` cleanly without trapping.
-@inline
-priv fn take_bits(mut r: BitReader, n: u64) -> u64 {
-    let v = r.buf >> (64 - n)
-    r.buf <<= n
-    r.avail -= n
-    r.pos += n
-    v
-}
-
-/// Decodes the sign bit and unary magnitude of a nonzero SRL coefficient.
-priv fn srl_decode_nonzero(
+/// Slow multi-refill / EOF-bounded unary decoder for nonzero SRL coefficients (`num_bits >= 2`).
+@cold
+priv fn srl_decode_nonzero_slow(
     data: [u8],
-    mut r: BitReader,
+    sign_bit: u64,
     num_bits: u64,
-) -> i16 {
-    if r.avail == 0 {
-        refill_bits(data, mut r)
-    }
-    let sign_bit = take_bits(mut r, 1)
-    if num_bits == 1 {
-        return if sign_bit != 0 { -1 } else { 1 }
-    }
-    let mag: u32 = 1
+    mag_init: u32,
+    buf_in: u64,
+    avail_in: u64,
+    bi_in: u64,
+) -> (i16, u64, u64, u64) {
+    let b = buf_in
+    let a = avail_in
+    let bi = bi_in
+    let dlen = data.len()
+    let has8 = dlen >= 8
+    let lim = if has8 { dlen - 8 } else { 0 }
+    let mag: u32 = mag_init
     let limit: u32 = (1u32 << num_bits.to_u32()) - 1
     while mag < limit {
-        if r.pos >= r.end {
+        let rem_i64 = (dlen.to_i64() - bi.to_i64()) * 8 + a.to_i64()
+        if rem_i64 <= 0 {
             mag = limit
             break
         }
-        if r.avail < 32 {
-            refill_bits(data, mut r)
+        let rem_bits = rem_i64.to_u64()
+        if a < 32 {
+            if has8 && bi <= lim && a < 64 {
+                let (nb, na, nbi) = fast_refill_u64(data, bi, b, a)
+                b = nb
+                a = na
+                bi = nbi
+            } else {
+                let (nb, na, nbi) = refill_bit_reader_tail(data, bi, b, a)
+                b = nb
+                a = na
+                bi = nbi
+            }
         }
-        let z = r.buf.leading_zeros()
+        let z = b.leading_zeros()
         let rem_mag = (limit - mag).to_u64()
-        let rem_bits = r.end - r.pos
         let max_steps = if rem_mag < rem_bits { rem_mag } else { rem_bits }
-        if z < r.avail && z < max_steps {
+        if z < a && z < max_steps {
             let adv = z + 1
             if adv >= 64 {
-                r.buf = 0
+                b = 0
             } else {
-                r.buf <<= adv
+                b <<= adv
             }
-            r.avail -= adv
-            r.pos += adv
+            a -= adv
             mag += z.to_u32()
             break
         }
-        let step = if z < r.avail { z } else { r.avail }
+        let step = if z < a { z } else { a }
         if max_steps < step {
             step = max_steps
         }
         if step >= 64 {
-            r.buf = 0
+            b = 0
         } else {
-            r.buf <<= step
+            b <<= step
         }
-        r.avail -= step
-        r.pos += step
+        a -= step
         mag += step.to_u32()
     }
     if mag > 32767 {
         mag = 32767
     }
-    if sign_bit != 0 {
-        -mag.to_i16()
-    } else {
-        mag.to_i16()
+    let sv = if sign_bit != 0 { -mag.to_i16() } else { mag.to_i16() }
+    (sv, b, a, bi)
+}
+
+/// Applies one component's SRL and RAW refinement streams (always reduce-extrapolate band order).
+pub fn upgrade_component(
+    mut cur: [i16],
+    mut sign: [u8],
+    shift: codec_rfx.Quant,
+    num_bits: codec_rfx.Quant,
+    srl_data: [u8],
+    raw_data: [u8],
+) fails { TileCause }
+    requires cur.len() >= TILE_PIXELS && sign.len() >= TILE_PIXELS
+{
+    let sbuf: u64 = 0
+    let savail: u64 = 0
+    let sbi: u64 = 0
+    let rbuf: u64 = 0
+    let ravail: u64 = 0
+    let rbi: u64 = 0
+    let kp: u32 = 8
+    let nz: u64 = 0
+    let mode: bool = false
+
+    for i in 0..9u64 {
+        let bd = BANDS_EXTRAPOLATE[i]
+        let nb = num_bits.values[bd.q].to_u64()
+        if nb > 0 {
+            let (nsbuf, nsavail, nsbi, nkp, nnz, nmode, nrbuf, nravail, nrbi) = upgrade_band_nonll(
+                mut cur[bd.off..bd.off + bd.len],
+                mut sign[bd.off..bd.off + bd.len],
+                shift.values[bd.q].to_u64(),
+                nb,
+                srl_data,
+                raw_data,
+                sbuf, savail, sbi, kp, nz, mode,
+                rbuf, ravail, rbi,
+            )?
+            sbuf = nsbuf
+            savail = nsavail
+            sbi = nsbi
+            kp = nkp
+            nz = nnz
+            mode = nmode
+            rbuf = nrbuf
+            ravail = nravail
+            rbi = nrbi
+        }
+    }
+
+    let ll = BANDS_EXTRAPOLATE[9]
+    let ll_nb = num_bits.values[ll.q].to_u64()
+    if ll_nb > 0 {
+        upgrade_band_ll(
+            mut cur[ll.off..ll.off + ll.len],
+            shift.values[ll.q].to_u64(),
+            ll_nb,
+            raw_data,
+            rbuf,
+            ravail,
+            rbi,
+        )?
     }
 }
 
-/// Refines one subband in `cur` and `sign` using `st`'s SRL and RAW bit streams.
-priv fn upgrade_band(
-    mut st: UpgradeState,
+priv fn upgrade_band_ll(
+    mut cur: [i16],
+    shift: u64,
+    num_bits: u64,
+    raw_data: [u8],
+    rbuf_in: u64,
+    ravail_in: u64,
+    rbi_in: u64,
+) fails { TileCause } {
+    let n = cur.len()
+    let rbuf = rbuf_in
+    let ravail = ravail_in
+    let rbi = rbi_in
+    let raw_len = raw_data.len()
+    let raw_has8 = raw_len >= 8
+    let raw_lim = if raw_has8 { raw_len - 8 } else { 0 }
+    let sh32 = shift.to_i32()
+    let take_shift = 64 - num_bits
+
+    for i in 0..n {
+        if ravail < num_bits {
+            if raw_has8 && rbi <= raw_lim && ravail < 64 {
+                let (nb, na, nbi) = fast_refill_u64(raw_data, rbi, rbuf, ravail)
+                rbuf = nb
+                ravail = na
+                rbi = nbi
+            } else {
+                let (nb, na, nbi) = refill_bit_reader_tail(raw_data, rbi, rbuf, ravail)
+                rbuf = nb
+                ravail = na
+                rbi = nbi
+            }
+        }
+        let in_val = (rbuf >> take_shift).to_i32()
+        rbuf <<= num_bits
+        ravail -= num_bits
+        let v = cur[i].to_i32() + (in_val << sh32)
+        if v < -32768 || v > 32767 {
+            fail .CoefficientOverflow
+        }
+        cur[i] = v.to_i16()
+    }
+}
+
+priv fn upgrade_band_nonll(
     mut cur: [i16],
     mut sign: [u8],
     shift: u64,
     num_bits: u64,
-    non_ll: bool,
     srl_data: [u8],
     raw_data: [u8],
-) fails { TileCause } {
-    if num_bits == 0 {
-        return
-    }
+    sbuf_in: u64,
+    savail_in: u64,
+    sbi_in: u64,
+    kp_in: u32,
+    nz_in: u64,
+    mode_in: bool,
+    rbuf_in: u64,
+    ravail_in: u64,
+    rbi_in: u64,
+) -> (u64, u64, u64, u32, u64, bool, u64, u64, u64) fails { TileCause } {
     let n = cur.len()
-    let raw = st.raw
-    if !non_ll {
-        for i in 0..n {
-            if raw.avail < num_bits {
-                refill_bits(raw_data, mut raw)
-            }
-            let in_val = take_bits(mut raw, num_bits).to_i32()
-            let v = cur[i].to_i32() + (in_val << shift.to_i32())
-            if v < -32768 || v > 32767 {
-                st.raw = raw
-                fail .CoefficientOverflow
-            }
-            cur[i] = v.to_i16()
-        }
-        st.raw = raw
-        return
+    if sign.len() < n {
+        fail .Upgrade
     }
+    let sbuf = sbuf_in
+    let savail = savail_in
+    let sbi = sbi_in
+    let kp = kp_in
+    let nz = nz_in
+    let mode = mode_in
+    let rbuf = rbuf_in
+    let ravail = ravail_in
+    let rbi = rbi_in
 
-    let srl = st.srl
-    let kp = st.kp
-    let nz = st.nz
-    let mode = st.mode
+    let srl_len = srl_data.len()
+    let srl_has8 = srl_len >= 8
+    let srl_lim = if srl_has8 { srl_len - 8 } else { 0 }
+    let raw_len = raw_data.len()
+    let raw_has8 = raw_len >= 8
+    let raw_lim = if raw_has8 { raw_len - 8 } else { 0 }
+
+    let sh32 = shift.to_i32()
+    let raw_take_shift = 64 - num_bits
+    let limit: u32 = if num_bits >= 32 { 0xFFFFFFFF } else { (1u32 << num_bits.to_u32()) - 1 }
     let i: u64 = 0
+
     while i < n {
-        if nz >= 8 && i + 8 <= n && eight_zero_bytes(sign, i) {
-            nz -= 8
-            i += 8
-            continue
+        while nz >= 8 && i + 8 <= n {
+            let w = std.bytes.load_u64_le(sign, i)
+            if w == 0 {
+                nz -= 8
+                i += 8
+                continue
+            }
+            let zbytes = w.trailing_zeros() >> 3
+            nz -= zbytes
+            i += zbytes
+            break
+        }
+        if i >= n {
+            break
         }
         let s = sign[i]
         let input: i32 = 0
@@ -736,11 +783,23 @@ priv fn upgrade_band(
                 i += 1
                 continue
             }
-            if !mode {
-                if srl.avail == 0 {
-                    refill_bits(srl_data, mut srl)
+            if savail < 12 {
+                if srl_has8 && sbi <= srl_lim && savail < 64 {
+                    let (nb, na, nbi) = fast_refill_u64(srl_data, sbi, sbuf, savail)
+                    sbuf = nb
+                    savail = na
+                    sbi = nbi
+                } else {
+                    let (nb, na, nbi) = refill_bit_reader_tail(srl_data, sbi, sbuf, savail)
+                    sbuf = nb
+                    savail = na
+                    sbi = nbi
                 }
-                let bit = take_bits(mut srl, 1)
+            }
+            if !mode {
+                let bit = sbuf >> 63
+                sbuf <<= 1
+                savail -= 1
                 let k = (kp >> 3).to_u64()
                 if bit == 0 {
                     nz = (1u64 << k) - 1
@@ -753,10 +812,9 @@ priv fn upgrade_band(
                 }
                 mode = true
                 if k > 0 {
-                    if srl.avail < k {
-                        refill_bits(srl_data, mut srl)
-                    }
-                    nz = take_bits(mut srl, k)
+                    nz = sbuf >> (64 - k)
+                    sbuf <<= k
+                    savail -= k
                 }
                 if nz > 0 {
                     nz -= 1
@@ -766,31 +824,79 @@ priv fn upgrade_band(
             }
             mode = false
             kp = if kp < 6 { 0 } else { kp - 6 }
-            let sv = srl_decode_nonzero(srl_data, mut srl, num_bits)
+
+            let sign_bit = sbuf >> 63
+            sbuf <<= 1
+            savail -= 1
+            let sv: i16 = 0
+            if num_bits == 1 {
+                sv = if sign_bit != 0 { -1 } else { 1 }
+            } else {
+                if savail < 32 {
+                    if srl_has8 && sbi <= srl_lim && savail < 64 {
+                        let (nb, na, nbi) = fast_refill_u64(srl_data, sbi, sbuf, savail)
+                        sbuf = nb
+                        savail = na
+                        sbi = nbi
+                    } else {
+                        let (nb, na, nbi) = refill_bit_reader_tail(srl_data, sbi, sbuf, savail)
+                        sbuf = nb
+                        savail = na
+                        sbi = nbi
+                    }
+                }
+                let rem_i64 = (srl_len.to_i64() - sbi.to_i64()) * 8 + savail.to_i64()
+                let z = sbuf.leading_zeros()
+                let rem_mag = (limit - 1).to_u64()
+                if rem_i64 > 0 && z < savail && z < rem_mag && z < rem_i64.to_u64() {
+                    let adv = z + 1
+                    if adv >= 64 {
+                        sbuf = 0
+                    } else {
+                        sbuf <<= adv
+                    }
+                    savail -= adv
+                    let mag = 1u32 + z.to_u32()
+                    if mag > 32767 {
+                        mag = 32767
+                    }
+                    sv = if sign_bit != 0 { -mag.to_i16() } else { mag.to_i16() }
+                } else {
+                    let (nsv, nsb, nsa, nsbi) =
+                        srl_decode_nonzero_slow(srl_data, sign_bit, num_bits, 1, sbuf, savail, sbi)
+                    sv = nsv
+                    sbuf = nsb
+                    savail = nsa
+                    sbi = nsbi
+                }
+            }
             sign[i] = if sv > 0 { SIGN_POS } else { SIGN_NEG }
             input = sv.to_i32()
         } else {
-            if raw.avail < num_bits {
-                refill_bits(raw_data, mut raw)
+            if ravail < num_bits {
+                if raw_has8 && rbi <= raw_lim && ravail < 64 {
+                    let (nb, na, nbi) = fast_refill_u64(raw_data, rbi, rbuf, ravail)
+                    rbuf = nb
+                    ravail = na
+                    rbi = nbi
+                } else {
+                    let (nb, na, nbi) = refill_bit_reader_tail(raw_data, rbi, rbuf, ravail)
+                    rbuf = nb
+                    ravail = na
+                    rbi = nbi
+                }
             }
-            let in_val = take_bits(mut raw, num_bits).to_i32()
+            let in_val = (rbuf >> raw_take_shift).to_i32()
+            rbuf <<= num_bits
+            ravail -= num_bits
             input = if s == SIGN_NEG { -in_val } else { in_val }
         }
-        let v = cur[i].to_i32() + (input << shift.to_i32())
+        let v = cur[i].to_i32() + (input << sh32)
         if v < -32768 || v > 32767 {
-            st.raw = raw
-            st.srl = srl
-            st.kp = kp
-            st.nz = nz
-            st.mode = mode
             fail .CoefficientOverflow
         }
         cur[i] = v.to_i16()
         i += 1
     }
-    st.raw = raw
-    st.srl = srl
-    st.kp = kp
-    st.nz = nz
-    st.mode = mode
+    (sbuf, savail, sbi, kp, nz, mode, rbuf, ravail, rbi)
 }

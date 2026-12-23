@@ -88,42 +88,7 @@ pub fn Rc4State.wipe(mut st: Rc4State) {
 
 /// Computes RFC 2104 HMAC-MD5 over `p0 || p1 || p2`, zeroizing intermediate key buffers.
 priv fn hmac_md5_parts(key: [u8], p0: [u8], p1: [u8], p2: [u8]) -> [u8; 16] {
-    let k_block: [u8; 64] = [0; 64]
-    if key.len() > 64 {
-        let hashed = std.crypto.md5(key)
-        for i in 0..16 {
-            k_block[i] = hashed[i]
-        }
-        std.mem.volatile_zero(mut hashed)
-    } else {
-        for i in 0..key.len() {
-            k_block[i] = key[i]
-        }
-    }
-
-    let inner = std.bytes.Bytes.with_capacity(64 + p0.len() + p1.len() + p2.len())
-    for i in 0..64 {
-        inner.push_byte(k_block[i] ^ 0x36)
-    }
-    inner.push_bytes(p0)
-    inner.push_bytes(p1)
-    inner.push_bytes(p2)
-    let inner_hash = std.crypto.md5(inner)
-    inner.zeroize()
-
-    let outer: [u8; 80] = [0; 80]
-    for i in 0..64 {
-        outer[i] = k_block[i] ^ 0x5C
-    }
-    for i in 0..16 {
-        outer[64 + i] = inner_hash[i]
-    }
-    let out = std.crypto.md5(outer)
-
-    std.mem.volatile_zero(mut k_block)
-    std.mem.volatile_zero(mut inner_hash)
-    std.mem.volatile_zero(mut outer)
-    out
+    hmac_md5_4(key, p0, p1, p2, b"")
 }
 
 /// Computes RFC 2104 HMAC-MD5 over `data` under `key` using `std.crypto.md5`.

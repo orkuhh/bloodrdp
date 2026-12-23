@@ -735,3 +735,59 @@ test "credssp rejects missing pubKeyAuth and version downgrade before sending cr
         }
     }
 }
+
+test "missing or zero global channel fails with Error.ChannelNotOpen" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.Log.Null } {
+        let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+        provide { wire.Transport.Memory(move pipe) } {
+            let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+            defer Client.close(move c)
+            c.user_id = 1007
+            c.share_id = 0x1234
+
+            assert (try c.secure_settings_exchange()) is .Err(.ChannelNotOpen { name }) && name == "global"
+            assert (try c.run_licensing()) is .Err(.ChannelNotOpen { name }) && name == "global"
+            assert (try c.process_demand_active(build_demand_active_wire(0x100, 800, 600, 1600, 1))) is .Err(.ChannelNotOpen { name }) && name == "global"
+            assert (try c.connection_finalization()) is .Err(.ChannelNotOpen { name }) && name == "global"
+            let gen = pdu.GeneralCapabilitySet.default_client()
+            gen.suppress_output_support = 1
+            gen.refresh_rect_support = 1
+            c.server_capability_sets = [.General(gen)]
+            assert (try c.suppress_output(false, 0, 0)) is .Err(.ChannelNotOpen { name }) && name == "global"
+            assert (try c.refresh_rect()) is .Err(.ChannelNotOpen { name }) && name == "global"
+
+            let rtt_req: [u8; 6] = [0x06, pdu.AUTODETECT_TYPE_REQUEST, 0x01, 0x00, 0x01, 0x00]
+            assert (try c.handle_autodetect(rtt_req)) is .Err(.ChannelNotOpen { name }) && name == "global"
+
+            // Explicit zero channel ID must also fail with ChannelNotOpen.
+            c.channel_id_map.insert("global", 0)
+            assert (try c.secure_settings_exchange()) is .Err(.ChannelNotOpen { name }) && name == "global"
+            assert (try c.refresh_rect()) is .Err(.ChannelNotOpen { name }) && name == "global"
+        }
+    }
+}
+
+test "reusable rx and bulk decompression buffers handle repeated fastpath and slowpath frames" {
+    provide { std.sys.Clock.Fixed, std.Log.Null } {
+        let rx = std.bytes.Bytes.new()
+        let comp_fp: [u8; 7] = [0x0B | 0x80, 0x20 | 0x40 | 0x01, 3, 0, 'a', 'b', 'c']
+        rx.push_bytes(build_fastpath_frame(comp_fp))
+        let plain_fp: [u8; 5] = [0x01, 2, 0, 'x', 'y']
+        rx.push_bytes(build_fastpath_frame(plain_fp))
+        let comp_fp2: [u8; 7] = [0x0B | 0x80, 0x20 | 0x01, 3, 0, 'd', 'e', 'f']
+        rx.push_bytes(build_fastpath_frame(comp_fp2))
+
+        let pipe = Shared.new(Mutex.new(wire.MemPipe.from_rx(rx.view_of())))
+        provide { wire.Transport.Memory(move pipe) } {
+            let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+            defer Client.close(move c)
+
+            let u1 = c.read_update()?
+            assert u1.data == [0x0B, 3, 0, 'a', 'b', 'c']
+            let u2 = c.next_event()?
+            assert u2 == Event.DisplayUpdate([0x01, 2, 0, 'x', 'y'])
+            let u3 = c.next_event()?
+            assert u3 == Event.DisplayUpdate([0x0B, 3, 0, 'd', 'e', 'f'])
+        }
+    }
+}

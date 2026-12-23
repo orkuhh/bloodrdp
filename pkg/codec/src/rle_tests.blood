@@ -306,7 +306,7 @@ test "RLE fast decoders match reference across 8, 15, 16, 24, and 32 bpp" {
 test "RLE decoders match reference on edge row deltas" {
     let seed: u64 = 77
     let checked: u64 = 0
-    let rds: [u64; 7] = [0, 1, 2, 3, 4, 5, 7]
+    let rds: [u64; 13] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 20, 24]
     for rd in rds {
         for _ in 0..200 {
             let src_v = rle_random_orders(mut seed, 1 + rle_rng_n(mut seed, 20))

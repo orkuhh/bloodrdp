@@ -36,7 +36,7 @@ pub fn parse_header(hdr: [u8]) -> u64 fails { Error } {
     if hdr[0] != VERSION {
         fail .InvalidVersion { got: hdr[0] }
     }
-    let total: u16 = (hdr[2].to_u16() << 8) | hdr[3].to_u16()
+    let total = std.bytes.load_u16_be(hdr, 2)
     if total < HEADER_LEN.to_u16() {
         fail .ShortPacket { length: total }
     }

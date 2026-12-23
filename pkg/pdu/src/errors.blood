@@ -73,7 +73,7 @@ priv fn push_fixed_bytes(mut out: std.bytes.Bytes, data: [u8], exact_len: u64) {
     if n > 0 {
         out.push_bytes(data[0..n])
     }
-    for _ in n..exact_len {
-        out.push_byte(0)
+    if n < exact_len {
+        out.resize(out.len() + (exact_len - n), 0)
     }
 }

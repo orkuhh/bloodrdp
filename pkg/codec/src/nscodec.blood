@@ -47,29 +47,68 @@ priv fn fill_bytes_ff(mut p: [u8]) {
 }
 
 @overflow(wrap)
-@inline
+@inline(always)
 priv fn fill_bytes_val(mut dst: [u8], v: u8) {
     let count = dst.len()
-    let k: u64 = 0
     if count >= 32 {
         let v32 = std.simd.u8x32.splat(v)
+        let k: u64 = 0
         while k + 32 <= count {
             std.simd.u8x32.store(v32, mut dst, k)
             k += 32
         }
+        if k < count {
+            if k + 16 <= count {
+                std.simd.u8x16.store(std.simd.u8x16.splat(v), mut dst, k)
+                k += 16
+            }
+            let w = v.to_u64() * 0x0101010101010101
+            if k + 8 <= count {
+                write_u64_le_slice(mut dst, k, w)
+                k += 8
+            }
+            if k < count {
+                write_u64_le_slice(mut dst, count - 8, w)
+            }
+        }
+        return
     }
-    if k + 16 <= count {
-        std.simd.u8x16.store(std.simd.u8x16.splat(v), mut dst, k)
-        k += 16
+    if count >= 16 {
+        std.simd.u8x16.store(std.simd.u8x16.splat(v), mut dst, 0)
+        if count > 16 {
+            let w = v.to_u64() * 0x0101010101010101
+            let k: u64 = 16
+            if count >= 24 {
+                write_u64_le_slice(mut dst, 16, w)
+                k = 24
+            }
+            if k < count {
+                write_u64_le_slice(mut dst, count - 8, w)
+            }
+        }
+        return
     }
-    if k + 8 <= count {
+    if count >= 8 {
         let w = v.to_u64() * 0x0101010101010101
-        write_u64_le_slice(mut dst, k, w)
-        k += 8
+        write_u64_le_slice(mut dst, 0, w)
+        if count > 8 {
+            write_u64_le_slice(mut dst, count - 8, w)
+        }
+        return
     }
-    while k < count {
+    let k: u64 = 0
+    if k + 4 <= count {
+        let w32 = v.to_u32() * 0x01010101
+        write_u32_le_slice(mut dst, k, w32)
+        k += 4
+    }
+    if k + 2 <= count {
         dst[k] = v
-        k += 1
+        dst[k + 1] = v
+        k += 2
+    }
+    if k < count {
+        dst[k] = v
     }
 }
 
@@ -82,6 +121,38 @@ pub fn nscodec_rle_into(mut out: [u8], data: [u8]) -> bool {
     let si: u64 = 0
     let pos: u64 = 0
     let limit = expected_size - 4
+    if expected_size >= 32 && in_len >= 7 {
+        let fast_pos = expected_size - 32
+        let fast_in = in_len - 7
+        while pos < fast_pos && si < fast_in {
+            let v = data[si]
+            si += 1
+            if data[si] == v {
+                si += 1
+                let c = data[si]
+                let run: u64 = if c < 0xFF {
+                    si += 1
+                    c.to_u64() + 2
+                } else {
+                    let r = read_u32_le_slice(data, si + 1).to_u64()
+                    si += 5
+                    r
+                }
+                if run > expected_size - pos { return false }
+                if run <= 16 {
+                    std.simd.u8x16.store(std.simd.u8x16.splat(v), mut out, pos)
+                } else if run <= 32 {
+                    std.simd.u8x32.store(std.simd.u8x32.splat(v), mut out, pos)
+                } else {
+                    fill_bytes_val(mut out[pos..pos + run], v)
+                }
+                pos += run
+            } else {
+                out[pos] = v
+                pos += 1
+            }
+        }
+    }
     while pos < limit {
         if si >= in_len { return false }
         let v = data[si]
@@ -105,7 +176,11 @@ pub fn nscodec_rle_into(mut out: [u8], data: [u8]) -> bool {
                 si += 5
             }
             if run > expected_size - pos { return false }
-            fill_bytes_val(mut out[pos..pos + run], v)
+            if run >= 2 && run <= 16 && expected_size - pos >= 16 {
+                std.simd.u8x16.store(std.simd.u8x16.splat(v), mut out, pos)
+            } else {
+                fill_bytes_val(mut out[pos..pos + run], v)
+            }
             pos += run
         } else {
             out[pos] = v
@@ -149,31 +224,22 @@ priv fn nscodec_render_with_alpha(
     mut dst: [u8],
     dst_stride: u64,
 ) {
-    if subsampling {
-        let cw = rw >> 1
-        for y in 0..height {
-            let dst_y = if flip { height - 1 - y } else { y }
-            let y_off = y * rw
-            let c_off = (y >> 1) * cw
-            let a_off = y * width
-            let out_off = dst_y * dst_stride
-            for x in 0..width {
-                let ci = x >> 1
-                let rgb = ycocg_pixel_scalar(y_plane[y_off + x], co_plane[c_off + ci], cg_plane[c_off + ci], shift, false) & 0x00FFFFFF
-                write_u32_le_slice(mut dst, out_off + x * 4, rgb | (a_plane[a_off + x].to_u32() << 24))
-            }
-        }
-        return
-    }
-    for y in 0..height {
-        let dst_y = if flip { height - 1 - y } else { y }
-        let off = y * width
-        let out_off = dst_y * dst_stride
-        for x in 0..width {
-            let rgb = ycocg_pixel_scalar(y_plane[off + x], co_plane[off + x], cg_plane[off + x], shift, false) & 0x00FFFFFF
-            write_u32_le_slice(mut dst, out_off + x * 4, rgb | (a_plane[off + x].to_u32() << 24))
-        }
-    }
+    ycocg_planes_to_rgba_alpha(
+        y_plane,
+        co_plane,
+        cg_plane,
+        a_plane,
+        if subsampling { rw } else { width },
+        if subsampling { rw >> 1 } else { width },
+        width,
+        height,
+        mut dst,
+        dst_stride,
+        shift,
+        subsampling,
+        flip,
+        false,
+    )
 }
 
 /// Decodes an MS-RDPNSC bitmap stream directly into `dst` (RGBA32, row stride `dst_stride`),

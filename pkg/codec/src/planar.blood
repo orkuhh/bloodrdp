@@ -44,7 +44,6 @@ priv fn ycocg_planes_to_rgba_opaque(
     let vec_end = n16 << 4
     let shift8 = 8 + shift.to_u64()
     if cs {
-        let cw = (width + 1) >> 1
         let y: u64 = 0
         while y + 1 < height {
             let dst_y0 = if v_flip { height - 1 - y } else { y }
@@ -54,8 +53,8 @@ priv fn ycocg_planes_to_rgba_opaque(
             let c_off = (y >> 1) * c_stride
             let y_row0 = y_plane[y0_off..y0_off + width]
             let y_row1 = y_plane[y1_off..y1_off + width]
-            let co_row = co_plane[c_off..c_off + cw]
-            let cg_row = cg_plane[c_off..c_off + cw]
+            let co_row = co_plane[c_off..]
+            let cg_row = cg_plane[c_off..]
             let out0_off = dst_y0 * dst_stride
             let out1_off = dst_y1 * dst_stride
             let x: u64 = 0
@@ -80,8 +79,8 @@ priv fn ycocg_planes_to_rgba_opaque(
             let y_off = y * y_stride
             let c_off = (y >> 1) * c_stride
             let y_row = y_plane[y_off..y_off + width]
-            let co_row = co_plane[c_off..c_off + cw]
-            let cg_row = cg_plane[c_off..c_off + cw]
+            let co_row = co_plane[c_off..]
+            let cg_row = cg_plane[c_off..]
             let out_off = dst_y * dst_stride
             let x: u64 = 0
             if n16 > 0 {
@@ -114,6 +113,109 @@ priv fn ycocg_planes_to_rgba_opaque(
         while x < width {
             let px = ycocg_pixel_scalar(y_row[x], co_row[x], cg_row[x], shift, swap_rb)
             write_u32_le_slice(mut dst, out_off + x * 4, px)
+            x += 1
+        }
+    }
+}
+
+/// Converts Y, Co, Cg, A planes into RGBA32 inside `dst` with row stride `dst_stride`.
+@overflow(wrap)
+priv fn ycocg_planes_to_rgba_alpha(
+    y_plane: [u8],
+    co_plane: [u8],
+    cg_plane: [u8],
+    a_plane: [u8],
+    y_stride: u64,
+    c_stride: u64,
+    width: u64,
+    height: u64,
+    mut dst: [u8],
+    dst_stride: u64,
+    shift: u8,
+    cs: bool,
+    v_flip: bool,
+    swap_rb: bool,
+) {
+    let n16 = width >> 4
+    let vec_end = n16 << 4
+    if cs {
+        let y: u64 = 0
+        while y + 1 < height {
+            let dst_y0 = if v_flip { height - 1 - y } else { y }
+            let dst_y1 = if v_flip { height - 2 - y } else { y + 1 }
+            let y0_off = y * y_stride
+            let y1_off = (y + 1) * y_stride
+            let a0_off = y * width
+            let a1_off = (y + 1) * width
+            let c_off = (y >> 1) * c_stride
+            let y_row0 = y_plane[y0_off..y0_off + width]
+            let y_row1 = y_plane[y1_off..y1_off + width]
+            let a_row0 = a_plane[a0_off..a0_off + width]
+            let a_row1 = a_plane[a1_off..a1_off + width]
+            let co_row = co_plane[c_off..]
+            let cg_row = cg_plane[c_off..]
+            let out0_off = dst_y0 * dst_stride
+            let out1_off = dst_y1 * dst_stride
+            let x: u64 = 0
+            if n16 > 0 {
+                y_co_cg_420_row2_alpha_simd_at(y_row0, y_row1, co_row, cg_row, a_row0, a_row1, mut dst, out0_off, out1_off, n16, shift, swap_rb)
+                x = vec_end
+            }
+            while x < width {
+                let cx = x >> 1
+                let cov = co_row[cx]
+                let cgv = cg_row[cx]
+                let p0 = (ycocg_pixel_scalar(y_row0[x], cov, cgv, shift, swap_rb) & 0x00FFFFFF) | (a_row0[x].to_u32() << 24)
+                let p1 = (ycocg_pixel_scalar(y_row1[x], cov, cgv, shift, swap_rb) & 0x00FFFFFF) | (a_row1[x].to_u32() << 24)
+                write_u32_le_slice(mut dst, out0_off + x * 4, p0)
+                write_u32_le_slice(mut dst, out1_off + x * 4, p1)
+                x += 1
+            }
+            y += 2
+        }
+        if y < height {
+            let dst_y = if v_flip { height - 1 - y } else { y }
+            let y_off = y * y_stride
+            let a_off = y * width
+            let c_off = (y >> 1) * c_stride
+            let y_row = y_plane[y_off..y_off + width]
+            let a_row = a_plane[a_off..a_off + width]
+            let co_row = co_plane[c_off..]
+            let cg_row = cg_plane[c_off..]
+            let out_off = dst_y * dst_stride
+            let x: u64 = 0
+            if n16 > 0 {
+                y_co_cg_420_row_alpha_simd(y_row, co_row, cg_row, a_row, mut dst[out_off..out_off + width * 4], n16, shift, swap_rb)
+                x = vec_end
+            }
+            while x < width {
+                let cx = x >> 1
+                let rgb = ycocg_pixel_scalar(y_row[x], co_row[cx], cg_row[cx], shift, swap_rb) & 0x00FFFFFF
+                write_u32_le_slice(mut dst, out_off + x * 4, rgb | (a_row[x].to_u32() << 24))
+                x += 1
+            }
+        }
+        return
+    }
+
+    for y in 0..height {
+        let dst_y = if v_flip { height - 1 - y } else { y }
+        let y_off = y * y_stride
+        let c_off = y * c_stride
+        let a_off = y * width
+        let y_row = y_plane[y_off..y_off + width]
+        let co_row = co_plane[c_off..c_off + width]
+        let cg_row = cg_plane[c_off..c_off + width]
+        let a_row = a_plane[a_off..a_off + width]
+        let out_off = dst_y * dst_stride
+        let x: u64 = 0
+        if n16 > 0 {
+            y_co_cg_444_row_alpha_simd(y_row, co_row, cg_row, a_row, mut dst[out_off..out_off + width * 4], n16, shift, swap_rb)
+            x = vec_end
+        }
+        while x < width {
+            let rgb = ycocg_pixel_scalar(y_row[x], co_row[x], cg_row[x], shift, swap_rb) & 0x00FFFFFF
+            write_u32_le_slice(mut dst, out_off + x * 4, rgb | (a_row[x].to_u32() << 24))
             x += 1
         }
     }
@@ -159,6 +261,16 @@ priv fn planar_decode_plane_rle(src: [u8], mut dst: [u8], w: u64, h: u64) -> u64
                     x += 1
                 }
             } else {
+                if run >= 32 {
+                    let v32 = std.simd.u8x32.splat(pixel)
+                    std.simd.u8x32.store(v32, mut dst, x)
+                    x += 32
+                }
+                if x + 16 <= r_end {
+                    let v16 = std.simd.u8x16.splat(pixel)
+                    std.simd.u8x16.store(v16, mut dst, x)
+                    x += 16
+                }
                 let v64 = pixel.to_u64().wrapping_mul(0x0101010101010101)
                 while x + 8 <= r_end {
                     write_u64_le_slice(mut dst, x, v64)
@@ -215,12 +327,18 @@ priv fn planar_render_planes(
             let out_off = dst_y * dst_stride
             if has_alpha {
                 let a_row = p_a[s_off..s_off + width]
-                for x in 0..width {
+                let x: u64 = 0
+                if n16 > 0 {
+                    planar_rgb_row_alpha_simd(r_row, g_row, b_row, a_row, mut dst[out_off..out_off + width * 4], n16)
+                    x = vec_end
+                }
+                while x < width {
                     let px = r_row[x].to_u32() |
                         (g_row[x].to_u32() << 8) |
                         (b_row[x].to_u32() << 16) |
                         (a_row[x].to_u32() << 24)
                     write_u32_le_slice(mut dst, out_off + x * 4, px)
+                    x += 1
                 }
             } else {
                 let x: u64 = 0
@@ -243,30 +361,7 @@ priv fn planar_render_planes(
 
     let shift = cll - 1
     if has_alpha {
-        for y in 0..height {
-            let dst_y = if v_flip { height - 1 - y } else { y }
-            let s_off = y * width
-            let y_row = p0[s_off..s_off + width]
-            let a_row = p_a[s_off..s_off + width]
-            let out_off = dst_y * dst_stride
-            if cs {
-                let c_off = (y >> 1) * cw
-                let co_row = p1[c_off..c_off + cw]
-                let cg_row = p2[c_off..c_off + cw]
-                for x in 0..width {
-                    let cx = x >> 1
-                    let rgb = ycocg_pixel_scalar(y_row[x], co_row[cx], cg_row[cx], shift, false) & 0x00FFFFFF
-                    write_u32_le_slice(mut dst, out_off + x * 4, rgb | (a_row[x].to_u32() << 24))
-                }
-            } else {
-                let co_row = p1[s_off..s_off + width]
-                let cg_row = p2[s_off..s_off + width]
-                for x in 0..width {
-                    let rgb = ycocg_pixel_scalar(y_row[x], co_row[x], cg_row[x], shift, false) & 0x00FFFFFF
-                    write_u32_le_slice(mut dst, out_off + x * 4, rgb | (a_row[x].to_u32() << 24))
-                }
-            }
-        }
+        ycocg_planes_to_rgba_alpha(p0, p1, p2, p_a, width, cw, width, height, mut dst, dst_stride, shift, cs, v_flip, false)
         return
     }
 

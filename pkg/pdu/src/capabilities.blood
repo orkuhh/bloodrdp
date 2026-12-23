@@ -128,7 +128,7 @@ pub fn OrderCapabilitySet.default_client() -> OrderCapabilitySet {
 }
 
 pub fn OrderCapabilitySet.serialize_into(s: OrderCapabilitySet, mut out: std.bytes.Bytes) {
-    for _ in 0..16 { out.push_byte(0) } // terminalDescriptor
+    out.resize(out.len() + 16, 0)       // terminalDescriptor
     out.push_u32_le(0)                  // pad4octetsA
     out.push_u16_le(1)                  // desktopSaveXGranularity
     out.push_u16_le(20)                 // desktopSaveYGranularity
@@ -169,7 +169,7 @@ pub fn BitmapCacheCapabilitySetRev1.default_client() -> BitmapCacheCapabilitySet
 }
 
 pub fn BitmapCacheCapabilitySetRev1.serialize_into(s: BitmapCacheCapabilitySetRev1, mut out: std.bytes.Bytes) {
-    for _ in 0..24 { out.push_byte(0) } // padding
+    out.resize(out.len() + 24, 0)       // padding
     out.push_u16_le(s.cache0_entries)
     out.push_u16_le(s.cache0_max_cell_size)
     out.push_u16_le(s.cache1_entries)

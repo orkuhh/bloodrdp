@@ -410,3 +410,167 @@ test "client close_in_place and secure_settings_exchange zeroize password and pa
         assert c.is_closed()
     }
 }
+
+priv layer FailSendTransport: wire.Transport {
+    fn recv_upto(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { wire.TransportError } {
+        0
+    }
+    fn send_all(_data: [u8]) fails { wire.TransportError } {
+        fail wire.TransportError.io_failed("simulated send failure")
+    }
+    fn close() {}
+}
+
+test "channel dispatch propagates Transport and Closed while dropping malformed PDUs" {
+    provide { std.sys.Clock.Fixed, std.Log.Null } {
+        // 1. FailSendTransport: DRDYNVC and RDPSND transport errors propagate out of both
+        //    handle_static_channel_data and process_x224_payload.
+        provide { FailSendTransport } {
+            let c = Client.new(
+                ClientConfig.new("example.com", "u", "p", 800, 600, 32)
+                    .with_display_control(true)
+                    .with_audio(true),
+            )
+            defer Client.close(move c)
+            c.user_id = 1001
+            c.channel_id_map.insert("drdynvc", 1005)
+            c.channel_id_map.insert(audio.CHANNEL_RDPSND.clone(), 1006)
+            c.init_display_control(1005)
+            c.rebuild_static_by_id()
+
+            let caps_pdu = drdynvc.CapsPdu { version: 2 }.encode()
+            let svc_single = make_svc_pkt(caps_pdu.len().to_u32(), CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, caps_pdu)
+            assert (try c.handle_static_channel_data(1005, svc_single)) is .Err(.Transport(_))
+            assert (try c.process_x224_payload(1005, svc_single)) is .Err(.Transport(_))
+
+            // Multi-chunk static VC path also propagates Transport error.
+            let create_disp = make_drdynvc_create(4, rdpedisp.CHANNEL_NAME)
+            let mid = create_disp.len() / 2
+            assert c.handle_static_channel_data(1005, make_svc_pkt(create_disp.len().to_u32(), CHANNEL_FLAG_FIRST, create_disp[0..mid]))?
+            assert (try c.handle_static_channel_data(1005, make_svc_pkt(create_disp.len().to_u32(), CHANNEL_FLAG_LAST, create_disp[mid..create_disp.len()]))) is .Err(.Transport(_))
+
+            // RDPSND training PDU triggers TrainingConfirm reply -> Transport error propagates.
+            let tr_pdu = audio.build_channel_pdu(audio.MSG_TRAINING, [0x01, 0x00, 0x02, 0x00])
+            assert (try c.process_x224_payload(1006, tr_pdu)) is .Err(.Transport(_))
+
+            // Malformed channel payloads continue to log-and-drop cleanly in process_x224_payload.
+            let bad_drd = drdynvc.CapsPdu { version: 1 }.encode()
+            let bad_svc = make_svc_pkt(bad_drd.len().to_u32(), CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, bad_drd)
+            assert (try c.process_x224_payload(1005, bad_svc)) is .Ok(.None)
+            assert (try c.process_x224_payload(1005, b"")) is .Ok(.None)
+            assert (try c.process_x224_payload(1006, [0xFF])) is .Ok(.None)
+        }
+
+        // 2. Closed client propagates Error.Closed out of handle_static_channel_data and process_x224_payload.
+        provide { FailSendTransport } {
+            let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32).with_display_control(true))
+            defer Client.close(move c)
+            c.user_id = 1001
+            c.channel_id_map.insert("drdynvc", 1005)
+            c.init_display_control(1005)
+            c.rebuild_static_by_id()
+            c.closed = true
+
+            let caps_pdu = drdynvc.CapsPdu { version: 2 }.encode()
+            let svc_single = make_svc_pkt(caps_pdu.len().to_u32(), CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, caps_pdu)
+            assert (try c.handle_static_channel_data(1005, svc_single)) is .Err(.Closed)
+            assert (try c.process_x224_payload(1005, svc_single)) is .Err(.Closed)
+        }
+    }
+}
+
+test "pop_event compacts stale prefix at threshold while preserving FIFO order" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    provide { wire.Transport.Memory(move pipe), std.Log.Null } {
+        let c = Client.new(
+            ClientConfig.new("example.com", "u", "p", 800, 600, 32)
+                .with_static_channel("fifo"),
+        )
+        defer Client.close(move c)
+        c.channel_id_map.insert("fifo", 1005)
+        c.rebuild_static_by_id()
+
+        // Push 100 distinct events.
+        for i in 0..100 {
+            let b: Vec<u8> = [i.to_u8()]
+            assert c.handle_static_channel_data(1005, make_svc_pkt(1, CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, b))?
+        }
+        assert c.events.len() == 100
+        assert c.events_pos == 0
+
+        // Pop 63 (below threshold 64): no compaction yet.
+        for i in 0..63 {
+            let .Some(.StaticChannelData { data, .. }) = c.pop_event() else {
+                assert false
+                return
+            }
+            assert data == [i.to_u8()]
+        }
+        assert c.events_pos == 63
+        assert c.events.len() == 100
+
+        // Pop 64th (events_pos == 64 and 64 * 2 >= 100): prefix compacts to 0.
+        let .Some(.StaticChannelData { data: d63, .. }) = c.pop_event() else {
+            assert false
+            return
+        }
+        assert d63 == [63u8]
+        assert c.events_pos == 0
+        assert c.events.len() == 36
+
+        // Interleave pushes and pops to verify prefix never leaks unboundedly.
+        for i in 100..220 {
+            let b: Vec<u8> = [i.to_u8()]
+            assert c.handle_static_channel_data(1005, make_svc_pkt(1, CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, b))?
+        }
+        for expected in 64..220 {
+            let .Some(.StaticChannelData { data, .. }) = c.pop_event() else {
+                assert false
+                return
+            }
+            assert data == [expected.to_u8()]
+            assert c.events_pos < 64 || c.events_pos * 2 < c.events.len()
+        }
+        assert c.pop_event().is_none()
+        assert c.events.len() == 0
+        assert c.events_pos == 0
+    }
+}
+
+test "graphics multi-chunk reassembly reuses gfx_reasm across success and error" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    provide { wire.Transport.Memory(move pipe), std.Log.Null } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32).with_graphics(true))
+        defer Client.close(move c)
+        c.user_id = 1001
+        c.channel_id_map.insert("drdynvc", 1005)
+        c.init_display_control(1005)
+
+        c.handle_drdynvc(make_drdynvc_create(7, GRAPHICS_CHANNEL_NAME))?
+        let _ = c.drain_events()
+
+        // Multi-chunk valid uncompressed ZGFX message restores gfx_reasm capacity.
+        let msg = std.bytes.Bytes.new()
+        msg.push_bytes([0xE0, 0x04])
+        for i in 0..64 {
+            msg.push_byte((i & 0xFF).to_u8())
+        }
+        let mv = msg.view_of()
+        c.handle_drdynvc(make_drdynvc_data_first_u16(7, mv.len().to_u16(), mv[0..20]))?
+        c.handle_drdynvc(make_drdynvc_data(7, mv[20..mv.len()]))?
+        assert !c.display_control.gfx_active
+        assert c.display_control.gfx_reasm.len() == 0
+        assert c.display_control.gfx_reasm.cap() > 0
+        let evs = c.drain_events()
+        assert evs.len() == 1
+        assert evs[0] == Event.GraphicsData(copy_slice_vec(mv[2..mv.len()]))
+
+        // Multi-chunk corrupt ZGFX message fails but still restores gfx_reasm capacity.
+        let cap_before = c.display_control.gfx_reasm.cap()
+        c.handle_drdynvc(make_drdynvc_data_first_u16(7, 8, [0xFF, 0xFF, 0xFF, 0xFF]))?
+        assert (try c.handle_drdynvc(make_drdynvc_data(7, [0x01, 0x02, 0x03, 0x04]))) is .Err(.Zgfx(_))
+        assert !c.display_control.gfx_active
+        assert c.display_control.gfx_reasm.len() == 0
+        assert c.display_control.gfx_reasm.cap() >= cap_before
+    }
+}

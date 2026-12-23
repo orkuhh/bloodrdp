@@ -23,24 +23,24 @@ pub fn Client.read_nla_message(mut c: Client, max_size: u64) -> Vec<u8>
     if head[0] != 0x30 {
         fail Error.NlaFailed { msg: "NLA: expected a TSRequest, got ${format_hex_u32(head[0].to_u32())}" }
     }
-    let len_bytes: Vec<u8> = []
+    let len_buf: [u8; 4] = [0; 4]
+    let len_count: u64 = 0
     if (head[1] & 0x80) != 0 {
         let n = (head[1] & 0x7F).to_u64()
         if n == 0 || n > 3 {
             fail Error.NlaFailed { msg: "NLA: bad TSRequest length" }
         }
-        let lb = std.bytes.Bytes.with_capacity(n)
-        c.read_exact_plain_into(mut lb, n)?
-        len_bytes = std.bytes.Bytes.into_vec(move lb)
+        c.read_exact_plain_buf(mut len_buf[0..n])?
+        len_count = n
     }
-    let size = decode_ts_req_length(head, len_bytes)?
+    let size = decode_ts_req_length(head, len_buf[0..len_count])?
     if size > max_size {
         fail Error.NlaFailed { msg: "NLA message exceeds max size ($size bytes)" }
     }
-    let out = std.bytes.Bytes.with_capacity(2 + len_bytes.len() + size)
+    let out = std.bytes.Bytes.with_capacity(2 + len_count + size)
     out.push_bytes(head)
-    if len_bytes.len() > 0 {
-        out.push_bytes(len_bytes)
+    if len_count > 0 {
+        out.push_bytes(len_buf[0..len_count])
     }
     c.read_exact_plain_into(mut out, size)?
     std.bytes.Bytes.into_vec(move out)
@@ -56,7 +56,6 @@ pub fn read_nla_message_from_bytes(src: [u8], max_size: u64) -> (Vec<u8>, u64) f
         fail Error.NlaFailed { msg: "NLA: expected a TSRequest, got ${format_hex_u32(head[0].to_u32())}" }
     }
     let pos: u64 = 2
-    let len_bytes: Vec<u8> = []
     if (head[1] & 0x80) != 0 {
         let n = (head[1] & 0x7F).to_u64()
         if n == 0 || n > 3 {
@@ -65,12 +64,9 @@ pub fn read_nla_message_from_bytes(src: [u8], max_size: u64) -> (Vec<u8>, u64) f
         if src.len() < 2 + n {
             fail Error.NlaFailed { msg: "NLA: truncated TSRequest length" }
         }
-        for i in 0..n {
-            len_bytes.push(src[2 + i])
-        }
         pos = 2 + n
     }
-    let size = decode_ts_req_length(head, len_bytes)?
+    let size = decode_ts_req_length(head, src[2..pos])?
     if size > max_size {
         fail Error.NlaFailed { msg: "NLA message exceeds max size ($size bytes)" }
     }

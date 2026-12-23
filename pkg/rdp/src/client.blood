@@ -86,6 +86,9 @@ pub struct Client {
     pub tx_buf: std.bytes.Bytes
     pub pkt_buf: std.bytes.Bytes
     pub recv_buf: std.bytes.Bytes
+    priv mcs_hdr_buf: std.bytes.Bytes
+    priv dyn_hdr_buf: std.bytes.Bytes
+    priv rx_buf: std.bytes.Bytes
 
     // Negotiated session properties.
     pub desktop_width: u16 = 0
@@ -115,6 +118,8 @@ pub struct Client {
     pub fp_out_buf: std.bytes.Bytes
     pub slow_out_buf: std.bytes.Bytes
     pub slow_fp_buf: std.bytes.Bytes
+    priv fp_decomp_buf: std.bytes.Bytes
+    priv svc_decomp_buf: std.bytes.Bytes
 
     // Static virtual channels, RDPSND audio, DRDYNVC display control, and EGFX graphics.
     pub static_channels: Map<str, StaticChannelState>
@@ -239,6 +244,9 @@ pub fn Client.new(move config: ClientConfig) -> Client {
         tx_buf: std.bytes.Bytes.with_capacity(256),
         pkt_buf: std.bytes.Bytes.with_capacity(1024),
         recv_buf: std.bytes.Bytes.with_capacity(READ_BUFFER_SIZE),
+        mcs_hdr_buf: std.bytes.Bytes.with_capacity(8),
+        dyn_hdr_buf: std.bytes.Bytes.with_capacity(10),
+        rx_buf: std.bytes.Bytes.new(),
         desktop_width,
         desktop_height,
         color_depth,
@@ -251,6 +259,8 @@ pub fn Client.new(move config: ClientConfig) -> Client {
         fp_out_buf: std.bytes.Bytes.new(),
         slow_out_buf: std.bytes.Bytes.new(),
         slow_fp_buf: std.bytes.Bytes.new(),
+        fp_decomp_buf: std.bytes.Bytes.new(),
+        svc_decomp_buf: std.bytes.Bytes.new(),
         static_channels,
         static_by_id: Map.new(),
         audio: audio_slot,
@@ -350,15 +360,35 @@ priv fn push_event(mut c: Client, move ev: Event) {
     c.events.push(ev)
 }
 
-/// Pops the next queued event in FIFO order without shifting the queue buffer.
+/// Resolves the mandatory `"global"` MCS channel ID, failing with `Error.ChannelNotOpen`
+/// if it has not been negotiated or is zero.
+pub fn Client.global_channel_id(c: Client) -> u16 fails { Error } {
+    let .Some(ch) = c.channel_id_map.get_cloned("global") else {
+        fail Error.ChannelNotOpen { name: "global" }
+    }
+    if ch == 0 {
+        fail Error.ChannelNotOpen { name: "global" }
+    }
+    ch
+}
+
+/// Pops the next queued event in FIFO order without shifting on every pop,
+/// compacting stale consumed prefixes once they reach the threshold.
 pub fn Client.pop_event(mut c: Client) -> Option<Event> {
     if c.events_pos >= c.events.len() {
+        if c.events.len() > 0 {
+            c.events.clear()
+        }
+        c.events_pos = 0
         return .None
     }
     let ev = std.mem.replace(mut c.events[c.events_pos], .GraphicsOpened)
     c.events_pos += 1
     if c.events_pos >= c.events.len() {
         c.events.clear()
+        c.events_pos = 0
+    } else if c.events_pos >= 64 && c.events_pos * 2 >= c.events.len() {
+        c.events.drop_front(c.events_pos)
         c.events_pos = 0
     }
     .Some(ev)
@@ -633,11 +663,15 @@ pub fn Client.receive_x224_data_range(mut c: Client) -> (u64, u64)
 pub fn Client.send_mcs(mut c: Client, channel_id: u16, payload: [u8])
     needs { wire.Transport }
     fails { Error } {
-    let mcs_hdr = std.bytes.Bytes.with_capacity(8)
+    let mcs_hdr = std.mem.replace(mut c.mcs_hdr_buf, std.bytes.Bytes.new())
+    mcs_hdr.clear()
     if (try mcs.encode_send_data_header_into(c.user_id, channel_id, payload.len(), mut mcs_hdr)) is .Err(err) {
+        c.mcs_hdr_buf = mcs_hdr
         fail Error.Mcs(err)
     }
-    c.send_tpkt_fixed_headers(x224.DATA_HEADER_BYTES, mcs_hdr.view_of(), b"", payload)?
+    let res = try c.send_tpkt_fixed_headers(x224.DATA_HEADER_BYTES, mcs_hdr.view_of(), b"", payload)
+    c.mcs_hdr_buf = mcs_hdr
+    res?
 }
 
 pub fn Client.send_svc_chunk(
@@ -652,8 +686,10 @@ pub fn Client.send_svc_chunk(
         fail Error.InvalidInput { msg: "SVC prefix exceeds 10 bytes: ${prefix.len()}" }
     }
     let pdu_len = 8 + prefix.len() + payload.len()
-    let mcs_hdr = std.bytes.Bytes.with_capacity(8)
+    let mcs_hdr = std.mem.replace(mut c.mcs_hdr_buf, std.bytes.Bytes.new())
+    mcs_hdr.clear()
     if (try mcs.encode_send_data_header_into(c.user_id, channel_id, pdu_len, mut mcs_hdr)) is .Err(err) {
+        c.mcs_hdr_buf = mcs_hdr
         fail Error.Mcs(err)
     }
     let svc_hdr: [u8; 18] = [
@@ -671,7 +707,9 @@ pub fn Client.send_svc_chunk(
         svc_hdr[8 + i] = prefix[i]
     }
     let extra_len = 8 + prefix.len()
-    c.send_tpkt_fixed_headers(x224.DATA_HEADER_BYTES, mcs_hdr.view_of(), svc_hdr[0..extra_len], payload)?
+    let res = try c.send_tpkt_fixed_headers(x224.DATA_HEADER_BYTES, mcs_hdr.view_of(), svc_hdr[0..extra_len], payload)
+    c.mcs_hdr_buf = mcs_hdr
+    res?
 }
 
 pub fn Client.receive_mcs_into(mut c: Client, mut out: std.bytes.Bytes) -> u16

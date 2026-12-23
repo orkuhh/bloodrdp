@@ -206,10 +206,10 @@ priv fn bit_reader_read_checked(mut r: BitReader, data: [u8], n: u64) -> u32 fai
     bit_reader_read_fast(mut r, n)
 }
 
-priv fn read_offset(mut r: BitReader, data: [u8], big: bool) -> u64 fails { Error } {
-    if r.nbits < 19 {
-        return read_offset_slow(mut r, data, big)?
-    }
+@inline(always)
+priv fn read_offset_fast(mut r: BitReader, big: bool) -> u64
+    requires r.nbits >= 19 && r.rem >= 19
+{
     if big {
         let p = r.buf >> 59
         if p == 0b11111 {
@@ -231,6 +231,38 @@ priv fn read_offset(mut r: BitReader, data: [u8], big: bool) -> u64 fails { Erro
         return (bit_reader_read_fast(mut r, 12) & 0xFF).to_u64() + 64
     }
     (bit_reader_read_fast(mut r, 16) & 0x1FFF).to_u64() + 320
+}
+
+@inline(always)
+priv fn read_match_length_fast(mut r: BitReader, big: bool) -> u64 fails { Error }
+    requires r.nbits >= 30 && r.rem >= 30
+{
+    if (r.buf >> 63) == 0 {
+        r.buf <<= 1
+        r.nbits -= 1
+        r.rem -= 1
+        return 3
+    }
+    let max_ones: u64 = if big { 14 } else { 11 }
+    let k = std.u64.leading_zeros(~r.buf)
+    if k > max_ones {
+        fail .Corrupt
+    }
+    r.buf <<= k + 1
+    let extra_bits = k + 1
+    let extra = r.buf >> (64 - extra_bits)
+    r.buf <<= extra_bits
+    let consumed = extra_bits + extra_bits
+    r.nbits -= consumed
+    r.rem -= consumed
+    (1u64 << extra_bits) + extra
+}
+
+priv fn read_offset(mut r: BitReader, data: [u8], big: bool) -> u64 fails { Error } {
+    if r.nbits < 19 {
+        return read_offset_slow(mut r, data, big)?
+    }
+    read_offset_fast(mut r, big)
 }
 
 @inline(never)
@@ -320,12 +352,17 @@ priv fn copy_match_slow(mut hist: [u8], h_len: u64, pos: u64, offset: u64, lengt
             }
             return
         }
-        if offset == 4 && length >= 16 {
+        if offset == 4 {
             let px = std.bytes.load_u32_le(hist, src)
             let i: u64 = 0
             if length >= 32 {
                 let v32 = std.simd.u32x8.splat(px)
-                while i + 32 <= length {
+                while i + 64 <= length {
+                    std.simd.u32x8.store(v32, mut hist, pos + i)
+                    std.simd.u32x8.store(v32, mut hist, pos + i + 32)
+                    i += 64
+                }
+                if i + 32 <= length {
                     std.simd.u32x8.store(v32, mut hist, pos + i)
                     i += 32
                 }
@@ -334,7 +371,12 @@ priv fn copy_match_slow(mut hist: [u8], h_len: u64, pos: u64, offset: u64, lengt
                 std.simd.u32x4.store(std.simd.u32x4.splat(px), mut hist, pos + i)
                 i += 16
             }
-            while i + 4 <= length {
+            if i + 8 <= length {
+                let px64 = px.to_u64() | (px.to_u64() << 32)
+                std.bytes.store_u64_le_slice(mut hist, pos + i, px64)
+                i += 8
+            }
+            if i + 4 <= length {
                 std.bytes.store_u32_le_slice(mut hist, pos + i, px)
                 i += 4
             }
@@ -344,7 +386,7 @@ priv fn copy_match_slow(mut hist: [u8], h_len: u64, pos: u64, offset: u64, lengt
             }
             return
         }
-        if offset == 2 && length >= 16 {
+        if offset == 2 && length >= 8 {
             let p16 = std.bytes.load_u16_le(hist, src).to_u32()
             let px = p16 | (p16 << 16)
             let i: u64 = 0
@@ -371,6 +413,15 @@ priv fn copy_match_slow(mut hist: [u8], h_len: u64, pos: u64, offset: u64, lengt
         }
         if offset >= 32 {
             let i: u64 = 0
+            if offset >= 64 {
+                while i + 64 <= length {
+                    let v0 = std.simd.u8x32.load(hist, src + i)
+                    let v1 = std.simd.u8x32.load(hist, src + i + 32)
+                    std.simd.u8x32.store(v0, mut hist, pos + i)
+                    std.simd.u8x32.store(v1, mut hist, pos + i + 32)
+                    i += 64
+                }
+            }
             while i + 32 <= length {
                 let v = std.simd.u8x32.load(hist, src + i)
                 std.simd.u8x32.store(v, mut hist, pos + i)
@@ -461,6 +512,9 @@ priv fn decode_compressed(
     big: bool,
     data: [u8],
 ) -> u64 fails { Error } {
+    if data.len() > std.u64.MAX / 8 {
+        fail .Corrupt
+    }
     let h_len = history.len()
     let pos = start
     if pos > h_len {
@@ -473,36 +527,65 @@ priv fn decode_compressed(
         if r.nbits < 32 {
             bit_reader_refill(mut r, data)
         }
-        if (r.buf >> 63) == 0 {
-            if pos >= h_len {
-                fail .Corrupt
+        if r.buf < 0xC000000000000000u64 {
+            if r.nbits >= 9 {
+                let start_nbits = r.nbits
+                while r.nbits >= 9 && r.buf < 0xC000000000000000u64 {
+                    if pos >= hist.len() {
+                        fail .Corrupt
+                    }
+                    let is_9 = r.buf >> 63
+                    let sh = r.buf << is_9
+                    hist[pos] = ((sh >> 56) | (is_9 << 7)).to_u8()
+                    pos += 1
+                    r.buf = sh << 8
+                    r.nbits -= 8 + is_9
+                }
+                r.rem -= start_nbits - r.nbits
+                continue
             }
-            hist[pos] = bit_reader_read_fast(mut r, 8).to_u8()
-            pos += 1
-            continue
-        }
-        if (r.buf >> 62) == 0b10 {
-            if r.rem < 9 {
-                fail .Corrupt
+            if (r.buf >> 63) == 0 {
+                if pos >= h_len {
+                    fail .Corrupt
+                }
+                hist[pos] = bit_reader_read_fast(mut r, 8).to_u8()
+                pos += 1
+                continue
             }
-            let lit = (bit_reader_read_fast(mut r, 9) & 0x7F).to_u8() | 0x80
-            if pos >= h_len {
-                fail .Corrupt
-            }
-            hist[pos] = lit
-            pos += 1
-            continue
-        }
-        let offset = read_offset(mut r, data, big)?
-        if offset == 0 {
             fail .Corrupt
         }
-        let length = read_match_length(mut r, data, big)?
+        if r.nbits < 49 {
+            bit_reader_refill(mut r, data)
+        }
+        let offset: u64 = 0
+        let length: u64 = 0
+        if r.nbits >= 49 {
+            offset = read_offset_fast(mut r, big)
+            if offset == 0 {
+                fail .Corrupt
+            }
+            length = read_match_length_fast(mut r, big)?
+        } else {
+            offset = read_offset(mut r, data, big)?
+            if offset == 0 {
+                fail .Corrupt
+            }
+            length = read_match_length(mut r, data, big)?
+        }
         if length > h_len - pos {
             fail .Corrupt
         }
-        if offset <= pos && offset >= 8 && length <= 8 && pos + 8 <= h_len {
-            std.bytes.store_u64_le_slice(mut hist, pos, std.bytes.load_u64_le(hist, pos - offset))
+        if offset <= pos {
+            if offset >= 8 && length <= 8 && pos + 8 <= h_len {
+                std.bytes.store_u64_le_slice(mut hist, pos, std.bytes.load_u64_le(hist, pos - offset))
+            } else if offset >= 16 && length <= 16 && pos + 16 <= h_len {
+                std.simd.u8x16.store(std.simd.u8x16.load(hist, pos - offset), mut hist, pos)
+            } else if offset == 4 && length <= 16 && pos + 16 <= h_len {
+                let px = std.bytes.load_u32_le(hist, pos - 4)
+                std.simd.u32x4.store(std.simd.u32x4.splat(px), mut hist, pos)
+            } else {
+                copy_match_slow(mut hist, h_len, pos, offset, length)
+            }
         } else {
             copy_match_slow(mut hist, h_len, pos, offset, length)
         }

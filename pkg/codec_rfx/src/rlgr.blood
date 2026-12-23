@@ -320,203 +320,309 @@ pub fn rlgr_decode(mode: u8, data: [u8], mut out: [i16]) fails { Error } {
     }
 }
 
-/// Tops up the 64-bit MSB-aligned bit accumulator to >= 56 bits when 8 bytes remain.
-@inline
-priv fn refill_rlgr(data: [u8], mut i: u64, mut acc: u64, mut n: u64) {
-    let data_len = data.len()
-    if data_len >= 8 && i <= data_len - 8 {
-        acc |= read_u64_be(data, i) >> n
-        i += (63 - n) >> 3
-        n |= 56
-        return
-    }
-    while n <= 56 && i < data_len {
-        acc |= data[i].to_u64() << (56 - n)
-        i += 1
-        n += 8
-    }
+@inline(always)
+@overflow(wrap)
+priv fn next_i_n(i: u64, n: u64) -> (u64, u64) {
+    (i + ((63 - n) >> 3), n | 56)
 }
 
-/// Counts a run of identical bits (`bit` is 0 or 1) spanning past the buffered bits or to EOF.
-priv fn run_slow(
+/// Tops up the 64-bit MSB-aligned bit accumulator to >= 56 bits when 8 bytes remain,
+/// or drains trailing bytes cleanly into `acc`.
+@cold
+priv fn refill_rlgr_val(data: [u8], i: u64, acc: u64, n: u64) -> (u64, u64, u64) {
+    let data_len = data.len()
+    if data_len >= 8 && i <= data_len - 8 {
+        let nacc = acc | (read_u64_be(data, i) >> n)
+        let (ni, nn) = next_i_n(i, n)
+        return (ni, nacc, nn)
+    }
+    let ci = i
+    let cacc = acc
+    let cn = n
+    while cn <= 56 && ci < data_len {
+        cacc |= data[ci].to_u64() << (56 - cn)
+        ci += 1
+        cn += 8
+    }
+    (ci, cacc, cn)
+}
+
+/// Ensures at least `need` bits (`need <= 32`) are buffered in `(acc, n)`.
+@cold
+priv fn ensure_bits_val(
     data: [u8],
-    mut i: u64,
-    mut acc: u64,
-    mut n: u64,
-    mut left: u64,
+    i: u64,
+    acc: u64,
+    n: u64,
+    need: u64,
+) -> (bool, u64, u64, u64) {
+    let (ni, nacc, nn) = refill_rlgr_val(data, i, acc, n)
+    (nn >= need, ni, nacc, nn)
+}
+
+/// Counts a run of identical bits (`bit` is 0 or 1), consuming the run and its terminating
+/// opposite bit if present. Returns `(run_len, hit_terminator, i, acc, n)`.
+@cold
+priv fn run_bits_val(
+    data: [u8],
+    i: u64,
+    acc: u64,
+    n: u64,
     bit: u64,
-) -> u64 {
+) -> (u64, bool, u64, u64, u64) {
+    let ci = i
+    let cacc = acc
+    let cn = n
+    let left = (data.len() - ci) * 8 + cn
     let total: u64 = 0
     let inv: u64 = if bit == 0 { 0 } else { std.u64.MAX }
     while left > 0 {
-        if n < 32 {
-            refill_rlgr(data, mut i, mut acc, mut n)
+        if cn < 32 {
+            let (ni, nacc, nn) = refill_rlgr_val(data, ci, cacc, cn)
+            ci = ni
+            cacc = nacc
+            cn = nn
         }
-        let c = (acc ^ inv).leading_zeros()
-        let avail = if n < left { n } else { left }
-        if c > avail {
-            c = avail
-        }
-        if c >= 64 {
-            acc = 0
-        } else {
-            acc <<= c
-        }
-        n -= c
-        left -= c
-        total += c
+        let c = (cacc ^ inv).leading_zeros()
+        let avail = if cn < left { cn } else { left }
         if c < avail {
-            break
+            let step = c + 1
+            if step >= 64 {
+                cacc = 0
+            } else {
+                cacc <<= step
+            }
+            cn -= step
+            total += c
+            return (total, true, ci, cacc, cn)
         }
+        if avail >= 64 {
+            cacc = 0
+        } else {
+            cacc <<= avail
+        }
+        cn -= avail
+        left -= avail
+        total += avail
     }
-    total
+    (total, false, ci, cacc, cn)
 }
 
-priv fn rlgr1_decode(data: [u8], mut out: [i16]) fails { Error } {
-    let data_len = data.len()
-    let has8 = data_len >= 8
-    let lim: u64 = if has8 { data_len - 8 } else { 0 }
-    let i: u64 = 0
-    let acc: u64 = 0
-    let n: u64 = 0
-    let left: u64 = data_len * 8
-    let k: u32 = 1
-    let kp: u32 = 1 << LS_GR
-    let kr: u32 = 1
-    let krp: u32 = 1 << LS_GR
-    let o: u64 = 0
+@inline(always)
+priv fn apply_k_run(vk: u64, kp_in: u32) -> (u64, u32, u32) {
+    if vk == 0 {
+        return (0, kp_in, kp_in >> LS_GR)
+    }
+    if vk <= 18 {
+        let run = RL_RUN_SUM[(kp_in & 127).to_u64() * 19 + vk].to_u64()
+        let nkp = kp_in + vk.to_u32() * UP_GR
+        if nkp > KP_MAX {
+            nkp = KP_MAX
+        }
+        return (run, nkp, nkp >> LS_GR)
+    }
+    let extra = vk - 18
+    if extra > TILE_PIXELS {
+        extra = TILE_PIXELS
+    }
+    let run = RL_RUN_SUM[(kp_in & 127).to_u64() * 19 + 18].to_u64() + (extra << (KP_MAX >> LS_GR))
+    (run, KP_MAX, KP_MAX >> LS_GR)
+}
 
-    while left > 0 && o < TILE_PIXELS {
-        if n < 32 {
-            if has8 && i <= lim {
-                acc |= read_u64_be(data, i) >> n
-                i += (63 - n) >> 3
-                n |= 56
-            } else {
-                refill_rlgr(data, mut i, mut acc, mut n)
+@inline(always)
+priv fn update_krp(krp_in: u32, gvk: u64) -> (u32, u32) {
+    let nkrp = if gvk < 16 {
+        KRP_NEXT[((krp_in & 127).to_u64() << 4) | gvk].to_u32()
+    } else {
+        let v = krp_in + gvk.to_u32()
+        if v > KP_MAX { KP_MAX } else { v }
+    }
+    (nkrp, nkrp >> LS_GR)
+}
+
+@cold
+priv fn rlgr1_k0_slow_sym(
+    data: [u8],
+    i: u64,
+    acc: u64,
+    n: u64,
+    krp_in: u32,
+    kr_in: u32,
+    kp_in: u32,
+    o_in: u64,
+    mut out: [i16],
+) -> (bool, u64, u64, u64, u32, u32, u32, u32, u64) fails { Error } {
+    if out.len() != TILE_PIXELS || o_in >= TILE_PIXELS {
+        fail .RlgrDecode
+    }
+    let ci = i
+    let cacc = acc
+    let cn = n
+    let gvk = (~cacc).leading_zeros()
+    if gvk < cn && gvk < 63 {
+        let step = gvk + 1
+        cacc <<= step
+        cn -= step
+    } else {
+        let (rv, ok, ni, nacc, nn) = run_bits_val(data, ci, cacc, cn, 1)
+        ci = ni
+        cacc = nacc
+        cn = nn
+        if !ok {
+            return (false, ci, cacc, cn, krp_in, kr_in, kp_in, kp_in >> LS_GR, o_in)
+        }
+        gvk = rv
+    }
+    let rem: u32 = 0
+    if kr_in > 0 {
+        let kr_u = kr_in.to_u64()
+        if cn < kr_u {
+            let (ok, ni, nacc, nn) = ensure_bits_val(data, ci, cacc, cn, kr_u)
+            ci = ni
+            cacc = nacc
+            cn = nn
+            if !ok {
+                return (false, ci, cacc, cn, krp_in, kr_in, kp_in, kp_in >> LS_GR, o_in)
             }
         }
+        rem = (cacc >> (64 - kr_u)).to_u32()
+        cacc <<= kr_u
+        cn -= kr_u
+    }
+    if gvk > 0xFFFF {
+        gvk = 0xFFFF
+    }
+    let code = (gvk.to_u32() << kr_in) | rem
+    let (nkrp, nkr) = update_krp(krp_in, gvk)
+    let nkp = kp_in
+    if code == 0 {
+        nkp += UQ_GR
+    } else if nkp > DQ_GR {
+        nkp -= DQ_GR
+    } else {
+        nkp = 0
+    }
+    let nk = nkp >> LS_GR
+    if code >= 0xFFFF {
+        fail .RlgrDecode
+    }
+    out[o_in] = unmap_sign_i16(code)
+    (true, ci, cacc, cn, nkrp, nkr, nkp, nk, o_in + 1)
+}
 
+@cold
+priv fn rlgr1_tail(
+    data: [u8],
+    i_in: u64,
+    acc_in: u64,
+    n_in: u64,
+    k_in: u32,
+    kp_in: u32,
+    kr_in: u32,
+    krp_in: u32,
+    o_in: u64,
+    mut out: [i16],
+) fails { Error } {
+    if out.len() != TILE_PIXELS {
+        fail .RlgrDecode
+    }
+    let data_len = data.len()
+    let i = i_in
+    let acc = acc_in
+    let n = n_in
+    let k = k_in
+    let kp = kp_in
+    let kr = kr_in
+    let krp = krp_in
+    let o = o_in
+
+    while ((data_len - i) * 8 + n) > 0 && o < TILE_PIXELS {
+        if n < 32 {
+            let (ni, nacc, nn) = refill_rlgr_val(data, i, acc, n)
+            i = ni
+            acc = nacc
+            n = nn
+        }
         if k != 0 {
             let vk = acc.leading_zeros()
-            if vk < n && vk < left {
+            if vk < n && vk < 63 {
                 let step = vk + 1
-                if step >= 64 { acc = 0 } else { acc <<= step }
+                acc <<= step
                 n -= step
-                left -= step
             } else {
-                vk = run_slow(data, mut i, mut acc, mut n, mut left, 0)
-                if left < 1 {
+                let (rv, ok, ni, nacc, nn) = run_bits_val(data, i, acc, n, 0)
+                i = ni
+                acc = nacc
+                n = nn
+                if !ok {
                     break
                 }
-                if n < 1 {
-                    refill_rlgr(data, mut i, mut acc, mut n)
-                }
-                acc <<= 1
-                n -= 1
-                left -= 1
+                vk = rv
             }
-
-            let run: u64 = 0
-            if vk > 0 {
-                if vk <= 18 {
-                    run = RL_RUN_SUM[(kp & 127).to_u64() * 19 + vk].to_u64()
-                    kp += vk.to_u32() * UP_GR
-                    if kp > KP_MAX {
-                        kp = KP_MAX
-                    }
-                } else {
-                    let extra = vk - 18
-                    if extra > TILE_PIXELS {
-                        extra = TILE_PIXELS
-                    }
-                    run = RL_RUN_SUM[(kp & 127).to_u64() * 19 + 18].to_u64() + (extra << (KP_MAX >> LS_GR))
-                    kp = KP_MAX
-                }
-                k = kp >> LS_GR
-            }
+            let (run, nkp0, nk0) = apply_k_run(vk, kp)
+            kp = nkp0
+            k = nk0
 
             let need = k.to_u64() + 1
-            if left < need {
-                break
-            }
             if n < need {
-                if has8 && i <= lim {
-                    acc |= read_u64_be(data, i) >> n
-                    i += (63 - n) >> 3
-                    n |= 56
-                } else {
-                    refill_rlgr(data, mut i, mut acc, mut n)
+                let (ok, ni, nacc, nn) = ensure_bits_val(data, i, acc, n, need)
+                i = ni
+                acc = nacc
+                n = nn
+                if !ok {
+                    break
                 }
             }
             let ks = (acc >> (64 - need)).to_u32()
             acc <<= need
             n -= need
-            left -= need
             run += (ks >> 1).to_u64()
             let sign = ks & 1
 
             if n < 32 {
-                if has8 && i <= lim {
-                    acc |= read_u64_be(data, i) >> n
-                    i += (63 - n) >> 3
-                    n |= 56
-                } else {
-                    refill_rlgr(data, mut i, mut acc, mut n)
-                }
+                let (ni, nacc, nn) = refill_rlgr_val(data, i, acc, n)
+                i = ni
+                acc = nacc
+                n = nn
             }
             let gvk = (~acc).leading_zeros()
-            if gvk < n && gvk < left {
+            if gvk < n && gvk < 63 {
                 let step = gvk + 1
-                if step >= 64 { acc = 0 } else { acc <<= step }
+                acc <<= step
                 n -= step
-                left -= step
             } else {
-                gvk = run_slow(data, mut i, mut acc, mut n, mut left, 1)
-                if left < 1 {
+                let (rv, ok, ni, nacc, nn) = run_bits_val(data, i, acc, n, 1)
+                i = ni
+                acc = nacc
+                n = nn
+                if !ok {
                     break
                 }
-                if n < 1 {
-                    refill_rlgr(data, mut i, mut acc, mut n)
-                }
-                acc <<= 1
-                n -= 1
-                left -= 1
+                gvk = rv
             }
             let rem: u32 = 0
             if kr > 0 {
                 let kr_u = kr.to_u64()
-                if left < kr_u {
-                    break
-                }
                 if n < kr_u {
-                    if has8 && i <= lim {
-                        acc |= read_u64_be(data, i) >> n
-                        i += (63 - n) >> 3
-                        n |= 56
-                    } else {
-                        refill_rlgr(data, mut i, mut acc, mut n)
+                    let (ok, ni, nacc, nn) = ensure_bits_val(data, i, acc, n, kr_u)
+                    i = ni
+                    acc = nacc
+                    n = nn
+                    if !ok {
+                        break
                     }
                 }
                 rem = (acc >> (64 - kr_u)).to_u32()
                 acc <<= kr_u
                 n -= kr_u
-                left -= kr_u
             }
             if gvk > 0xFFFF {
                 gvk = 0xFFFF
             }
             let code = (gvk.to_u32() << kr) | rem
-            if gvk < 16 {
-                krp = KRP_NEXT[((krp & 127).to_u64() << 4) | gvk].to_u32()
-            } else {
-                krp += gvk.to_u32()
-                if krp > KP_MAX {
-                    krp = KP_MAX
-                }
-            }
-            kr = krp >> LS_GR
-
+            let (nkrp, nkr) = update_krp(krp, gvk)
+            krp = nkrp
+            kr = nkr
             if kp > DN_GR {
                 kp -= DN_GR
             } else {
@@ -537,38 +643,214 @@ priv fn rlgr1_decode(data: [u8], mut out: [i16]) fails { Error } {
             } else {
                 o = TILE_PIXELS
             }
-            continue
+        } else {
+            let (ok, ni, nacc, nn, nkrp, nkr, nkp, nk, no) =
+                rlgr1_k0_slow_sym(data, i, acc, n, krp, kr, kp, o, mut out)?
+            i = ni
+            acc = nacc
+            n = nn
+            krp = nkrp
+            kr = nkr
+            kp = nkp
+            k = nk
+            o = no
+            if !ok {
+                break
+            }
         }
+    }
+}
 
-        // Fast interior Golomb-Rice loop (k == 0, >= 8 bytes remaining).
-        if has8 && i <= lim {
+priv fn rlgr1_decode(data: [u8], mut out: [i16]) fails { Error } {
+    if out.len() != TILE_PIXELS {
+        fail .RlgrDecode
+    }
+    let data_len = data.len()
+    let i: u64 = 0
+    let acc: u64 = 0
+    let n: u64 = 0
+    let k: u32 = 1
+    let kp: u32 = 1 << LS_GR
+    let kr: u32 = 1
+    let krp: u32 = 1 << LS_GR
+    let o: u64 = 0
+
+    if data_len >= 8 {
+        let lim = data_len - 8
+        while i <= lim && o < TILE_PIXELS {
+            while k != 0 && i <= lim && o < TILE_PIXELS {
+                if n < 32 {
+                    acc |= read_u64_be(data, i) >> n
+                    let (ni, nn) = next_i_n(i, n)
+                    i = ni
+                    n = nn
+                }
+
+                let vk = acc.leading_zeros()
+                if vk < n && vk < 63 {
+                    let step = vk + 1
+                    acc <<= step
+                    n -= step
+                } else {
+                    let (rv, ok, ni, nacc, nn) = run_bits_val(data, i, acc, n, 0)
+                    i = ni
+                    acc = nacc
+                    n = nn
+                    if !ok {
+                        return
+                    }
+                    vk = rv
+                }
+
+                let (run, nkp0, nk0) = apply_k_run(vk, kp)
+                kp = nkp0
+                k = nk0
+
+                let need = k.to_u64() + 1
+                if n < need {
+                    if i <= lim {
+                        acc |= read_u64_be(data, i) >> n
+                        let (ni, nn) = next_i_n(i, n)
+                        i = ni
+                        n = nn
+                    } else {
+                        let (ok, ni, nacc, nn) = ensure_bits_val(data, i, acc, n, need)
+                        i = ni
+                        acc = nacc
+                        n = nn
+                        if !ok {
+                            return
+                        }
+                    }
+                }
+                let ks = (acc >> (64 - need)).to_u32()
+                acc <<= need
+                n -= need
+                run += (ks >> 1).to_u64()
+                let sign = ks & 1
+
+                let (ok_gvk, ni_g, nacc_g, nn_g, gvk_v, rem_v) = if n >= 32 {
+                    let g0 = (~acc).leading_zeros()
+                    let kr_u = (kr & 15).to_u64()
+                    let tot = g0 + 1 + kr_u
+                    if tot <= n && g0 < 63 {
+                        let a_mid = acc << (g0 + 1)
+                        let r0 = ((a_mid >> (63 - kr_u)) >> 1).to_u32()
+                        acc <<= tot
+                        n -= tot
+                        (true, i, acc, n, g0, r0)
+                    } else {
+                        (false, i, acc, n, 0u64, 0u32)
+                    }
+                } else {
+                    (false, i, acc, n, 0u64, 0u32)
+                }
+                let gvk = gvk_v
+                let rem = rem_v
+                if !ok_gvk {
+                    if n < 32 {
+                        if i <= lim {
+                            acc |= read_u64_be(data, i) >> n
+                            let (ni, nn) = next_i_n(i, n)
+                            i = ni
+                            n = nn
+                        } else {
+                            let (ni, nacc, nn) = refill_rlgr_val(data, i, acc, n)
+                            i = ni
+                            acc = nacc
+                            n = nn
+                        }
+                    }
+                    gvk = (~acc).leading_zeros()
+                    if gvk < n && gvk < 63 {
+                        let step = gvk + 1
+                        acc <<= step
+                        n -= step
+                    } else {
+                        let (rv, ok, ni, nacc, nn) = run_bits_val(data, i, acc, n, 1)
+                        i = ni
+                        acc = nacc
+                        n = nn
+                        if !ok {
+                            return
+                        }
+                        gvk = rv
+                    }
+                    if kr > 0 {
+                        let kr_u = kr.to_u64()
+                        if n < kr_u {
+                            if i <= lim {
+                                acc |= read_u64_be(data, i) >> n
+                                let (ni, nn) = next_i_n(i, n)
+                                i = ni
+                                n = nn
+                            } else {
+                                let (ok, ni, nacc, nn) = ensure_bits_val(data, i, acc, n, kr_u)
+                                i = ni
+                                acc = nacc
+                                n = nn
+                                if !ok {
+                                    return
+                                }
+                            }
+                        }
+                        rem = (acc >> (64 - kr_u)).to_u32()
+                        acc <<= kr_u
+                        n -= kr_u
+                    }
+                } else {
+                    i = ni_g
+                    acc = nacc_g
+                    n = nn_g
+                }
+                if gvk > 0xFFFF {
+                    gvk = 0xFFFF
+                }
+                let code = (gvk.to_u32() << kr) | rem
+                let (nkrp, nkr) = update_krp(krp, gvk)
+                krp = nkrp
+                kr = nkr
+
+                if kp > DN_GR {
+                    kp -= DN_GR
+                } else {
+                    kp = 0
+                }
+                k = kp >> LS_GR
+                if code >= 0x7FFF {
+                    fail .RlgrDecode
+                }
+                let mag: i16 = (code + 1).to_i16()
+                if sign != 0 {
+                    mag = 0i16.wrapping_sub(mag)
+                }
+                if run < TILE_PIXELS - o {
+                    o += run
+                    out[o] = mag
+                    o += 1
+                } else {
+                    o = TILE_PIXELS
+                }
+            }
+            if o >= TILE_PIXELS || i > lim {
+                break
+            }
+
+            // Fast interior Golomb-Rice loop (k == 0, >= 8 bytes remaining).
             while i <= lim && o < TILE_PIXELS {
                 if n < 32 {
                     acc |= read_u64_be(data, i) >> n
-                    i += (63 - n) >> 3
-                    n |= 56
+                    let (ni, nn) = next_i_n(i, n)
+                    i = ni
+                    n = nn
                 }
-                let gvk = (~acc).leading_zeros()
                 let kr_u = (kr & 15).to_u64()
-                let tot = gvk + 1 + kr_u
-                if tot > n {
-                    break
-                }
-                acc <<= (gvk + 1) & 63
-                let rem = ((acc >> (63 - kr_u)) >> 1).to_u32()
-                acc <<= kr_u
-                n -= tot
-                let code = (gvk.to_u32() << kr_u.to_u32()) | rem
-                if gvk < 16 {
-                    krp = KRP_NEXT[((krp & 127).to_u64() << 4) | gvk].to_u32()
-                } else {
-                    krp += gvk.to_u32()
-                    if krp > KP_MAX {
-                        krp = KP_MAX
-                    }
-                }
-                kr = krp >> LS_GR
-                if code == 0 {
+                if (acc >> (63 - kr_u)) == 0 {
+                    let tot0 = 1 + kr_u
+                    acc <<= tot0
+                    n -= tot0
+                    krp = if krp >= 2 { krp - 2 } else { 0 }
+                    kr = krp >> LS_GR
                     kp += UQ_GR
                     k = kp >> LS_GR
                     o += 1
@@ -577,6 +859,19 @@ priv fn rlgr1_decode(data: [u8], mut out: [i16]) fails { Error } {
                     }
                     continue
                 }
+                let gvk = (~acc).leading_zeros()
+                let tot = gvk + 1 + kr_u
+                if tot > n {
+                    break
+                }
+                let a_mid = acc << ((gvk + 1) & 63)
+                let rem = ((a_mid >> (63 - kr_u)) >> 1).to_u32()
+                acc <<= tot
+                n -= tot
+                let code = (gvk.to_u32() << kr_u.to_u32()) | rem
+                let (nkrp, nkr) = update_krp(krp, gvk)
+                krp = nkrp
+                kr = nkr
                 if kp > DQ_GR {
                     kp -= DQ_GR
                 } else {
@@ -588,223 +883,246 @@ priv fn rlgr1_decode(data: [u8], mut out: [i16]) fails { Error } {
                 out[o] = unmap_sign_i16(code)
                 o += 1
             }
-        }
-        left = (data_len - i) * 8 + n
-        if k != 0 || left == 0 || o >= TILE_PIXELS {
-            continue
-        }
-
-        // Tail / long-unary Golomb-Rice mode (k == 0), RLGR1: one value.
-        if n < 32 {
-            refill_rlgr(data, mut i, mut acc, mut n)
-        }
-        let gvk = (~acc).leading_zeros()
-        if gvk < n && gvk < left {
-            let step = gvk + 1
-            if step >= 64 { acc = 0 } else { acc <<= step }
-            n -= step
-            left -= step
-        } else {
-            gvk = run_slow(data, mut i, mut acc, mut n, mut left, 1)
-            if left < 1 {
+            if o >= TILE_PIXELS || i > lim {
                 break
             }
-            if n < 1 {
-                refill_rlgr(data, mut i, mut acc, mut n)
+            if k != 0 {
+                continue
             }
-            acc <<= 1
-            n -= 1
-            left -= 1
-        }
-        let rem: u32 = 0
-        if kr > 0 {
-            let kr_u = kr.to_u64()
-            if left < kr_u {
-                break
-            }
-            if n < kr_u {
-                refill_rlgr(data, mut i, mut acc, mut n)
-            }
-            rem = (acc >> (64 - kr_u)).to_u32()
-            acc <<= kr_u
-            n -= kr_u
-            left -= kr_u
-        }
-        if gvk > 0xFFFF {
-            gvk = 0xFFFF
-        }
-        let code = (gvk.to_u32() << kr) | rem
-        if gvk < 16 {
-            krp = KRP_NEXT[((krp & 127).to_u64() << 4) | gvk].to_u32()
-        } else {
-            krp += gvk.to_u32()
-            if krp > KP_MAX {
-                krp = KP_MAX
+            // Slow single k == 0 symbol when unary prefix spans > n buffered bits.
+            let (ok, ni, nacc, nn, nkrp, nkr, nkp, nk, no) =
+                rlgr1_k0_slow_sym(data, i, acc, n, krp, kr, kp, o, mut out)?
+            i = ni
+            acc = nacc
+            n = nn
+            krp = nkrp
+            kr = nkr
+            kp = nkp
+            k = nk
+            o = no
+            if !ok {
+                return
             }
         }
-        kr = krp >> LS_GR
+    }
 
-        if code == 0 {
-            kp += UQ_GR
-        } else if kp > DQ_GR {
-            kp -= DQ_GR
-        } else {
-            kp = 0
-        }
-        k = kp >> LS_GR
-        if code >= 0xFFFF {
-            fail .RlgrDecode
-        }
-        out[o] = unmap_sign_i16(code)
-        o += 1
+    if o < TILE_PIXELS && ((data_len - i) * 8 + n) > 0 {
+        rlgr1_tail(data, i, acc, n, k, kp, kr, krp, o, mut out)?
     }
 }
 
-priv fn rlgr3_decode(data: [u8], mut out: [i16]) fails { Error } {
-    let data_len = data.len()
-    let has8 = data_len >= 8
-    let lim: u64 = if has8 { data_len - 8 } else { 0 }
-    let i: u64 = 0
-    let acc: u64 = 0
-    let n: u64 = 0
-    let left: u64 = data_len * 8
-    let k: u32 = 1
-    let kp: u32 = 1 << LS_GR
-    let kr: u32 = 1
-    let krp: u32 = 1 << LS_GR
-    let o: u64 = 0
-
-    while left > 0 && o < TILE_PIXELS {
-        if n < 32 {
-            if has8 && i <= lim {
-                acc |= read_u64_be(data, i) >> n
-                i += (63 - n) >> 3
-                n |= 56
-            } else {
-                refill_rlgr(data, mut i, mut acc, mut n)
+@cold
+priv fn rlgr3_k0_slow_sym(
+    data: [u8],
+    i: u64,
+    acc: u64,
+    n: u64,
+    krp_in: u32,
+    kr_in: u32,
+    kp_in: u32,
+    o_in: u64,
+    mut out: [i16],
+) -> (bool, u64, u64, u64, u32, u32, u32, u32, u64) fails { Error } {
+    if out.len() != TILE_PIXELS || o_in >= TILE_PIXELS {
+        fail .RlgrDecode
+    }
+    let ci = i
+    let cacc = acc
+    let cn = n
+    let gvk = (~cacc).leading_zeros()
+    if gvk < cn && gvk < 63 {
+        let step = gvk + 1
+        cacc <<= step
+        cn -= step
+    } else {
+        let (rv, ok, ni, nacc, nn) = run_bits_val(data, ci, cacc, cn, 1)
+        ci = ni
+        cacc = nacc
+        cn = nn
+        if !ok {
+            return (false, ci, cacc, cn, krp_in, kr_in, kp_in, kp_in >> LS_GR, o_in)
+        }
+        gvk = rv
+    }
+    let rem: u32 = 0
+    if kr_in > 0 {
+        let kr_u = kr_in.to_u64()
+        if cn < kr_u {
+            let (ok, ni, nacc, nn) = ensure_bits_val(data, ci, cacc, cn, kr_u)
+            ci = ni
+            cacc = nacc
+            cn = nn
+            if !ok {
+                return (false, ci, cacc, cn, krp_in, kr_in, kp_in, kp_in >> LS_GR, o_in)
             }
         }
+        rem = (cacc >> (64 - kr_u)).to_u32()
+        cacc <<= kr_u
+        cn -= kr_u
+    }
+    if gvk > 0xFFFF {
+        gvk = 0xFFFF
+    }
+    let code = (gvk.to_u32() << kr_in) | rem
+    let (nkrp, nkr) = update_krp(krp_in, gvk)
 
+    let v1: u32 = 0
+    if code != 0 {
+        let nb = bit_len_u32(code)
+        if cn < nb {
+            let (ok, ni, nacc, nn) = ensure_bits_val(data, ci, cacc, cn, nb)
+            ci = ni
+            cacc = nacc
+            cn = nn
+            if !ok {
+                return (false, ci, cacc, cn, nkrp, nkr, kp_in, kp_in >> LS_GR, o_in)
+            }
+        }
+        v1 = (cacc >> (64 - nb)).to_u32()
+        cacc <<= nb
+        cn -= nb
+        if v1 > code {
+            fail .RlgrDecode
+        }
+    }
+    let v2 = code - v1
+    let nkp = kp_in
+    if v1 != 0 && v2 != 0 {
+        if nkp > 2 * DQ_GR {
+            nkp -= 2 * DQ_GR
+        } else {
+            nkp = 0
+        }
+    } else if v1 == 0 && v2 == 0 {
+        nkp += 2 * UQ_GR
+    }
+    let nk = nkp >> LS_GR
+    if v1 >= 0xFFFF || v2 >= 0xFFFF {
+        fail .RlgrDecode
+    }
+    let no = o_in
+    out[no] = unmap_sign_i16(v1)
+    no += 1
+    if no < TILE_PIXELS {
+        out[no] = unmap_sign_i16(v2)
+        no += 1
+    }
+    (true, ci, cacc, cn, nkrp, nkr, nkp, nk, no)
+}
+
+@cold
+priv fn rlgr3_tail(
+    data: [u8],
+    i_in: u64,
+    acc_in: u64,
+    n_in: u64,
+    k_in: u32,
+    kp_in: u32,
+    kr_in: u32,
+    krp_in: u32,
+    o_in: u64,
+    mut out: [i16],
+) fails { Error } {
+    if out.len() != TILE_PIXELS {
+        fail .RlgrDecode
+    }
+    let data_len = data.len()
+    let i = i_in
+    let acc = acc_in
+    let n = n_in
+    let k = k_in
+    let kp = kp_in
+    let kr = kr_in
+    let krp = krp_in
+    let o = o_in
+
+    while ((data_len - i) * 8 + n) > 0 && o < TILE_PIXELS {
+        if n < 32 {
+            let (ni, nacc, nn) = refill_rlgr_val(data, i, acc, n)
+            i = ni
+            acc = nacc
+            n = nn
+        }
         if k != 0 {
             let vk = acc.leading_zeros()
-            if vk < n && vk < left {
+            if vk < n && vk < 63 {
                 let step = vk + 1
-                if step >= 64 { acc = 0 } else { acc <<= step }
+                acc <<= step
                 n -= step
-                left -= step
             } else {
-                vk = run_slow(data, mut i, mut acc, mut n, mut left, 0)
-                if left < 1 {
+                let (rv, ok, ni, nacc, nn) = run_bits_val(data, i, acc, n, 0)
+                i = ni
+                acc = nacc
+                n = nn
+                if !ok {
                     break
                 }
-                if n < 1 {
-                    refill_rlgr(data, mut i, mut acc, mut n)
-                }
-                acc <<= 1
-                n -= 1
-                left -= 1
+                vk = rv
             }
-
-            let run: u64 = 0
-            if vk > 0 {
-                if vk <= 18 {
-                    run = RL_RUN_SUM[(kp & 127).to_u64() * 19 + vk].to_u64()
-                    kp += vk.to_u32() * UP_GR
-                    if kp > KP_MAX {
-                        kp = KP_MAX
-                    }
-                } else {
-                    let extra = vk - 18
-                    if extra > TILE_PIXELS {
-                        extra = TILE_PIXELS
-                    }
-                    run = RL_RUN_SUM[(kp & 127).to_u64() * 19 + 18].to_u64() + (extra << (KP_MAX >> LS_GR))
-                    kp = KP_MAX
-                }
-                k = kp >> LS_GR
-            }
+            let (run, nkp0, nk0) = apply_k_run(vk, kp)
+            kp = nkp0
+            k = nk0
 
             let need = k.to_u64() + 1
-            if left < need {
-                break
-            }
             if n < need {
-                if has8 && i <= lim {
-                    acc |= read_u64_be(data, i) >> n
-                    i += (63 - n) >> 3
-                    n |= 56
-                } else {
-                    refill_rlgr(data, mut i, mut acc, mut n)
+                let (ok, ni, nacc, nn) = ensure_bits_val(data, i, acc, n, need)
+                i = ni
+                acc = nacc
+                n = nn
+                if !ok {
+                    break
                 }
             }
             let ks = (acc >> (64 - need)).to_u32()
             acc <<= need
             n -= need
-            left -= need
             run += (ks >> 1).to_u64()
             let sign = ks & 1
 
             if n < 32 {
-                if has8 && i <= lim {
-                    acc |= read_u64_be(data, i) >> n
-                    i += (63 - n) >> 3
-                    n |= 56
-                } else {
-                    refill_rlgr(data, mut i, mut acc, mut n)
-                }
+                let (ni, nacc, nn) = refill_rlgr_val(data, i, acc, n)
+                i = ni
+                acc = nacc
+                n = nn
             }
             let gvk = (~acc).leading_zeros()
-            if gvk < n && gvk < left {
+            if gvk < n && gvk < 63 {
                 let step = gvk + 1
-                if step >= 64 { acc = 0 } else { acc <<= step }
+                acc <<= step
                 n -= step
-                left -= step
             } else {
-                gvk = run_slow(data, mut i, mut acc, mut n, mut left, 1)
-                if left < 1 {
+                let (rv, ok, ni, nacc, nn) = run_bits_val(data, i, acc, n, 1)
+                i = ni
+                acc = nacc
+                n = nn
+                if !ok {
                     break
                 }
-                if n < 1 {
-                    refill_rlgr(data, mut i, mut acc, mut n)
-                }
-                acc <<= 1
-                n -= 1
-                left -= 1
+                gvk = rv
             }
             let rem: u32 = 0
             if kr > 0 {
                 let kr_u = kr.to_u64()
-                if left < kr_u {
-                    break
-                }
                 if n < kr_u {
-                    if has8 && i <= lim {
-                        acc |= read_u64_be(data, i) >> n
-                        i += (63 - n) >> 3
-                        n |= 56
-                    } else {
-                        refill_rlgr(data, mut i, mut acc, mut n)
+                    let (ok, ni, nacc, nn) = ensure_bits_val(data, i, acc, n, kr_u)
+                    i = ni
+                    acc = nacc
+                    n = nn
+                    if !ok {
+                        break
                     }
                 }
                 rem = (acc >> (64 - kr_u)).to_u32()
                 acc <<= kr_u
                 n -= kr_u
-                left -= kr_u
             }
             if gvk > 0xFFFF {
                 gvk = 0xFFFF
             }
             let code = (gvk.to_u32() << kr) | rem
-            if gvk < 16 {
-                krp = KRP_NEXT[((krp & 127).to_u64() << 4) | gvk].to_u32()
-            } else {
-                krp += gvk.to_u32()
-                if krp > KP_MAX {
-                    krp = KP_MAX
-                }
-            }
-            kr = krp >> LS_GR
-
+            let (nkrp, nkr) = update_krp(krp, gvk)
+            krp = nkrp
+            kr = nkr
             if kp > DN_GR {
                 kp -= DN_GR
             } else {
@@ -825,41 +1143,214 @@ priv fn rlgr3_decode(data: [u8], mut out: [i16]) fails { Error } {
             } else {
                 o = TILE_PIXELS
             }
-            continue
+        } else {
+            let (ok, ni, nacc, nn, nkrp, nkr, nkp, nk, no) =
+                rlgr3_k0_slow_sym(data, i, acc, n, krp, kr, kp, o, mut out)?
+            i = ni
+            acc = nacc
+            n = nn
+            krp = nkrp
+            kr = nkr
+            kp = nkp
+            k = nk
+            o = no
+            if !ok {
+                break
+            }
         }
+    }
+}
 
-        // Fast interior Golomb-Rice loop (k == 0, >= 8 bytes remaining), RLGR3:
-        // two values summing to code.
-        if has8 && i <= lim {
+priv fn rlgr3_decode(data: [u8], mut out: [i16]) fails { Error } {
+    if out.len() != TILE_PIXELS {
+        fail .RlgrDecode
+    }
+    let data_len = data.len()
+    let i: u64 = 0
+    let acc: u64 = 0
+    let n: u64 = 0
+    let k: u32 = 1
+    let kp: u32 = 1 << LS_GR
+    let kr: u32 = 1
+    let krp: u32 = 1 << LS_GR
+    let o: u64 = 0
+
+    if data_len >= 8 {
+        let lim = data_len - 8
+        while i <= lim && o < TILE_PIXELS {
+            while k != 0 && i <= lim && o < TILE_PIXELS {
+                if n < 32 {
+                    acc |= read_u64_be(data, i) >> n
+                    let (ni, nn) = next_i_n(i, n)
+                    i = ni
+                    n = nn
+                }
+
+                let vk = acc.leading_zeros()
+                if vk < n && vk < 63 {
+                    let step = vk + 1
+                    acc <<= step
+                    n -= step
+                } else {
+                    let (rv, ok, ni, nacc, nn) = run_bits_val(data, i, acc, n, 0)
+                    i = ni
+                    acc = nacc
+                    n = nn
+                    if !ok {
+                        return
+                    }
+                    vk = rv
+                }
+
+                let (run, nkp0, nk0) = apply_k_run(vk, kp)
+                kp = nkp0
+                k = nk0
+
+                let need = k.to_u64() + 1
+                if n < need {
+                    if i <= lim {
+                        acc |= read_u64_be(data, i) >> n
+                        let (ni, nn) = next_i_n(i, n)
+                        i = ni
+                        n = nn
+                    } else {
+                        let (ok, ni, nacc, nn) = ensure_bits_val(data, i, acc, n, need)
+                        i = ni
+                        acc = nacc
+                        n = nn
+                        if !ok {
+                            return
+                        }
+                    }
+                }
+                let ks = (acc >> (64 - need)).to_u32()
+                acc <<= need
+                n -= need
+                run += (ks >> 1).to_u64()
+                let sign = ks & 1
+
+                let (ok_gvk, ni_g, nacc_g, nn_g, gvk_v, rem_v) = if n >= 32 {
+                    let g0 = (~acc).leading_zeros()
+                    let kr_u = (kr & 15).to_u64()
+                    let tot = g0 + 1 + kr_u
+                    if tot <= n && g0 < 63 {
+                        let a_mid = acc << (g0 + 1)
+                        let r0 = ((a_mid >> (63 - kr_u)) >> 1).to_u32()
+                        acc <<= tot
+                        n -= tot
+                        (true, i, acc, n, g0, r0)
+                    } else {
+                        (false, i, acc, n, 0u64, 0u32)
+                    }
+                } else {
+                    (false, i, acc, n, 0u64, 0u32)
+                }
+                let gvk = gvk_v
+                let rem = rem_v
+                if !ok_gvk {
+                    if n < 32 {
+                        if i <= lim {
+                            acc |= read_u64_be(data, i) >> n
+                            let (ni, nn) = next_i_n(i, n)
+                            i = ni
+                            n = nn
+                        } else {
+                            let (ni, nacc, nn) = refill_rlgr_val(data, i, acc, n)
+                            i = ni
+                            acc = nacc
+                            n = nn
+                        }
+                    }
+                    gvk = (~acc).leading_zeros()
+                    if gvk < n && gvk < 63 {
+                        let step = gvk + 1
+                        acc <<= step
+                        n -= step
+                    } else {
+                        let (rv, ok, ni, nacc, nn) = run_bits_val(data, i, acc, n, 1)
+                        i = ni
+                        acc = nacc
+                        n = nn
+                        if !ok {
+                            return
+                        }
+                        gvk = rv
+                    }
+                    if kr > 0 {
+                        let kr_u = kr.to_u64()
+                        if n < kr_u {
+                            if i <= lim {
+                                acc |= read_u64_be(data, i) >> n
+                                let (ni, nn) = next_i_n(i, n)
+                                i = ni
+                                n = nn
+                            } else {
+                                let (ok, ni, nacc, nn) = ensure_bits_val(data, i, acc, n, kr_u)
+                                i = ni
+                                acc = nacc
+                                n = nn
+                                if !ok {
+                                    return
+                                }
+                            }
+                        }
+                        rem = (acc >> (64 - kr_u)).to_u32()
+                        acc <<= kr_u
+                        n -= kr_u
+                    }
+                } else {
+                    i = ni_g
+                    acc = nacc_g
+                    n = nn_g
+                }
+                if gvk > 0xFFFF {
+                    gvk = 0xFFFF
+                }
+                let code = (gvk.to_u32() << kr) | rem
+                let (nkrp, nkr) = update_krp(krp, gvk)
+                krp = nkrp
+                kr = nkr
+
+                if kp > DN_GR {
+                    kp -= DN_GR
+                } else {
+                    kp = 0
+                }
+                k = kp >> LS_GR
+                if code >= 0x7FFF {
+                    fail .RlgrDecode
+                }
+                let mag: i16 = (code + 1).to_i16()
+                if sign != 0 {
+                    mag = 0i16.wrapping_sub(mag)
+                }
+                if run < TILE_PIXELS - o {
+                    o += run
+                    out[o] = mag
+                    o += 1
+                } else {
+                    o = TILE_PIXELS
+                }
+            }
+            if o >= TILE_PIXELS - 1 || i > lim {
+                break
+            }
+
+            // Fast interior Golomb-Rice loop (k == 0, >= 8 bytes remaining), RLGR3:
+            // two values summing to code.
             while i <= lim && o < TILE_PIXELS - 1 {
                 if n < 40 {
                     acc |= read_u64_be(data, i) >> n
-                    i += (63 - n) >> 3
-                    n |= 56
+                    let (ni, nn) = next_i_n(i, n)
+                    i = ni
+                    n = nn
                 }
-                let gvk = (~acc).leading_zeros()
                 let kr_u = (kr & 15).to_u64()
-                let tot = gvk + 1 + kr_u
-                if tot > n {
-                    break
-                }
-                let acc2 = acc << ((gvk + 1) & 63)
-                let rem = ((acc2 >> (63 - kr_u)) >> 1).to_u32()
-                acc2 <<= kr_u
-                let n2 = n - tot
-                let code = (gvk.to_u32() << kr_u.to_u32()) | rem
-
-                if code == 0 {
-                    acc = acc2
-                    n = n2
-                    if gvk < 16 {
-                        krp = KRP_NEXT[((krp & 127).to_u64() << 4) | gvk].to_u32()
-                    } else {
-                        krp += gvk.to_u32()
-                        if krp > KP_MAX {
-                            krp = KP_MAX
-                        }
-                    }
+                if (acc >> (63 - kr_u)) == 0 {
+                    let tot0 = 1 + kr_u
+                    acc <<= tot0
+                    n -= tot0
+                    krp = if krp >= 2 { krp - 2 } else { 0 }
                     kr = krp >> LS_GR
                     kp += 2 * UQ_GR
                     k = kp >> LS_GR
@@ -869,14 +1360,24 @@ priv fn rlgr3_decode(data: [u8], mut out: [i16]) fails { Error } {
                     }
                     continue
                 }
-
-                let nb = bit_len_u32(code)
-                if nb > n2 {
+                let gvk = (~acc).leading_zeros()
+                let tot = gvk + 1 + kr_u
+                if tot > n {
                     break
                 }
-                let v1 = (acc2 >> (64 - nb)).to_u32()
-                acc = acc2 << nb
-                n = n2 - nb
+                let a_mid = acc << ((gvk + 1) & 63)
+                let rem = ((a_mid >> (63 - kr_u)) >> 1).to_u32()
+                let code = (gvk.to_u32() << kr_u.to_u32()) | rem
+
+                let nb = (32u32 - code.leading_zeros()).to_u64()
+                let tot2 = tot + nb
+                if tot2 > n {
+                    break
+                }
+                let after_tot = acc << tot
+                let v1 = (after_tot >> (64 - nb)).to_u32()
+                acc <<= tot2
+                n -= tot2
                 if v1 > code {
                     fail .RlgrDecode
                 }
@@ -884,15 +1385,9 @@ priv fn rlgr3_decode(data: [u8], mut out: [i16]) fails { Error } {
                 if v1 >= 0xFFFF || v2 >= 0xFFFF {
                     fail .RlgrDecode
                 }
-                if gvk < 16 {
-                    krp = KRP_NEXT[((krp & 127).to_u64() << 4) | gvk].to_u32()
-                } else {
-                    krp += gvk.to_u32()
-                    if krp > KP_MAX {
-                        krp = KP_MAX
-                    }
-                }
-                kr = krp >> LS_GR
+                let (nkrp, nkr) = update_krp(krp, gvk)
+                krp = nkrp
+                kr = nkr
 
                 if v1 != 0 && v2 != 0 {
                     if kp > 2 * DQ_GR {
@@ -905,98 +1400,30 @@ priv fn rlgr3_decode(data: [u8], mut out: [i16]) fails { Error } {
                 out[o + 1] = unmap_sign_i16(v2)
                 o += 2
             }
+            if o >= TILE_PIXELS - 1 || i > lim {
+                break
+            }
+            if k != 0 {
+                continue
+            }
+            // Slow single k == 0 pair when unary + v1 exceeds n buffered bits.
+            let (ok, ni, nacc, nn, nkrp, nkr, nkp, nk, no) =
+                rlgr3_k0_slow_sym(data, i, acc, n, krp, kr, kp, o, mut out)?
+            i = ni
+            acc = nacc
+            n = nn
+            krp = nkrp
+            kr = nkr
+            kp = nkp
+            k = nk
+            o = no
+            if !ok {
+                return
+            }
         }
-        left = (data_len - i) * 8 + n
-        if k != 0 || left == 0 || o >= TILE_PIXELS {
-            continue
-        }
+    }
 
-        // Tail / long-unary Golomb-Rice mode (k == 0), RLGR3: two values summing to code.
-        if n < 32 {
-            refill_rlgr(data, mut i, mut acc, mut n)
-        }
-        let gvk = (~acc).leading_zeros()
-        if gvk < n && gvk < left {
-            let step = gvk + 1
-            if step >= 64 { acc = 0 } else { acc <<= step }
-            n -= step
-            left -= step
-        } else {
-            gvk = run_slow(data, mut i, mut acc, mut n, mut left, 1)
-            if left < 1 {
-                break
-            }
-            if n < 1 {
-                refill_rlgr(data, mut i, mut acc, mut n)
-            }
-            acc <<= 1
-            n -= 1
-            left -= 1
-        }
-        let rem: u32 = 0
-        if kr > 0 {
-            let kr_u = kr.to_u64()
-            if left < kr_u {
-                break
-            }
-            if n < kr_u {
-                refill_rlgr(data, mut i, mut acc, mut n)
-            }
-            rem = (acc >> (64 - kr_u)).to_u32()
-            acc <<= kr_u
-            n -= kr_u
-            left -= kr_u
-        }
-        if gvk > 0xFFFF {
-            gvk = 0xFFFF
-        }
-        let code = (gvk.to_u32() << kr) | rem
-        if gvk < 16 {
-            krp = KRP_NEXT[((krp & 127).to_u64() << 4) | gvk].to_u32()
-        } else {
-            krp += gvk.to_u32()
-            if krp > KP_MAX {
-                krp = KP_MAX
-            }
-        }
-        kr = krp >> LS_GR
-
-        let v1: u32 = 0
-        if code != 0 {
-            let nb = bit_len_u32(code)
-            if left < nb {
-                break
-            }
-            if n < nb {
-                refill_rlgr(data, mut i, mut acc, mut n)
-            }
-            v1 = (acc >> (64 - nb)).to_u32()
-            acc <<= nb
-            n -= nb
-            left -= nb
-            if v1 > code {
-                fail .RlgrDecode
-            }
-        }
-        let v2 = code - v1
-        if v1 != 0 && v2 != 0 {
-            if kp > 2 * DQ_GR {
-                kp -= 2 * DQ_GR
-            } else {
-                kp = 0
-            }
-        } else if v1 == 0 && v2 == 0 {
-            kp += 2 * UQ_GR
-        }
-        k = kp >> LS_GR
-        if v1 >= 0xFFFF || v2 >= 0xFFFF {
-            fail .RlgrDecode
-        }
-        out[o] = unmap_sign_i16(v1)
-        o += 1
-        if o < TILE_PIXELS {
-            out[o] = unmap_sign_i16(v2)
-            o += 1
-        }
+    if o < TILE_PIXELS && ((data_len - i) * 8 + n) > 0 {
+        rlgr3_tail(data, i, acc, n, k, kp, kr, krp, o, mut out)?
     }
 }

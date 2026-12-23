@@ -170,9 +170,7 @@ pub fn CorrelationInfo.set_correlation_id(mut ci: CorrelationInfo, correlation_i
             fail Error.InvalidCorrelationId
         }
     }
-    for i in 0..16 {
-        ci.correlation_id[i] = correlation_id[i]
-    }
+    let _ = std.slice.copy_bytes(mut ci.correlation_id, correlation_id)
 }
 
 pub fn CorrelationInfo.id(ci: CorrelationInfo) -> [u8; 16] {
@@ -184,9 +182,7 @@ pub fn CorrelationInfo.serialize_into(ci: CorrelationInfo, mut out: std.bytes.By
     out.push_byte(0x00) // flags
     out.push_u16_le(36)
     out.push_bytes(ci.correlation_id)
-    for _ in 0..16 {
-        out.push_byte(0)
-    }
+    out.resize(out.len() + 16, 0)
 }
 
 pub fn CorrelationInfo.serialize(ci: CorrelationInfo) -> Vec<u8> {

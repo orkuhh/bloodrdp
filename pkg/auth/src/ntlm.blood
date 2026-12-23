@@ -71,43 +71,60 @@ priv enum CertHashKind {
     Sha512
 }
 
+priv fn parse_cert_tlv(data: [u8], err_msg: str) -> (u8, u64, u64, u64) fails { Error } {
+    parse_tag_exact(data) catch {
+        _ => fail .InvalidCertificate { msg: err_msg.clone() },
+    }
+}
+
+priv fn parse_cert_tlv_expect(
+    data: [u8],
+    expected_tag: u8,
+    require_full: bool,
+    missing_msg: str,
+    bad_tag_msg: str,
+) -> ([u8], u64) from { data } fails { Error } {
+    let (tag, start, end, step) = parse_cert_tlv(data, missing_msg)?
+    if tag != expected_tag || (require_full && step != data.len()) {
+        fail .InvalidCertificate { msg: bad_tag_msg.clone() }
+    }
+    (data[start..end], step)
+}
+
 priv fn select_pss_hash(params: [u8]) -> CertHashKind fails { Error } {
     if params.len() == 0 {
         // RFC 4055 default hashAlgorithm for RSASSA-PSS is SHA-1, which maps to SHA-256 per RFC 5929.
         return .Sha256
     }
-    let (ptag, p_start, p_end, pstep) = parse_tag_exact(params) catch {
-        _ => fail .InvalidCertificate { msg: "malformed RSASSA-PSS-params" },
-    }
-    if ptag != 0x30 || pstep != params.len() {
-        fail .InvalidCertificate { msg: "RSASSA-PSS-params is not a SEQUENCE" }
-    }
-    let body = params[p_start..p_end]
+    let (body, _) = parse_cert_tlv_expect(
+        params,
+        0x30,
+        true,
+        "malformed RSASSA-PSS-params",
+        "RSASSA-PSS-params is not a SEQUENCE",
+    )?
     if body.len() == 0 {
         return .Sha256
     }
-    let (ftag, f_start, f_end, _) = parse_tag_exact(body) catch {
-        _ => fail .InvalidCertificate { msg: "malformed RSASSA-PSS hashAlgorithm" },
-    }
+    let (ftag, f_start, f_end, _) = parse_cert_tlv(body, "malformed RSASSA-PSS hashAlgorithm")?
     if ftag != 0xA0 {
         // hashAlgorithm [0] omitted -> default SHA-1 -> SHA-256.
         return .Sha256
     }
-    let alg_seq = body[f_start..f_end]
-    let (atag, a_start, a_end, astep) = parse_tag_exact(alg_seq) catch {
-        _ => fail .InvalidCertificate { msg: "malformed RSASSA-PSS hash AlgorithmIdentifier" },
-    }
-    if atag != 0x30 || astep != alg_seq.len() {
-        fail .InvalidCertificate { msg: "RSASSA-PSS hash AlgorithmIdentifier is not a SEQUENCE" }
-    }
-    let alg_body = alg_seq[a_start..a_end]
-    let (otag, o_start, o_end, _) = parse_tag_exact(alg_body) catch {
-        _ => fail .InvalidCertificate { msg: "missing RSASSA-PSS hash OID" },
-    }
-    if otag != 0x06 {
-        fail .InvalidCertificate { msg: "RSASSA-PSS hash algorithm is not an OID" }
-    }
-    let hash_oid = alg_body[o_start..o_end]
+    let (alg_body, _) = parse_cert_tlv_expect(
+        body[f_start..f_end],
+        0x30,
+        true,
+        "malformed RSASSA-PSS hash AlgorithmIdentifier",
+        "RSASSA-PSS hash AlgorithmIdentifier is not a SEQUENCE",
+    )?
+    let (hash_oid, _) = parse_cert_tlv_expect(
+        alg_body,
+        0x06,
+        false,
+        "missing RSASSA-PSS hash OID",
+        "RSASSA-PSS hash algorithm is not an OID",
+    )?
     if std.bytes.eq(hash_oid, OID_HASH_SHA1) || std.bytes.eq(hash_oid, OID_HASH_SHA256) {
         .Sha256
     } else if std.bytes.eq(hash_oid, OID_HASH_SHA384) {
@@ -120,48 +137,56 @@ priv fn select_pss_hash(params: [u8]) -> CertHashKind fails { Error } {
 }
 
 priv fn cert_hash_kind_from_der(leaf_cert_der: [u8]) -> CertHashKind fails { Error } {
-    let (tag, c_start, c_end, step) = parse_tag_exact(leaf_cert_der) catch {
-        _ => fail .InvalidCertificate { msg: "malformed X.509 Certificate TLV" },
-    }
-    if tag != 0x30 || step != leaf_cert_der.len() {
-        fail .InvalidCertificate { msg: "X.509 Certificate is not a DER SEQUENCE" }
-    }
-    let cert_body = leaf_cert_der[c_start..c_end]
+    let (cert_body, _) = parse_cert_tlv_expect(
+        leaf_cert_der,
+        0x30,
+        true,
+        "malformed X.509 Certificate TLV",
+        "X.509 Certificate is not a DER SEQUENCE",
+    )?
 
     // Field 1: tbsCertificate SEQUENCE
-    let (tbs_tag, _, _, tbs_step) = parse_tag_exact(cert_body) catch {
-        _ => fail .InvalidCertificate { msg: "missing tbsCertificate" },
-    }
-    if tbs_tag != 0x30 {
-        fail .InvalidCertificate { msg: "tbsCertificate is not a SEQUENCE" }
-    }
+    let (_, tbs_step) = parse_cert_tlv_expect(
+        cert_body,
+        0x30,
+        false,
+        "missing tbsCertificate",
+        "tbsCertificate is not a SEQUENCE",
+    )?
 
     // Field 2: signatureAlgorithm AlgorithmIdentifier SEQUENCE
     let after_tbs = cert_body[tbs_step..]
-    let (alg_tag, a_start, a_end, alg_step) = parse_tag_exact(after_tbs) catch {
-        _ => fail .InvalidCertificate { msg: "missing signatureAlgorithm" },
-    }
-    if alg_tag != 0x30 {
-        fail .InvalidCertificate { msg: "signatureAlgorithm is not a SEQUENCE" }
-    }
+    let (alg_body, alg_step) = parse_cert_tlv_expect(
+        after_tbs,
+        0x30,
+        false,
+        "missing signatureAlgorithm",
+        "signatureAlgorithm is not a SEQUENCE",
+    )?
 
     // Field 3: signatureValue BIT STRING (must end Certificate SEQUENCE cleanly)
     let after_alg = after_tbs[alg_step..]
-    let (sig_tag, s_start, s_end, sig_step) = parse_tag_exact(after_alg) catch {
-        _ => fail .InvalidCertificate { msg: "missing signatureValue" },
-    }
-    if sig_tag != 0x03 || s_end <= s_start || sig_step != after_alg.len() {
+    let (sig_val, _) = parse_cert_tlv_expect(
+        after_alg,
+        0x03,
+        true,
+        "missing signatureValue",
+        "invalid signatureValue BIT STRING",
+    )?
+    if sig_val.len() == 0 {
         fail .InvalidCertificate { msg: "invalid signatureValue BIT STRING" }
     }
 
-    let alg_body = after_tbs[a_start..a_end]
-    let (oid_tag, o_start, o_end, oid_step) = parse_tag_exact(alg_body) catch {
-        _ => fail .InvalidCertificate { msg: "missing signatureAlgorithm OID" },
-    }
-    if oid_tag != 0x06 || o_end <= o_start {
+    let (oid, oid_step) = parse_cert_tlv_expect(
+        alg_body,
+        0x06,
+        false,
+        "missing signatureAlgorithm OID",
+        "signatureAlgorithm is not an OID",
+    )?
+    if oid.len() == 0 {
         fail .InvalidCertificate { msg: "signatureAlgorithm is not an OID" }
     }
-    let oid = alg_body[o_start..o_end]
 
     if std.bytes.eq(oid, OID_MD2_WITH_RSA)
         || std.bytes.eq(oid, OID_MD5_WITH_RSA)
@@ -206,9 +231,7 @@ pub fn compute_tls_server_end_point_cbt(leaf_cert_der: [u8]) -> [u8; 16] fails {
     let app_data_len = (CBT_PREFIX.len() + cert_hash.len()).to_u32()
     // RFC 4121 section 4.1.1.2 gss_channel_bindings_struct with empty initiator/acceptor addresses.
     let cbt_input = std.bytes.Bytes.with_capacity(20 + CBT_PREFIX.len() + cert_hash.len())
-    for _ in 0..16 {
-        cbt_input.push_byte(0)
-    }
+    cbt_input.resize(16, 0)
     cbt_input.push_u32_le(app_data_len)
     cbt_input.push_bytes(CBT_PREFIX)
     cbt_input.push_bytes(cert_hash)
@@ -851,9 +874,7 @@ pub fn NtlmContext.authenticate_message_with_key(
 
     if compute_mic_flag {
         let mic = compute_mic(ctx, exported_session_key, auth_msg)
-        for i in 0..16 {
-            auth_msg[72 + i] = mic[i]
-        }
+        let _ = std.slice.copy_bytes(mut auth_msg.items.slice_mut(72, 88), mic)
         std.mem.volatile_zero(mut mic)
     }
 

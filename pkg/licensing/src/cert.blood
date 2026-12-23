@@ -35,20 +35,17 @@ priv fn span_slice(src: [u8], sp: std.bytes.Span) -> [u8] from { src } {
 }
 
 priv fn read_u16_le_checked(data: [u8], pos: u64) -> u16 fails { Error } {
-    if pos + 2 > data.len() {
+    if pos > data.len() || 2 > data.len() - pos {
         fail .Truncated
     }
-    data[pos].to_u16() | (data[pos + 1].to_u16() << 8)
+    std.bytes.load_u16_le(data, pos)
 }
 
 priv fn read_u32_le_checked(data: [u8], pos: u64) -> u32 fails { Error } {
-    if pos + 4 > data.len() {
+    if pos > data.len() || 4 > data.len() - pos {
         fail .Truncated
     }
-    data[pos].to_u32()
-        | (data[pos + 1].to_u32() << 8)
-        | (data[pos + 2].to_u32() << 16)
-        | (data[pos + 3].to_u32() << 24)
+    std.bytes.load_u32_le(data, pos)
 }
 
 /// Parses an `RSA_PUBLIC_KEY` blob (MS-RDPBCGR 2.2.1.4.3.1.1.1), whose modulus is little-endian.
@@ -191,10 +188,11 @@ priv fn parse_x509_rsa_key(der: [u8]) -> RsaPublicKey fails { Error } {
         exp = (exp << 8) | b.to_u64()
     }
     let n_bytes = span_slice(key_der, n_span)
-    let modulus_be: Vec<u8> = Vec.with_capacity<u8>(n_bytes.len())
-    for b in n_bytes {
-        modulus_be.push(b)
+    let modulus_buf = std.bytes.Bytes.with_capacity(n_bytes.len())
+    if n_bytes.len() > 0 {
+        modulus_buf.push_bytes(n_bytes)
     }
+    let modulus_be = std.bytes.Bytes.into_vec(move modulus_buf)
     let key = RsaPublicKey { modulus_be, exponent: exp }
     validate_rsa_key(key)?
     key

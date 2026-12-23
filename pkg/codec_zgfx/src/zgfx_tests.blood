@@ -477,6 +477,24 @@ test "unencoded distance 0 run decodes raw aligned bytes" {
     let z = Decompressor.new()
     let got = z.decompress(msg)?
     assert got.view_of().eq(b"hi")
+
+    // Distance-0 chunk followed by invalid token (0x80 -> TOK_TABLE[0] == 0) rolls back pre-sized `out`.
+    let bad_after_raw: [u8; 10] = [SEGMENTED_SINGLE, 0x24, 0x88, 0x00, 0x01, 0x00, 'h', 'i', 0x80, 0]
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_bytes(b"pre")
+    assert (try z.decompress_into(bad_after_raw, mut out)) is .Err(.Corrupt)
+    assert out.view_of().eq(b"pre")
+
+    // Distance-1 RLE wrapping across HISTORY_SIZE boundary matches reference behavior.
+    let z_rle = Decompressor.new()
+    let r_rle = ref_new()
+    z_rle.pos = HISTORY_SIZE - 2
+    r_rle.pos = HISTORY_SIZE - 2
+    let rle_seg = encode_segment_test([0x41u8; 48])
+    let rle_msg = std.bytes.Bytes.with_capacity(1 + rle_seg.len())
+    rle_msg.push_byte(SEGMENTED_SINGLE)
+    rle_msg.push_bytes(rle_seg)
+    assert z_rle.decompress(rle_msg)?.view_of().eq(ref_decompress(mut r_rle, rle_msg)?.view_of())
 }
 
 test "corrupt, truncated, and oversized inputs never trap" {

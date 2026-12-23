@@ -302,6 +302,7 @@ pub fn parse_soft_sync_request(data: [u8]) -> SoftSyncRequestPdu fails { Error }
         if count > entries.len() / 6 {
             fail .InvalidSoftSync
         }
+        channels = Vec.with_capacity(count)
         for i in 0..count {
             let off = i * 6
             channels.push(SoftSyncChannel {

@@ -107,3 +107,52 @@ test "NSCodec custom stride preserves padding bytes" {
         }
     }
 }
+
+test "NSCodec SIMD alpha paths match scalar across widths, subsampling, shifts, and flip" {
+    let widths: [u64; 10] = [1, 7, 15, 16, 17, 31, 32, 33, 64, 65]
+    for w in widths {
+        let h: u64 = 3
+        let rw = round_up_to_multiple(w, 8)
+        for sub in [false, true] {
+            let y_stride = if sub { rw } else { w }
+            let c_stride = if sub { rw / 2 } else { w }
+            let ch = if sub { (h + 1) / 2 } else { h }
+            let y_p = std.Vec.zeroed_u8(y_stride * h)
+            let co_p = std.Vec.zeroed_u8(c_stride * ch)
+            let cg_p = std.Vec.zeroed_u8(c_stride * ch)
+            let a_p = std.Vec.zeroed_u8(w * h)
+            for i in 0..y_p.len() { y_p[i] = ((i * 29 + 7) & 0xFF).to_u8() }
+            for i in 0..co_p.len() {
+                co_p[i] = ((i * 43 + 11) & 0xFF).to_u8()
+                cg_p[i] = ((i * 71 + 19) & 0xFF).to_u8()
+            }
+            for i in 0..a_p.len() { a_p[i] = ((i * 17 + 3) & 0xFF).to_u8() }
+            for cl in [1u8, 3u8, 7u8] {
+                let shift = cl - 1
+                let stream = make_nsc_stream(cl, if sub { 1 } else { 0 }, y_p.view_of(), co_p.view_of(), cg_p.view_of(), a_p.view_of())
+                for flip in [false, true] {
+                    let got = std.Vec.zeroed_u8(w * h * 4)
+                    decode_nscodec_into(mut got.slice_mut(0, w * h * 4), w * 4, stream.view_of(), w, h, flip)?
+                    for y in 0..h {
+                        let dst_y = if flip { h - 1 - y } else { y }
+                        for x in 0..w {
+                            let cx = if sub { x >> 1 } else { x }
+                            let cy = if sub { y >> 1 } else { y }
+                            let rgb = ycocg_pixel_scalar(
+                                y_p[y * y_stride + x],
+                                co_p[cy * c_stride + cx],
+                                cg_p[cy * c_stride + cx],
+                                shift,
+                                false,
+                            ) & 0x00FFFFFF
+                            let want_px = rgb | (a_p[y * w + x].to_u32() << 24)
+                            let off = (dst_y * w + x) * 4
+                            let got_px = read_u32_le_slice(got.view_of(), off)
+                            assert got_px == want_px
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
