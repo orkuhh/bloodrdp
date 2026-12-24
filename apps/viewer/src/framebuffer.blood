@@ -133,6 +133,13 @@ pub fn Framebuffer.resize(mut fb: Framebuffer, width: u64, height: u64) {
     let need = width * height * 4
     std.Vec.resize_u8(mut fb.rgba, need, 0)
     fill_u32_rgba(mut fb.rgba.slice_mut(0, need), DARK_RGBA_PX)
+    fb.surfaces.clear()
+    fb.output_surface_id = .None
+    fb.output_x = 0
+    fb.output_y = 0
+    fb.output_full_dirty = false
+    fb.clear_dec.reset()
+    fb.prog_dec.reset()
     fb.fp_frag_buf.clear()
     fb.fp_frag_active = false
 }
@@ -146,6 +153,13 @@ priv fn reset_dark_framebuffer(mut fb: Framebuffer, width: u64, height: u64) {
     }
     let n = fb.rgba.len()
     fill_u32_rgba(mut fb.rgba.slice_mut(0, n), DARK_RGBA_PX)
+    fb.surfaces.clear()
+    fb.output_surface_id = .None
+    fb.output_x = 0
+    fb.output_y = 0
+    fb.output_full_dirty = false
+    fb.clear_dec.reset()
+    fb.prog_dec.reset()
     fb.fp_frag_buf.clear()
     fb.fp_frag_active = false
 }
@@ -893,28 +907,32 @@ priv fn apply_egfx_w2s2(mut fb: Framebuffer, payload: [u8]) -> bool needs { std.
         mut fb.surfaces[idx].rgba.slice_mut(0, slen),
         sw * 4,
     )).is_ok()
-    if ok {
-        let urects = fb.prog_dec.updated_rects()
-        if urects.len() > 0 {
-            for ur in urects {
-                let ux = ur.x.to_u64()
-                let uy = ur.y.to_u64()
-                mark_surface_dirty(
-                    mut fb.surfaces[idx],
-                    ux,
-                    uy,
-                    ux + ur.width.to_u64(),
-                    uy + ur.height.to_u64(),
-                )
-            }
-        } else {
-            mark_surface_dirty(mut fb.surfaces[idx], 0, 0, sw, sh)
+    let urects = fb.prog_dec.updated_rects()
+    if urects.len() > 0 {
+        for ur in urects {
+            let ux = ur.x.to_u64()
+            let uy = ur.y.to_u64()
+            mark_surface_dirty(
+                mut fb.surfaces[idx],
+                ux,
+                uy,
+                ux + ur.width.to_u64(),
+                uy + ur.height.to_u64(),
+            )
         }
         fb.last_codec = "EGFX/Prog"
-    } else {
-        std.Log.debug("egfx w2s2: progressive decode failed for surface ${hdr.surface_id}")
+        if !ok {
+            std.Log.debug("egfx w2s2: progressive decode partially failed for surface ${hdr.surface_id}")
+        }
+        return true
     }
-    ok
+    if ok {
+        mark_surface_dirty(mut fb.surfaces[idx], 0, 0, sw, sh)
+        fb.last_codec = "EGFX/Prog"
+        return true
+    }
+    std.Log.debug("egfx w2s2: progressive decode failed for surface ${hdr.surface_id}")
+    false
 }
 
 /// Applies an MS-RDPEGFX PDU batch to `fb`. Returns `(pixels_changed, end_frame_ids)`
@@ -962,16 +980,23 @@ pub fn Framebuffer.apply_graphics_pdus(mut fb: Framebuffer, pdus: [u8]) -> (bool
                         dirty_bottom: sh,
                     }
                     if find_surface_idx(fb.surfaces.view_of(), cs.surface_id) is .Some(idx) {
+                        let old_w = fb.surfaces[idx].width
+                        let old_h = fb.surfaces[idx].height
                         fb.surfaces[idx] = move sbuf
                         if fb.output_surface_id is .Some(oid) && oid == cs.surface_id {
+                            if old_w > sw || old_h > sh {
+                                let n = fb.rgba.len()
+                                fill_u32_rgba(mut fb.rgba.slice_mut(0, n), DARK_RGBA_PX)
+                            }
                             fb.output_full_dirty = true
                         }
+                        let _ = (try fb.prog_dec.create_surface(cs.surface_id, sw, sh)).is_ok()
                     } else if fb.surfaces.len() < MAX_EGFX_SURFACES {
                         fb.surfaces.push(move sbuf)
+                        let _ = (try fb.prog_dec.create_surface(cs.surface_id, sw, sh)).is_ok()
                     } else {
                         std.Log.debug("egfx: dropping surface ${cs.surface_id}; limit $MAX_EGFX_SURFACES reached")
                     }
-                    let _ = (try fb.prog_dec.create_surface(cs.surface_id, sw, sh)).is_ok()
                 }
             }
         } else if hdr.cmd_id == rdpegfx.CMD_DELETE_SURFACE {

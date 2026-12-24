@@ -3,4 +3,8 @@ Package {
     caps: []
     deps: [Dep { name: "wire" }]
     test_deps: [Dep { name: "verify", source: .Blood }]
+    batches: [
+        Batch { name: "codec", include: ["pkg/codec/src/*.blood"], exclude: ["pkg/codec/src/*_tests.blood", "pkg/codec/src/*_bench.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/codec/src/*_tests.blood", "pkg/codec/src/*_bench.blood"] }
+    ]
 }

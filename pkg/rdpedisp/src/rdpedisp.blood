@@ -52,7 +52,7 @@ pub fn parse_caps(data: [u8]) -> CapsPdu fails { DispError } {
         fail .UnexpectedPduType { expected: PDU_TYPE_CAPS, got: pdu_type }
     }
     let length = std.bytes.load_u32_le(data, 4)
-    if length < 20 {
+    if length < 20 || length.to_u64() > data.len() {
         fail .InvalidLength { length }
     }
     let max_num_monitors = std.bytes.load_u32_le(data, 8)

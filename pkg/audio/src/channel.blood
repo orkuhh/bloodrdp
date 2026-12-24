@@ -484,8 +484,12 @@ pub fn Channel.handle_channel_data(
             pcm.push_bytes(complete.view_of()[4..complete.len()])
         }
         let event = build_wave_event(mut c, pcm.view_of(), w.format_no, w.timestamp, w.block_no)
-        let confirm = build_wave_confirm_pdu(w.timestamp, w.block_no)
-        return Step { event, outgoing: [confirm] }
+        let outgoing: Vec<Vec<u8>> = if event is .Ignored {
+            []
+        } else {
+            [build_wave_confirm_pdu(w.timestamp, w.block_no)]
+        }
+        return Step { event, outgoing }
     }
     if complete.len() < 4 {
         return Step { event: .Ignored, outgoing: [] }
@@ -519,8 +523,12 @@ pub fn Channel.handle_channel_data(
     } else if mt == MSG_WAVE2 {
         let (wh2, raw) = parse_wave2_header(body)?
         let event = build_wave_event(mut c, raw, wh2.format_no, wh2.timestamp, wh2.block_no)
-        let confirm = build_wave_confirm_pdu(wh2.timestamp, wh2.block_no)
-        Step { event, outgoing: [confirm] }
+        let outgoing: Vec<Vec<u8>> = if event is .Ignored {
+            []
+        } else {
+            [build_wave_confirm_pdu(wh2.timestamp, wh2.block_no)]
+        }
+        Step { event, outgoing }
     } else if mt == MSG_CLOSE {
         Step { event: .Close, outgoing: [] }
     } else {

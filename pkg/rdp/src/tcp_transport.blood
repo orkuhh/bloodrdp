@@ -10,7 +10,7 @@ priv struct TcpState {
 /// Ownership and concurrency invariant: because `std.os.Fd` is a linear descriptor that cannot be
 /// duplicated out of `TcpState`, `Shared.with_mutex(conn.state)` is held across `recv_upto`,
 /// `send_all`, `register_poll`, `deregister_poll`, and `close`. Callers using `TcpConn.share()`
-/// (such as a `Poll` loop paired with `wire.Transport.Tcp`) must keep `recv_upto`/`send_all`/
+/// (such as a `Poll` loop paired with `TcpTransport`) must keep `recv_upto`/`send_all`/
 /// `deregister_poll`/`close` on a single owner thread (or only invoke `recv_upto` after readiness
 /// is signaled) so `close`/`deregister_poll` never block behind a sleeping `recv_upto`.
 pub struct TcpConn {
@@ -131,7 +131,7 @@ pub fn TcpConn.connect(addr: str, timeout_ms: u64) -> TcpConn
 }
 
 /// Shares a reference to the underlying TCP socket handle (for single-thread event-loop
-/// polling alongside `wire.Transport.Tcp`). Callers must pair every `share` with `release`
+/// polling alongside `TcpTransport`). Callers must pair every `share` with `release`
 /// and must not call `close`/`deregister_poll`/`send_all` concurrently with a blocking `recv_upto`.
 pub fn TcpConn.share(conn: TcpConn) -> TcpConn {
     TcpConn { state: conn.state.share() }
@@ -192,7 +192,7 @@ pub fn TcpConn.release(move conn: TcpConn) needs { std.sys.Net } {
 /// Single-owner invariant: `recv_upto`, `send_all`, and `close` serialize on `conn.state`
 /// because `std.os.Fd` is linear; pair with `std.sys.Poll` on the same owner thread so
 /// shutdown `deregister_poll`/`close`/`release` execute deterministically without deadlock.
-pub layer wire.Transport.Tcp(move conn: TcpConn): wire.Transport needs { std.sys.Net } {
+pub layer TcpTransport(move conn: TcpConn): wire.Transport needs { std.sys.Net } {
     defer TcpConn.release(move conn)
 
     fn recv_upto(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { wire.TransportError } {

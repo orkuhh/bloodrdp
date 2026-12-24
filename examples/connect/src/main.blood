@@ -194,11 +194,11 @@ pub fn main() -> u8 {
         }
 
         let res: Result<(), rdp.Error> = if insecure {
-            provide { wire.Transport.Tcp(move conn), wire.CertVerifier.AllowAll, StderrLog } {
+            provide { rdp.TcpTransport(move conn), wire.CertVerifier.AllowAll, StderrLog } {
                 try run_session(move config, max_events)
             }
         } else {
-            provide { wire.Transport.Tcp(move conn), wire.CertVerifier.RejectAll, StderrLog } {
+            provide { rdp.TcpTransport(move conn), wire.CertVerifier.RejectAll, StderrLog } {
                 try run_session(move config, max_events)
             }
         }

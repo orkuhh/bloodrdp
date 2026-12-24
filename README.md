@@ -9,7 +9,7 @@
 </div>
 
 > [!WARNING]
-> **BloodRDP is early pre-alpha and built on [Blood](https://github.com/anomalyco/blood) `v0.0.19`, with no backward compatibility before 1.0.**
+> **BloodRDP is early pre-alpha and built on [Blood](https://github.com/anomalyco/blood) `v0.0.22`, with no backward compatibility before 1.0.**
 > The cryptography, NTLMv2/CredSSP, and TLS implementations are unaudited. **Do not use them in production.**
 
 BloodRDP is a Remote Desktop Protocol client library written in Blood. It implements the full RDP stack from TPKT, TLS/NLA, and MCS through RemoteFX, ClearCodec, and EGFX across 22 native packages with no C or assembly dependencies.
@@ -23,7 +23,7 @@ BloodRDP is a Remote Desktop Protocol client library written in Blood. It implem
 
 ## Get started
 
-Install [Blood](https://github.com/anomalyco/blood) `v0.0.19`, then clone and test BloodRDP:
+Install [Blood](https://github.com/anomalyco/blood) `v0.0.22`, then clone and test BloodRDP:
 
 ```sh
 git clone https://github.com/orkuhh/bloodrdp && cd bloodrdp
@@ -41,9 +41,9 @@ Or connect directly from the terminal (or capture a headless frame to PPM):
 
 | Platform | Needs |
 |---|---|
-| macOS 15+ on Apple Silicon | Blood `v0.0.19`, Xcode Command Line Tools |
-| Linux x86-64 | Blood `v0.0.19`, glibc 2.27+, Clang 16+ |
-| Linux arm64 | Blood `v0.0.19`, glibc 2.27+, Clang 16+ |
+| macOS 15+ on Apple Silicon | Blood `v0.0.22`, Xcode Command Line Tools |
+| Linux x86-64 | Blood `v0.0.22`, glibc 2.27+, Clang 16+ |
+| Linux arm64 | Blood `v0.0.22`, glibc 2.27+, Clang 16+ |
 | Windows 10/11 x86-64 | Experimental (see [Blood](https://github.com/anomalyco/blood)) |
 
 To build for older CPUs, set `BLOOD_CPU=generic`.
@@ -63,7 +63,7 @@ let config = rdp.ClientConfig.new("127.0.0.1:3389", "alice", "secret", 1280, 720
 
 let conn = rdp.TcpConn.connect("127.0.0.1:3389", 10_000)?
 
-provide { wire.Transport.Tcp(move conn), wire.CertVerifier.RejectAll, std.Log.Null } {
+provide { rdp.TcpTransport(move conn), wire.CertVerifier.RejectAll, std.Log.Null } {
     let client = rdp.Client.new(move config)
     defer rdp.Client.close(move client)
 

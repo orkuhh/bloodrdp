@@ -271,6 +271,7 @@ test "dynamic channel lifecycle, zero ID rejection, and collision eviction" {
         c.handle_drdynvc(make_drdynvc_create(5, rdpedisp.CHANNEL_NAME))?
         assert c.display_control.disp_channel_id == 5
         assert (try c.send_dynamic_channel("custom::a", [1])).is_err()
+        assert c.drain_events()[0] == Event.DynamicChannelClosed { name: "custom::a", channel_id: 5 }
 
         let caps = std.bytes.Bytes.with_capacity(20)
         caps.push_u32_le(rdpedisp.PDU_TYPE_CAPS)
@@ -295,7 +296,10 @@ test "dynamic channel lifecycle, zero ID rejection, and collision eviction" {
         c.handle_drdynvc(make_drdynvc_create(5, "custom::b"))?
         assert c.graphics_channel_id() == 0
         assert !c.display_control.gfx_active
-        assert c.drain_events()[0] == Event.DynamicChannelOpened { name: "custom::b", channel_id: 5 }
+        let evs_evict = c.drain_events()
+        assert evs_evict.len() == 2
+        assert evs_evict[0] == Event.GraphicsClosed
+        assert evs_evict[1] == Event.DynamicChannelOpened { name: "custom::b", channel_id: 5 }
 
         c.handle_drdynvc(make_drdynvc_data(5, b"to-b"))?
         assert c.drain_events()[0] == Event.DynamicChannelData { name: "custom::b", channel_id: 5, data: b"to-b" }

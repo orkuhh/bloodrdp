@@ -1129,13 +1129,6 @@ pub fn Decoder.decompress_into(
                 }
             }
         } else {
-            let cur_cap = d.glyph_cache[g_idx].rgba.len() / 4
-            if n > cur_cap {
-                std.Vec.resize_u8(mut d.glyph_cache[g_idx].rgba, n * 4, 0)
-                d.glyph_cache[g_idx].count = n
-            } else if n > d.glyph_cache[g_idx].count {
-                d.glyph_cache[g_idx].count = n
-            }
             store_glyph = true
             store_glyph_idx = g_idx
         }
@@ -1177,6 +1170,9 @@ pub fn Decoder.decompress_into(
 
     if store_glyph {
         let total_bytes = height * row_bytes
+        if d.glyph_cache[store_glyph_idx].rgba.len() < total_bytes {
+            std.Vec.resize_u8(mut d.glyph_cache[store_glyph_idx].rgba, total_bytes, 0)
+        }
         let g_buf = d.glyph_cache[store_glyph_idx].rgba.slice_mut(0, total_bytes)
         if dst_stride == row_bytes {
             copy_row_force_opaque(mut g_buf, dst, total_bytes)
@@ -1187,6 +1183,7 @@ pub fn Decoder.decompress_into(
                 copy_row_force_opaque(mut g_buf[g_off..g_off + row_bytes], dst[d_off..d_off + row_bytes], row_bytes)
             }
         }
+        d.glyph_cache[store_glyph_idx].count = width * height
         d.glyph_cache[store_glyph_idx].cached = true
     }
 }

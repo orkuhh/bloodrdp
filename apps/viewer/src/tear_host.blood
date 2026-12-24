@@ -1,0 +1,931 @@
+namespace viewer
+
+// Minimal Tear v4 JSON-lines host covering apps/viewer:
+// Framebuffer (EGFX + Fast-Path), keymap/viewport/input coalescing, SharedScreen, CLI, and headless UI.
+
+priv fn vtear_escape_json(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2, .Lower)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn vtear_ok(id: u64, result_json: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"v\":4,\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"ok\":true")
+    if result_json is .Some(rj) {
+        out.push_str(",\"result\":")
+        out.push_str(rj)
+    }
+    out.push_str(",\"idle\":true,\"out\":[],\"nextTimerNs\":null,\"timers\":{},\"events\":[],\"done\":[],\"decisions\":{\"platform\":{\"decisions\":[]},\"runtime\":{\"decisions\":[]}},\"nodes\":[],\"commands\":[]}\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+priv fn vtear_assert(id: u64, name: str, message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"v\":4,\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"ok\":false,\"error\":{\"kind\":\"assert\",\"message\":")
+    vtear_escape_json(mut out, message)
+    out.push_str(",\"failure\":{\"name\":")
+    vtear_escape_json(mut out, name)
+    out.push_str(",\"message\":")
+    vtear_escape_json(mut out, message)
+    out.push_str("}},\"idle\":true,\"out\":[],\"nextTimerNs\":null,\"timers\":{},\"events\":[],\"done\":[],\"decisions\":{\"platform\":{\"decisions\":[]},\"runtime\":{\"decisions\":[]}},\"nodes\":[],\"commands\":[]}\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+priv fn vtear_defect(id: u64, message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"v\":4,\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"ok\":false,\"error\":{\"kind\":\"defect\",\"message\":")
+    vtear_escape_json(mut out, message)
+    out.push_str("},\"idle\":true,\"out\":[],\"nextTimerNs\":null,\"timers\":{},\"events\":[],\"done\":[],\"decisions\":{\"platform\":{\"decisions\":[]},\"runtime\":{\"decisions\":[]}},\"nodes\":[],\"commands\":[]}\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+priv fn vtear_choice(mut out: std.bytes.Bytes, mut first: bool, op: str, weight: u64) {
+    if !first { out.push_byte(',') }
+    first = false
+    out.push_str("{\"weight\":")
+    out.push_u64(weight)
+    out.push_str(",\"action\":{\"op\":")
+    vtear_escape_json(mut out, op)
+    out.push_str("}}")
+}
+
+priv fn vtear_push_create(mut out: std.bytes.Bytes, sid: u16, w: u16, h: u16) {
+    out.push_u16_le(rdpegfx.CMD_CREATE_SURFACE)
+    out.push_u16_le(0)
+    out.push_u32_le(15)
+    out.push_u16_le(sid)
+    out.push_u16_le(w)
+    out.push_u16_le(h)
+    out.push_byte(rdpegfx.PIXEL_FORMAT_XRGB8888)
+}
+
+priv fn vtear_push_map(mut out: std.bytes.Bytes, sid: u16) {
+    out.push_u16_le(rdpegfx.CMD_MAP_SURFACE_TO_OUTPUT)
+    out.push_u16_le(0)
+    out.push_u32_le(20)
+    out.push_u16_le(sid)
+    out.push_u16_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+}
+
+priv fn vtear_push_delete(mut out: std.bytes.Bytes, sid: u16) {
+    out.push_u16_le(rdpegfx.CMD_DELETE_SURFACE)
+    out.push_u16_le(0)
+    out.push_u32_le(10)
+    out.push_u16_le(sid)
+}
+
+priv fn vtear_push_reset(mut out: std.bytes.Bytes, w: u32, h: u32) {
+    out.push_u16_le(rdpegfx.CMD_RESET_GRAPHICS)
+    out.push_u16_le(0)
+    out.push_u32_le(340)
+    out.push_u32_le(w)
+    out.push_u32_le(h)
+    out.push_u32_le(0)
+    for _ in 0..320 { out.push_byte(0) }
+}
+
+priv fn vtear_push_end_frame(mut out: std.bytes.Bytes, fid: u32) {
+    out.push_u16_le(rdpegfx.CMD_END_FRAME)
+    out.push_u16_le(0)
+    out.push_u32_le(12)
+    out.push_u32_le(fid)
+}
+
+// --- Model V1: viewer.Framebuffer EGFX surface table, resize, and reset invariants ---
+
+priv struct VFbEgfxState {
+    priv fb: Framebuffer
+    priv frame_id: u32
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+priv fn VFbEgfxState.new(bug: Option<str>) -> VFbEgfxState {
+    VFbEgfxState {
+        fb: Framebuffer.new(16, 16),
+        frame_id: 1,
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-vfb-egfx"),
+    }
+}
+
+priv fn vfb_egfx_choices() -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let first = true
+    out.push_str("{\"choices\":[")
+    vtear_choice(mut out, mut first, "create_1", 2)
+    vtear_choice(mut out, mut first, "create_2", 2)
+    vtear_choice(mut out, mut first, "create_65", 1)
+    vtear_choice(mut out, mut first, "map_1", 2)
+    vtear_choice(mut out, mut first, "delete_1", 2)
+    vtear_choice(mut out, mut first, "solid_fill_1", 2)
+    vtear_choice(mut out, mut first, "w2s1_raw_1", 1)
+    vtear_choice(mut out, mut first, "end_frame", 1)
+    vtear_choice(mut out, mut first, "reset_same", 1)
+    vtear_choice(mut out, mut first, "reset_diff", 1)
+    vtear_choice(mut out, mut first, "resize_diff", 2)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn vfb_egfx_act(mut st: VFbEgfxState, op: str) {
+    provide { std.Log.Null } {
+        if op == "create_1" {
+            let b = std.bytes.Bytes.new()
+            vtear_push_create(mut b, 1, 16, 16)
+            let _ = st.fb.apply_graphics_pdus(b.view_of())
+        } else if op == "create_2" {
+            let b = std.bytes.Bytes.new()
+            vtear_push_create(mut b, 2, 16, 16)
+            let _ = st.fb.apply_graphics_pdus(b.view_of())
+        } else if op == "create_65" {
+            let b = std.bytes.Bytes.new()
+            for sid in 1u16..=65u16 {
+                vtear_push_create(mut b, sid, 8, 8)
+            }
+            let _ = st.fb.apply_graphics_pdus(b.view_of())
+        } else if op == "map_1" {
+            let b = std.bytes.Bytes.new()
+            vtear_push_map(mut b, 1)
+            let _ = st.fb.apply_graphics_pdus(b.view_of())
+        } else if op == "delete_1" {
+            let b = std.bytes.Bytes.new()
+            vtear_push_delete(mut b, 1)
+            let _ = st.fb.apply_graphics_pdus(b.view_of())
+            if st.fb.output_surface_id is .Some(1u16) {
+                st.last_fail_name = "viewer-fb-delete-kept-map"
+                st.last_fail_msg = "deleting surface 1 kept output_surface_id=Some(1)"
+            }
+        } else if op == "solid_fill_1" {
+            let fill = rdpegfx.build_solid_fill(
+                1,
+                rdpegfx.Color32 { b: 0x33, g: 0x22, r: 0xEE, xa: 0xFF },
+                [rdpegfx.Rect { left: 0, top: 0, right: 8, bottom: 8 }],
+            )
+            let _ = st.fb.apply_graphics_pdus(fill.view_of())
+        } else if op == "w2s1_raw_1" {
+            let bm = std.Vec.zeroed_u8(2 * 2 * 4)
+            let pdu = rdpegfx.build_wire_to_surface_1(
+                1, rdpegfx.CODEC_UNCOMPRESSED, rdpegfx.PIXEL_FORMAT_XRGB8888,
+                rdpegfx.Rect { left: 0, top: 0, right: 2, bottom: 2 },
+                bm.view_of(),
+            )
+            let _ = st.fb.apply_graphics_pdus(pdu.view_of())
+        } else if op == "end_frame" {
+            let b = std.bytes.Bytes.new()
+            vtear_push_end_frame(mut b, st.frame_id)
+            let (_, acks) = st.fb.apply_graphics_pdus(b.view_of())
+            if acks.len() != 1 || acks[0] != st.frame_id {
+                st.last_fail_name = "viewer-fb-end-frame-ack"
+                st.last_fail_msg = "expected ack ${st.frame_id}"
+            }
+            st.frame_id += 1
+        } else if op == "reset_same" {
+            let b = std.bytes.Bytes.new()
+            vtear_push_reset(mut b, st.fb.width.to_u32(), st.fb.height.to_u32())
+            let _ = st.fb.apply_graphics_pdus(b.view_of())
+            if st.fb.surfaces.len() != 0 || st.fb.output_surface_id.is_some() || st.fb.prog_dec.surface_count() != 0 {
+                st.last_fail_name = "viewer-fb-reset-stale"
+                st.last_fail_msg = "CMD_RESET_GRAPHICS left stale surface state"
+            }
+        } else if op == "reset_diff" {
+            let nw: u32 = if st.fb.width == 16 { 24 } else { 16 }
+            let b = std.bytes.Bytes.new()
+            vtear_push_reset(mut b, nw, nw)
+            let _ = st.fb.apply_graphics_pdus(b.view_of())
+            if st.fb.surfaces.len() != 0 || st.fb.output_surface_id.is_some() || st.fb.prog_dec.surface_count() != 0 {
+                st.last_fail_name = "viewer-fb-reset-stale"
+                st.last_fail_msg = "CMD_RESET_GRAPHICS resize left stale surface state"
+            }
+        } else if op == "resize_diff" {
+            let nw: u64 = if st.fb.width == 16 { 24 } else { 16 }
+            st.fb.resize(nw, nw)
+            if st.fb.surfaces.len() != 0 || st.fb.output_surface_id.is_some() || st.fb.prog_dec.surface_count() != 0 || st.fb.fp_frag_active {
+                st.last_fail_name = "viewer-fb-resize-stale"
+                st.last_fail_msg = "Framebuffer.resize left stale EGFX or fragment state"
+            }
+        }
+    }
+    if st.fb.surfaces.len() != st.fb.prog_dec.surface_count() {
+        st.last_fail_name = "viewer-fb-surfaces-prog-mismatch"
+        st.last_fail_msg = "fb.surfaces=${st.fb.surfaces.len()} != prog_dec.surface_count=${st.fb.prog_dec.surface_count()}"
+    }
+    if st.fb.surfaces.len() > MAX_EGFX_SURFACES {
+        st.last_fail_name = "viewer-fb-surface-cap-exceeded"
+        st.last_fail_msg = "fb.surfaces=${st.fb.surfaces.len()} > $MAX_EGFX_SURFACES"
+    }
+    if st.fb.rgba.len() != st.fb.width * st.fb.height * 4 {
+        st.last_fail_name = "viewer-fb-rgba-size"
+        st.last_fail_msg = "rgba.len() mismatch"
+    }
+    if st.bug_planted && op == "create_65" {
+        st.last_fail_name = "planted-vfb-egfx-bug"
+        st.last_fail_msg = "planted bug fired"
+    }
+}
+
+// --- Model V2: viewer.Framebuffer Fast-Path fragmentation & codecs ---
+
+priv struct VFbFpState {
+    priv fb: Framebuffer
+    priv expect_active: bool
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+priv fn VFbFpState.new(bug: Option<str>) -> VFbFpState {
+    VFbFpState {
+        fb: Framebuffer.new(16, 16),
+        expect_active: false,
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-vfb-fp"),
+    }
+}
+
+priv fn make_raw_bm_body(w: u16, h: u16) -> Vec<u8> {
+    let bm = std.bytes.Bytes.new()
+    bm.push_u16_le(fastpath.UPDATE_TYPE_BITMAP)
+    bm.push_u16_le(1)
+    bm.push_u16_le(0)
+    bm.push_u16_le(0)
+    bm.push_u16_le(w - 1)
+    bm.push_u16_le(h - 1)
+    bm.push_u16_le(w)
+    bm.push_u16_le(h)
+    bm.push_u16_le(32)
+    bm.push_u16_le(0)
+    bm.push_u16_le((w.to_u64() * h.to_u64() * 4).to_u16())
+    for _ in 0..(w.to_u64() * h.to_u64()) {
+        bm.push_bytes([0x10u8, 0x20, 0xE0, 0x00])
+    }
+    std.bytes.Bytes.into_vec(move bm)
+}
+
+priv fn wrap_fp_unit(code: u8, frag: u8, body: [u8]) -> Vec<u8> {
+    let pkt = std.bytes.Bytes.with_capacity(3 + body.len())
+    pkt.push_byte((code & 0x0F) | ((frag & 0x03) << 4))
+    pkt.push_u16_le(body.len().to_u16())
+    if body.len() > 0 { pkt.push_bytes(body) }
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+priv fn vfb_fp_choices() -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let first = true
+    out.push_str("{\"choices\":[")
+    vtear_choice(mut out, mut first, "single_bm", 2)
+    vtear_choice(mut out, mut first, "frag_first", 2)
+    vtear_choice(mut out, mut first, "frag_next", 1)
+    vtear_choice(mut out, mut first, "frag_last", 2)
+    vtear_choice(mut out, mut first, "palette_update", 1)
+    vtear_choice(mut out, mut first, "corrupt_tail", 1)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn vfb_fp_act(mut st: VFbFpState, op: str) {
+    let body = make_raw_bm_body(2, 2)
+    let split = body.len() / 2
+    provide { std.Log.Null } {
+        if op == "single_bm" {
+            let ok = st.fb.apply_display_update(wrap_fp_unit(fastpath.UpdateCode.Bitmap.to_u8(), fastpath.FRAGMENT_SINGLE, body.view_of()).view_of())
+            if !ok {
+                st.last_fail_name = "viewer-fp-single-failed"
+                st.last_fail_msg = "single raw bitmap update did not change pixels"
+            }
+            st.expect_active = false
+        } else if op == "frag_first" {
+            let _ = st.fb.apply_display_update(wrap_fp_unit(fastpath.UpdateCode.Bitmap.to_u8(), fastpath.FRAGMENT_FIRST, body[0..split]).view_of())
+            st.expect_active = true
+        } else if op == "frag_next" {
+            let _ = st.fb.apply_display_update(wrap_fp_unit(fastpath.UpdateCode.Bitmap.to_u8(), fastpath.FRAGMENT_NEXT, b"").view_of())
+        } else if op == "frag_last" {
+            let _ = st.fb.apply_display_update(wrap_fp_unit(fastpath.UpdateCode.Bitmap.to_u8(), fastpath.FRAGMENT_LAST, body[split..body.len()]).view_of())
+            st.expect_active = false
+        } else if op == "palette_update" {
+            let pal = std.bytes.Bytes.new()
+            pal.push_u16_le(fastpath.UPDATE_TYPE_PALETTE)
+            pal.push_u16_le(0)
+            pal.push_u32_le(2)
+            pal.push_bytes([0u8, 0, 0, 255, 255, 255])
+            let _ = st.fb.apply_display_update(wrap_fp_unit(fastpath.UpdateCode.Palette.to_u8(), fastpath.FRAGMENT_SINGLE, pal.view_of()).view_of())
+            st.expect_active = false
+        } else if op == "corrupt_tail" {
+            let _ = st.fb.apply_display_update([0x01u8, 0xFF])
+        }
+    }
+    if st.fb.fp_frag_active != st.expect_active {
+        st.last_fail_name = "viewer-fp-frag-state-mismatch"
+        st.last_fail_msg = "fp_frag_active=${st.fb.fp_frag_active} != expected ${st.expect_active}"
+    }
+    if st.bug_planted && op == "frag_last" {
+        st.last_fail_name = "planted-vfb-fp-bug"
+        st.last_fail_msg = "planted bug fired"
+    }
+}
+
+// --- Model V3: viewer input coalescing, keymap/viewport, SharedScreen, CLI ---
+
+priv struct VInputState {
+    priv fb: Framebuffer
+    priv staging: Vec<u8>
+    priv prev_rev: u64
+    priv mod_shift: bool
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+priv fn VInputState.new(bug: Option<str>) -> VInputState {
+    VInputState {
+        fb: Framebuffer.new(4, 4),
+        staging: [],
+        prev_rev: 0,
+        mod_shift: false,
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-vinput"),
+    }
+}
+
+priv fn vinput_choices() -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let first = true
+    out.push_str("{\"choices\":[")
+    vtear_choice(mut out, mut first, "publish_swap", 2)
+    vtear_choice(mut out, mut first, "key_plain", 2)
+    vtear_choice(mut out, mut first, "key_shift", 2)
+    vtear_choice(mut out, mut first, "move_and_scroll", 2)
+    vtear_choice(mut out, mut first, "cli_and_viewport", 1)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn vinput_make_app() -> AppState {
+    AppState {
+        host: "127.0.0.1",
+        port: "3389",
+        user: "alice",
+        password: "pw",
+        width_str: "1280",
+        height_str: "720",
+        use_nla: true,
+        insecure: false,
+        enable_rfx: true,
+        enable_compression: true,
+        enable_graphics: true,
+        auto_connect: false,
+        connecting: false,
+        connected: true,
+        display_control_ready: false,
+        desk_w: 1280,
+        desk_h: 720,
+        frames_decoded: 0,
+        codec_label: "idle",
+        status: "Ready",
+        error_msg: "",
+        win_w: 1280.0,
+        win_h: 762.0,
+        fb_image: ui.ImageId.none(),
+        want_connect: false,
+        want_disconnect: false,
+        want_cad: false,
+    }
+}
+
+priv fn vinput_act(mut st: VInputState, op: str) {
+    if op == "publish_swap" {
+        let screen = Shared.new_mutex(SharedScreen.new(4, 4))
+        let marker = ((st.prev_rev + 1) & 0xFF).to_u8()
+        st.fb.rgba[0] = marker
+        publish_frame_buffered(screen, st.fb, mut st.staging)
+        let ok = Shared.with_mutex(screen) { s => s.frame_rev == 1 && s.rgba[0] == marker }
+        Shared.release_mutex_with(move screen) { move s => SharedScreen.cleanup(move s) }
+        if !ok {
+            st.last_fail_name = "viewer-shared-screen-swap-failed"
+            st.last_fail_msg = "SharedScreen did not publish marker byte"
+        }
+        st.prev_rev += 1
+    } else if op == "key_plain" || op == "key_shift" {
+        let app = vinput_make_app()
+        let ch = std.sync.Channel.new<InputCmd>(8)
+        let need_wake = false
+        let mods: u32 = if op == "key_shift" { 2u32 } else { 0u32 }
+        provide { std.Log.Null } {
+            let ev1 = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: 97, b: 0, t_ns: 0u64 }
+            let ev2 = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: 98, b: 0, t_ns: 0u64 }
+            let _ = handle_desktop_event(ev1, mut app, ch, mut need_wake)
+            let _ = handle_desktop_event(ev2, mut app, ch, mut need_wake)
+        }
+        let n_msgs: u64 = 0
+        let n_modsync: u64 = 0
+        while ch.try_recv() is .Ok(cmd) {
+            n_msgs += 1
+            if cmd is .ModSync { .. } { n_modsync += 1 }
+        }
+        std.sync.Channel.release(move ch)
+        let want_mod: u64 = if op == "key_shift" { 1 } else { 0 }
+        if n_modsync != want_mod || n_msgs != 2 + want_mod {
+            st.last_fail_name = "viewer-modsync-coalesce-mismatch"
+            st.last_fail_msg = "got $n_modsync ModSync ($n_msgs total), want $want_mod"
+        }
+    } else if op == "move_and_scroll" {
+        let app = vinput_make_app()
+        let ch = std.sync.Channel.new<InputCmd>(8)
+        let need_wake = false
+        provide { std.Log.Null } {
+            let _ = handle_desktop_event(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 100 * 16, b: 142 * 16, t_ns: 0u64 }, mut app, ch, mut need_wake)
+            let _ = handle_desktop_event(ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 0, b: 1, t_ns: 0u64 }, mut app, ch, mut need_wake)
+        }
+        let c1 = ch.try_recv()
+        let c2 = ch.try_recv()
+        std.sync.Channel.release(move ch)
+        if !(c1 is .Ok(.MouseMove { x: 100u16, y: 100u16 })) || !(c2 is .Ok(.MouseWheel { x: 100u16, y: 100u16, .. })) {
+            st.last_fail_name = "viewer-scroll-cursor-mismatch"
+            st.last_fail_msg = "EV_SCROLL did not use tracked EV_MOVE cursor coords"
+        }
+    } else if op == "cli_and_viewport" {
+        provide { std.sys.Env.Empty } {
+            if parse_cli_args(["--max-frames", "0"]).is_ok() || parse_cli_args(["--port", "0"]).is_ok() {
+                st.last_fail_name = "viewer-cli-bad-accepted"
+                st.last_fail_msg = "parse_cli_args accepted 0 port or max-frames"
+            }
+        }
+        let vp = compute_viewport(0.0, 40.0, 1280.0, 720.0, 1280, 720)
+        if map_pointer_to_desktop(100.0, 10.0, vp, 1280, 720).is_some() {
+            st.last_fail_name = "viewer-vp-toolbar-mapped"
+            st.last_fail_msg = "toolbar coordinate mapped into desktop"
+        }
+    }
+    if st.bug_planted && op == "publish_swap" {
+        st.last_fail_name = "planted-vinput-bug"
+        st.last_fail_msg = "planted bug fired"
+    }
+}
+
+// --- Model V4: viewer headless UI Msg transitions & GPU rendering ---
+
+priv struct VUiState {
+    priv app: AppState
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+priv fn VUiState.new(bug: Option<str>) -> VUiState {
+    let app = vinput_make_app()
+    app.connected = false
+    VUiState {
+        app,
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-vui"),
+    }
+}
+
+priv fn vui_choices() -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let first = true
+    out.push_str("{\"choices\":[")
+    vtear_choice(mut out, mut first, "set_host", 1)
+    vtear_choice(mut out, mut first, "toggle_nla", 1)
+    vtear_choice(mut out, mut first, "toggle_insecure", 1)
+    vtear_choice(mut out, mut first, "toggle_rfx", 1)
+    vtear_choice(mut out, mut first, "render_connect", 2)
+    vtear_choice(mut out, mut first, "render_desktop_wait", 2)
+    vtear_choice(mut out, mut first, "render_desktop_bound", 2)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn vui_act(mut st: VUiState, op: str) {
+    if op == "set_host" || op == "toggle_nla" || op == "toggle_insecure" || op == "toggle_rfx" {
+        let scene = ui.Scene.open<Msg>(128u64, 1280.0, 762.0)
+        let cmds = ui.dispatch_prepare(mut scene)
+        if op == "set_host" {
+            cmds = on_msg(mut st.app, .SetHost("tear.local"), move cmds)
+        } else if op == "toggle_nla" {
+            let before = st.app.use_nla
+            cmds = on_msg(mut st.app, .ToggleNla, move cmds)
+            if st.app.use_nla == before {
+                st.last_fail_name = "viewer-ui-toggle-nla-noop"
+                st.last_fail_msg = "ToggleNla did not flip use_nla"
+            }
+        } else if op == "toggle_insecure" {
+            let before = st.app.insecure
+            cmds = on_msg(mut st.app, .ToggleInsecure, move cmds)
+            if st.app.insecure == before {
+                st.last_fail_name = "viewer-ui-toggle-insecure-noop"
+                st.last_fail_msg = "ToggleInsecure did not flip insecure"
+            }
+        } else if op == "toggle_rfx" {
+            let before = st.app.enable_rfx
+            cmds = on_msg(mut st.app, .ToggleRfx, move cmds)
+            if st.app.enable_rfx == before {
+                st.last_fail_name = "viewer-ui-toggle-rfx-noop"
+                st.last_fail_msg = "ToggleRfx did not flip enable_rfx"
+            }
+        }
+        ui.dispatch_commit(mut scene, move cmds)
+    } else if op == "render_connect" {
+        st.app.connected = false
+        let sh = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<Msg>(256u64, 1280.0, 762.0)
+        let _ = scene.step_with(st.app, mut sh, ui.OutlineText { advance: 8.0 }) { a, mut v => draw_app(a, mut v) }
+        if !(sh.core.gpu.error is .None) {
+            st.last_fail_name = "viewer-ui-connect-gpu-err"
+            st.last_fail_msg = "connect screen produced GPU error"
+        }
+    } else if op == "render_desktop_wait" {
+        st.app.connected = true
+        st.app.fb_image = ui.ImageId.none()
+        let sh = ui.Window.headless_with(.Dark, ui.SurfaceMode.Standard {}, ui.Capabilities.from_bits(ui.CAP_UI_SCALE | ui.CAP_EXTERNAL_TEX))
+        let scene = ui.Scene.open<Msg>(256u64, 1280.0, 762.0)
+        let _ = scene.step_with(st.app, mut sh, ui.OutlineText { advance: 8.0 }) { a, mut v => draw_app(a, mut v) }
+        if !(sh.core.gpu.error is .None) || sh.core.fb.images.len() != 0u64 {
+            st.last_fail_name = "viewer-ui-wait-bad-quad"
+            st.last_fail_msg = "unbound desktop view emitted GPU error or unexpected image quad"
+        }
+    } else if op == "render_desktop_bound" {
+        st.app.connected = true
+        let .Some(slot) = ui.ExternalSlot.new(1u32) else { return }
+        let sh = ui.Window.headless_with(.Dark, ui.SurfaceMode.Standard {}, ui.Capabilities.from_bits(ui.CAP_UI_SCALE | ui.CAP_EXTERNAL_TEX))
+        let _ = sh.core.gpu.bind_external(slot)
+        st.app.fb_image = ui.ImageId.external(slot)
+        let scene = ui.Scene.open<Msg>(256u64, 1280.0, 762.0)
+        let _ = scene.step_with(st.app, mut sh, ui.OutlineText { advance: 8.0 }) { a, mut v => draw_app(a, mut v) }
+        if !(sh.core.gpu.error is .None) || sh.core.fb.images.len() != 1u64 {
+            st.last_fail_name = "viewer-ui-bound-bad-quad"
+            st.last_fail_msg = "bound desktop view emitted GPU error or wrong image count"
+        }
+    }
+    if st.bug_planted && op == "set_host" {
+        st.last_fail_name = "planted-vui-bug"
+        st.last_fail_msg = "planted bug fired"
+    }
+}
+
+// --- Model V5: viewer.Framebuffer deep EGFX edge cases ---
+
+priv fn vtear_build_prog_partial_fail() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u16_le(codec_progressive.BLOCK_FRAME_BEGIN)
+    out.push_u32_le(12)
+    out.push_u32_le(1)
+    out.push_u16_le(0)
+
+    let t0 = std.bytes.Bytes.with_capacity(40)
+    t0.push_u16_le(codec_progressive.BLOCK_TILE_SIMPLE)
+    t0.push_u32_le(31)
+    t0.push_byte(0)
+    t0.push_byte(0)
+    t0.push_byte(0)
+    t0.push_u16_le(0)
+    t0.push_u16_le(0)
+    t0.push_byte(0)
+    t0.push_u16_le(3)
+    t0.push_u16_le(3)
+    t0.push_u16_le(3)
+    t0.push_u16_le(0)
+    for _ in 0..9 { t0.push_byte(0) }
+
+    let t1 = std.bytes.Bytes.with_capacity(32)
+    t1.push_u16_le(codec_progressive.BLOCK_TILE_SIMPLE)
+    t1.push_u32_le(22)
+    t1.push_byte(5) // invalid qIdxY
+    t1.push_byte(0)
+    t1.push_byte(0)
+    t1.push_u16_le(1)
+    t1.push_u16_le(0)
+    t1.push_byte(0)
+    t1.push_u16_le(0)
+    t1.push_u16_le(0)
+    t1.push_u16_le(0)
+    t1.push_u16_le(0)
+
+    let tile_data_size = t0.len() + t1.len()
+    let reg_body_len: u64 = 12 + 8 + 5 + tile_data_size
+    out.push_u16_le(codec_progressive.BLOCK_REGION)
+    out.push_u32_le((6 + reg_body_len).to_u32())
+    out.push_byte(64)
+    out.push_u16_le(1)
+    out.push_byte(1)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u16_le(2)
+    out.push_u32_le(tile_data_size.to_u32())
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(128)
+    out.push_u16_le(64)
+    for _ in 0..5 { out.push_byte(0x66) }
+    out.push_bytes(t0.view_of())
+    out.push_bytes(t1.view_of())
+
+    out.push_u16_le(codec_progressive.BLOCK_FRAME_END)
+    out.push_u32_le(6)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct VFbDeepState {
+    priv fb: Framebuffer
+    priv mode: str
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+priv fn VFbDeepState.new(mode: str, bug: Option<str>) -> VFbDeepState {
+    VFbDeepState {
+        fb: Framebuffer.new(128, 64),
+        mode: mode.clone(),
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-vfb-deep"),
+    }
+}
+
+priv fn vfb_deep_choices(st: VFbDeepState) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let first = true
+    out.push_str("{\"choices\":[")
+    if st.mode == "shrink" {
+        vtear_choice(mut out, mut first, "shrink_mapped", 1)
+    } else if st.mode == "w2s2" {
+        vtear_choice(mut out, mut first, "w2s2_partial_fail", 1)
+    } else {
+        vtear_choice(mut out, mut first, "map_extreme_origin", 1)
+        vtear_choice(mut out, mut first, "s2s_overlap", 1)
+        vtear_choice(mut out, mut first, "w2s1_clear_subrect", 1)
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn vfb_deep_act(mut st: VFbDeepState, op: str) {
+    provide { std.Log.Null } {
+        if op == "shrink_mapped" {
+            let b = std.bytes.Bytes.new()
+            vtear_push_create(mut b, 1, 16, 16)
+            vtear_push_map(mut b, 1)
+            let fill = rdpegfx.build_solid_fill(1, rdpegfx.Color32 { b: 0x33, g: 0x22, r: 0xEE, xa: 0xFF }, [rdpegfx.Rect { left: 0, top: 0, right: 16, bottom: 16 }])
+            b.push_bytes(fill.view_of())
+            vtear_push_end_frame(mut b, 1)
+            let _ = st.fb.apply_graphics_pdus(b.view_of())
+            let b2 = std.bytes.Bytes.new()
+            vtear_push_create(mut b2, 1, 8, 8)
+            vtear_push_end_frame(mut b2, 2)
+            let _ = st.fb.apply_graphics_pdus(b2.view_of())
+            let off = (10 * st.fb.width + 10) * 4
+            if st.fb.rgba[off] == 0xEEu8 && st.fb.rgba[off + 1] == 0x22u8 && st.fb.rgba[off + 2] == 0x33u8 {
+                st.last_fail_name = "viewer-fb-shrink-leaves-stale-pixels"
+                st.last_fail_msg = "shrinking mapped surface 1 from 16x16 to 8x8 left stale red pixel at (10,10) in fb.rgba"
+            }
+        } else if op == "w2s2_partial_fail" {
+            let b = std.bytes.Bytes.new()
+            vtear_push_create(mut b, 1, 128, 64)
+            vtear_push_map(mut b, 1)
+            let fill = rdpegfx.build_solid_fill(1, rdpegfx.Color32 { b: 0x5A, g: 0x5A, r: 0x5A, xa: 0xFF }, [rdpegfx.Rect { left: 0, top: 0, right: 128, bottom: 64 }])
+            b.push_bytes(fill.view_of())
+            vtear_push_end_frame(mut b, 1)
+            let _ = st.fb.apply_graphics_pdus(b.view_of())
+            let prog = vtear_build_prog_partial_fail()
+            let pdu = rdpegfx.build_wire_to_surface_2(1, rdpegfx.CODEC_PROGRESSIVE, 0, rdpegfx.PIXEL_FORMAT_XRGB8888, prog.view_of())
+            let (changed, _) = st.fb.apply_graphics_pdus(pdu.view_of())
+            if !changed && st.fb.surfaces.len() == 1 {
+                let s0 = st.fb.surfaces[0].rgba[0]
+                let fb0 = st.fb.rgba[0]
+                if s0 != 0x5Au8 && fb0 == 0x5Au8 && !st.fb.surfaces[0].dirty {
+                    st.last_fail_name = "viewer-fb-w2s2-partial-mutated-undirty"
+                    st.last_fail_msg = "w2s2 failed on tile 1 leaving surface[0].rgba[0]=$s0 != fb.rgba[0]=$fb0 with dirty=false"
+                }
+            }
+        } else if op == "map_extreme_origin" {
+            let b = std.bytes.Bytes.new()
+            vtear_push_create(mut b, 1, 8, 8)
+            b.push_u16_le(rdpegfx.CMD_MAP_SURFACE_TO_OUTPUT)
+            b.push_u16_le(0)
+            b.push_u32_le(20)
+            b.push_u16_le(1)
+            b.push_u16_le(0)
+            b.push_u32_le(0xFFFFFFFFu32)
+            b.push_u32_le(0xFFFFFFFFu32)
+            vtear_push_end_frame(mut b, 1)
+            let _ = st.fb.apply_graphics_pdus(b.view_of())
+        } else if op == "s2s_overlap" {
+            let b = std.bytes.Bytes.new()
+            vtear_push_create(mut b, 1, 16, 16)
+            let f1 = rdpegfx.build_solid_fill(1, rdpegfx.Color32 { b: 0x00, g: 0x00, r: 0xEE, xa: 0xFF }, [rdpegfx.Rect { left: 0, top: 0, right: 8, bottom: 8 }])
+            let f2 = rdpegfx.build_solid_fill(1, rdpegfx.Color32 { b: 0xEE, g: 0x00, r: 0x00, xa: 0xFF }, [rdpegfx.Rect { left: 8, top: 0, right: 16, bottom: 8 }])
+            let s2s = rdpegfx.build_surface_to_surface(1, 1, rdpegfx.Rect { left: 0, top: 0, right: 12, bottom: 8 }, [rdpegfx.Point { x: 4, y: 0 }])
+            b.push_bytes(f1.view_of())
+            b.push_bytes(f2.view_of())
+            b.push_bytes(s2s.view_of())
+            let _ = st.fb.apply_graphics_pdus(b.view_of())
+            if st.fb.surfaces.len() == 1 {
+                let p12: u64 = 12 * 4
+                let p4: u64 = 4 * 4
+                if st.fb.surfaces[0].rgba[p4] != 0xEEu8 || st.fb.surfaces[0].rgba[p12 + 2] != 0xEEu8 {
+                    st.last_fail_name = "viewer-fb-s2s-overlap-corrupt"
+                    st.last_fail_msg = "overlapping self surface-to-surface copy corrupted destination"
+                }
+            }
+        } else if op == "w2s1_clear_subrect" {
+            let b = std.bytes.Bytes.new()
+            vtear_push_create(mut b, 1, 16, 16)
+            // Minimal raw ClearCodec 4x4 subrect at (4,4,8,8) with 0x22,0x33,0x44
+            let clr = std.bytes.Bytes.with_capacity(64)
+            clr.push_byte(0)
+            clr.push_byte(0)
+            clr.push_u32_le(0)
+            clr.push_u32_le(0)
+            clr.push_u32_le(0)
+            let pdu = rdpegfx.build_wire_to_surface_1(1, rdpegfx.CODEC_CLEAR, rdpegfx.PIXEL_FORMAT_XRGB8888, rdpegfx.Rect { left: 4, top: 4, right: 8, bottom: 8 }, clr.view_of())
+            b.push_bytes(pdu.view_of())
+            let _ = st.fb.apply_graphics_pdus(b.view_of())
+        }
+    }
+    if st.bug_planted && (op == "map_extreme_origin" || st.mode != "edge") {
+        st.last_fail_name = "planted-vfb-deep-bug"
+        st.last_fail_msg = "planted bug fired"
+    }
+}
+
+priv enum VActiveTest {
+    None
+    Egfx(VFbEgfxState)
+    Fp(VFbFpState)
+    Input(VInputState)
+    Ui(VUiState)
+    Deep(VFbDeepState)
+}
+
+priv fn vtear_describe() -> str {
+    "{\"tests\":[{\"id\":\"viewer-fb-egfx\",\"hosts\":[\"main\"],\"maxSteps\":12,\"bug\":\"planted-vfb-egfx\"},{\"id\":\"viewer-fb-fastpath\",\"hosts\":[\"main\"],\"maxSteps\":12,\"bug\":\"planted-vfb-fp\"},{\"id\":\"viewer-input-and-screen\",\"hosts\":[\"main\"],\"maxSteps\":10,\"bug\":\"planted-vinput\"},{\"id\":\"viewer-ui-state\",\"hosts\":[\"main\"],\"maxSteps\":10,\"bug\":\"planted-vui\"},{\"id\":\"viewer-fb-shrink-mapped\",\"hosts\":[\"main\"],\"maxSteps\":4,\"bug\":\"planted-vfb-deep\"},{\"id\":\"viewer-fb-w2s2-partial\",\"hosts\":[\"main\"],\"maxSteps\":4,\"bug\":\"planted-vfb-deep\"},{\"id\":\"viewer-fb-deep-edge\",\"hosts\":[\"main\"],\"maxSteps\":6,\"bug\":\"planted-vfb-deep\"}]}"
+}
+
+priv fn vtear_read_line(mut buf: std.bytes.Bytes) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let view = buf.view_of()
+        let nl: Option<u64> = .None
+        for i in 0..view.len() {
+            if view[i] == '\n' { nl = .Some(i); break }
+        }
+        if nl is .Some(idx) {
+            let end = if idx > 0 && view[idx - 1] == '\r' { idx - 1 } else { idx }
+            let line = std.bytes.Bytes.with_capacity(end)
+            if end > 0 { line.push_bytes(view[0..end]) }
+            buf.consume(idx + 1)
+            return .Some(std.bytes.Bytes.into_vec(move line))
+        }
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 {
+            if buf.len() == 0 { return .None }
+            let rem = std.bytes.Bytes.with_capacity(buf.len())
+            rem.push_bytes(buf.view_of())
+            buf.clear()
+            return .Some(std.bytes.Bytes.into_vec(move rem))
+        }
+    }
+}
+
+priv fn vtear_failure(active: VActiveTest) -> Option<(str, str)> {
+    match active {
+        .Egfx(s) => if s.last_fail_name.len() > 0 { .Some((s.last_fail_name.clone(), s.last_fail_msg.clone())) } else { .None }
+        .Fp(s) => if s.last_fail_name.len() > 0 { .Some((s.last_fail_name.clone(), s.last_fail_msg.clone())) } else { .None }
+        .Input(s) => if s.last_fail_name.len() > 0 { .Some((s.last_fail_name.clone(), s.last_fail_msg.clone())) } else { .None }
+        .Ui(s) => if s.last_fail_name.len() > 0 { .Some((s.last_fail_name.clone(), s.last_fail_msg.clone())) } else { .None }
+        .Deep(s) => if s.last_fail_name.len() > 0 { .Some((s.last_fail_name.clone(), s.last_fail_msg.clone())) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn vtear_loop(mut active: VActiveTest) needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    while vtear_read_line(mut rx)? is .Some(line) {
+        if line.len() == 0 { continue }
+        let cur = std.json.Cursor.new(line.view_of())
+        let id = cur.field("id")?.as_u64()?
+        let op = cur.field("op")?.as_str()?
+        if op == "describe" {
+            vtear_ok(id, .Some(vtear_describe()))?
+        } else if op == "open" {
+            let tid = cur.opt_str("test")? ?? ""
+            let bug = cur.opt_str("bug")?
+            if tid == "viewer-fb-egfx" {
+                active = .Egfx(VFbEgfxState.new(bug))
+            } else if tid == "viewer-fb-fastpath" {
+                active = .Fp(VFbFpState.new(bug))
+            } else if tid == "viewer-input-and-screen" {
+                active = .Input(VInputState.new(bug))
+            } else if tid == "viewer-ui-state" {
+                active = .Ui(VUiState.new(bug))
+            } else if tid == "viewer-fb-shrink-mapped" {
+                active = .Deep(VFbDeepState.new("shrink", bug))
+            } else if tid == "viewer-fb-w2s2-partial" {
+                active = .Deep(VFbDeepState.new("w2s2", bug))
+            } else if tid == "viewer-fb-deep-edge" {
+                active = .Deep(VFbDeepState.new("edge", bug))
+            } else {
+                active = .None
+                vtear_defect(id, "unknown test id: $tid")?
+                continue
+            }
+            vtear_ok(id, .None)?
+        } else if op == "choices" {
+            let cj = match active {
+                .Egfx(_) => vfb_egfx_choices()
+                .Fp(_) => vfb_fp_choices()
+                .Input(_) => vinput_choices()
+                .Ui(_) => vui_choices()
+                .Deep(s) => vfb_deep_choices(s)
+                .None => "{\"choices\":[]}"
+            }
+            vtear_ok(id, .Some(cj))?
+        } else if op == "act" {
+            let aop = cur.field("action")?.field("op")?.as_str()?
+            let prev = std.mem.replace(mut active, .None)
+            match move prev {
+                .Egfx(s) => { vfb_egfx_act(mut s, aop); active = .Egfx(s) }
+                .Fp(s) => { vfb_fp_act(mut s, aop); active = .Fp(s) }
+                .Input(s) => { vinput_act(mut s, aop); active = .Input(s) }
+                .Ui(s) => { vui_act(mut s, aop); active = .Ui(s) }
+                .Deep(s) => { vfb_deep_act(mut s, aop); active = .Deep(s) }
+                .None => ()
+            }
+            vtear_ok(id, .Some("null"))?
+        } else if op == "settle" {
+            let sj = match active {
+                .Egfx(s) => "{\"w\":${s.fb.width},\"surf\":${s.fb.surfaces.len()}}"
+                .Fp(s) => "{\"frag\":${if s.fb.fp_frag_active { "true" } else { "false" }}}"
+                .Input(s) => "{\"rev\":${s.prev_rev}}"
+                .Ui(s) => "{\"conn\":${if s.app.connected { "true" } else { "false" }}}"
+                .Deep(_) => "{}"
+                .None => "null"
+            }
+            vtear_ok(id, .Some(sj))?
+        } else if op == "reply" || op == "turn" {
+            vtear_ok(id, .None)?
+        } else if op == "check" {
+            if vtear_failure(active) is .Some((fname, fmsg)) {
+                vtear_assert(id, fname, fmsg)?
+            } else {
+                vtear_ok(id, .None)?
+            }
+        } else if op == "close" {
+            active = .None
+            vtear_ok(id, .None)?
+        } else {
+            vtear_defect(id, "unknown op: $op")?
+        }
+    }
+}
+
+pub fn tear_main() -> u8 needs { std.sys.Stdio } {
+    let active: VActiveTest = .None
+    let rc: u8 = try {
+        vtear_loop(mut active)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("viewer tear host io error")
+            1u8
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("viewer tear host json error")
+            1u8
+        }
+    }
+    rc
+}

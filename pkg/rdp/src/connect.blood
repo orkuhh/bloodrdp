@@ -237,21 +237,22 @@ pub fn Client.basic_settings_exchange(mut c: Client)
         c.channels,
     )
     if ud.core is .Some(core) {
-        core.keyboard_layout = resolve_keyboard_layout(c.config.keyboard_layout)
+        let next_core = core
+        next_core.keyboard_layout = resolve_keyboard_layout(c.config.keyboard_layout)
         let (ds, dv) = resolve_scale(c.config.desktop_scale, c.config.device_scale)
-        core.desktop_scale_factor = ds
-        core.device_scale_factor = dv
-        core.early_capability_flags |= pdu.ECF_VALID_CONNECTION_TYPE
+        next_core.desktop_scale_factor = ds
+        next_core.device_scale_factor = dv
+        next_core.early_capability_flags |= pdu.ECF_VALID_CONNECTION_TYPE
             | pdu.ECF_SUPPORT_SKIP_CHANNEL_JOIN
             | early_graphics_flag(c)
         if c.rtt_ns < LAN_RTT_NS {
-            core.connection_type = pdu.CONNECTION_TYPE_LAN
+            next_core.connection_type = pdu.CONNECTION_TYPE_LAN
         } else {
-            core.connection_type = pdu.CONNECTION_TYPE_AUTODETECT
-            core.early_capability_flags |= pdu.ECF_SUPPORT_NETCHAR_AUTODETECT
+            next_core.connection_type = pdu.CONNECTION_TYPE_AUTODETECT
+            next_core.early_capability_flags |= pdu.ECF_SUPPORT_NETCHAR_AUTODETECT
         }
-        std.Log.info("Connection: rtt=${c.rtt_ns}ns type=${core.connection_type}")
-        ud.core = .Some(core)
+        std.Log.info("Connection: rtt=${c.rtt_ns}ns type=${next_core.connection_type}")
+        ud.core = .Some(next_core)
     }
     if c.config.console_session {
         ud.cluster = .Some(pdu.ClientClusterData {
@@ -493,6 +494,18 @@ priv fn Client.receive_io_into(mut c: Client, mut out: std.bytes.Bytes)
         }
         tmp.clear()
         let ch_id = c.receive_mcs_into(mut tmp)?
+        if c.rdpsnd_ch == 0 && c.audio.is_some() {
+            if c.channel_id_map.get_cloned(audio.CHANNEL_RDPSND) is .Some(id) && id != 0 {
+                c.rdpsnd_ch = id
+            }
+        }
+        if c.rdpsnd_ch != 0 && ch_id == c.rdpsnd_ch {
+            let snd_res = try c.handle_rdpsnd(tmp.view_of())
+            if move snd_res is .Err(err) {
+                log_or_propagate_channel_err("Audio", move err)?
+            }
+            continue
+        }
         if c.handle_static_channel_data(ch_id, tmp.view_of())? {
             continue
         }
@@ -525,39 +538,51 @@ pub fn Client.process_demand_active(mut c: Client, data: [u8])
         .Ok(v) => v
         .Err(err) => fail Error.Pdu(err)
     }
-    c.share_id = demand.share_id
-    c.server_vc_chunk_size = CHANNEL_CHUNK_LENGTH
+    let next_w = c.desktop_width
+    let next_h = c.desktop_height
+    let next_vc_chunk = CHANNEL_CHUNK_LENGTH
     for cs in demand.capability_sets {
         match cs {
             .Bitmap(b) => {
                 if b.desktop_width > 0 && b.desktop_height > 0 {
-                    c.desktop_width = b.desktop_width
-                    c.desktop_height = b.desktop_height
+                    match (try validate_framebuffer_dimensions(b.desktop_width.to_u64(), b.desktop_height.to_u64())) {
+                        .Ok(_) => {
+                            next_w = b.desktop_width
+                            next_h = b.desktop_height
+                        }
+                        .Err(err) => fail Error.InvalidDimensions(err),
+                    }
                 }
             }
             .VirtualChannel(vc) => {
                 if vc.vc_chunk_size.to_u64() >= CHANNEL_CHUNK_LENGTH {
-                    c.server_vc_chunk_size = clamp_vc_chunk_size(vc.vc_chunk_size)
+                    next_vc_chunk = clamp_vc_chunk_size(vc.vc_chunk_size)
                 }
             }
             _ => ()
         }
     }
+    c.share_id = demand.share_id
+    c.server_vc_chunk_size = next_vc_chunk
+    c.desktop_width = next_w
+    c.desktop_height = next_h
     c.server_capability_sets = demand.capability_sets
 
     let confirm = pdu.ConfirmActivePDU.new(c.share_id, c.user_id, c.desktop_width, c.desktop_height)
     let layout = resolve_keyboard_layout(c.config.keyboard_layout)
     for cs in mut confirm.capability_sets {
         if cs is .Input(in_cap) {
-            in_cap.keyboard_layout = layout
-            cs = .Input(in_cap)
+            let next_in_cap = in_cap
+            next_in_cap.keyboard_layout = layout
+            cs = .Input(next_in_cap)
         }
     }
     if c.config.enable_rfx {
         for cs in mut confirm.capability_sets {
             if cs is .MultifragmentUpdate(mf) {
-                mf.max_request_size = 0x200000
-                cs = .MultifragmentUpdate(mf)
+                let next_mf = mf
+                next_mf.max_request_size = 0x200000
+                cs = .MultifragmentUpdate(next_mf)
                 break
             }
         }

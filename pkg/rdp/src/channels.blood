@@ -66,10 +66,14 @@ pub fn Client.rebuild_static_by_id(mut c: Client) {
 }
 
 priv fn lookup_static_channel_name(mut c: Client, channel_id: u16) -> Option<str> {
-    if c.static_channels.len() > 0 && c.static_by_id.len() == 0 {
-        c.rebuild_static_by_id()
+    if c.static_by_id.get_cloned(channel_id) is .Some(name) {
+        return .Some(name)
     }
-    c.static_by_id.get_cloned(channel_id)
+    if c.static_channels.len() > 0 && c.static_by_id.len() < c.static_channels.len() {
+        c.rebuild_static_by_id()
+        return c.static_by_id.get_cloned(channel_id)
+    }
+    .None
 }
 
 /// Sends a PDU on an open static virtual channel, chunking at `vc_chunk_size()`
@@ -352,11 +356,13 @@ priv fn Client.evict_dynamic_channel_id(mut c: Client, channel_id: u32) {
         c.display_control.gfx_active = false
         c.display_control.gfx_total = 0
         c.display_control.gfx_reasm.clear()
+        push_event(mut c, .GraphicsClosed)
     }
     if c.display_control.custom_by_id.remove(channel_id) is .Some(prev_name) {
         if c.display_control.custom_by_name.get_cloned(prev_name) is .Some(bound) && bound == channel_id {
             let _ = c.display_control.custom_by_name.remove(prev_name)
         }
+        push_event(mut c, .DynamicChannelClosed { name: prev_name, channel_id })
     }
     let _ = c.display_control.partial.remove(channel_id)
 }
@@ -370,46 +376,17 @@ priv fn Client.handle_drdynvc_create(mut c: Client, cb_ch_id: u8, data: [u8])
     }
     let ch_id = req.channel_id
     let name = req.channel_name
-    let status = drdynvc.CREATE_RESULT_NO_LISTENER
-    let emit_gfx_opened = false
-    let emit_custom_opened = false
-
+    let kind: u8 = 0 // 0 = reject, 1 = disp, 2 = gfx, 3 = custom
     if ch_id != 0 {
         if name == rdpedisp.CHANNEL_NAME {
-            status = drdynvc.CREATE_RESULT_OK
-            c.evict_dynamic_channel_id(ch_id)
-            c.display_control.disp_channel_id = ch_id
+            kind = 1
         } else if name == GRAPHICS_CHANNEL_NAME && c.graphics.is_some() {
-            status = drdynvc.CREATE_RESULT_OK
-            c.evict_dynamic_channel_id(ch_id)
-            c.display_control.gfx_channel_id = ch_id
-            let need_reset = c.display_control.gfx_opened_once
-            c.display_control.gfx_opened_once = true
-            c.display_control.gfx_active = false
-            c.display_control.gfx_total = 0
-            if c.display_control.gfx_reasm.cap() > MAX_GRAPHICS_BUF_RETAIN {
-                c.display_control.gfx_reasm = std.bytes.Bytes.new()
-            } else {
-                c.display_control.gfx_reasm.clear()
-            }
-            if need_reset {
-                c.reset_graphics()
-            }
-            emit_gfx_opened = true
+            kind = 2
         } else if c.display_control.custom_registered.contains(name) {
-            status = drdynvc.CREATE_RESULT_OK
-            c.evict_dynamic_channel_id(ch_id)
-            if c.display_control.custom_by_name.remove(name) is .Some(old_id) {
-                if old_id != ch_id {
-                    let _ = c.display_control.custom_by_id.remove(old_id)
-                    let _ = c.display_control.partial.remove(old_id)
-                }
-            }
-            c.display_control.custom_by_id.insert(ch_id, name.clone())
-            c.display_control.custom_by_name.insert(name.clone(), ch_id)
-            emit_custom_opened = true
+            kind = 3
         }
     }
+    let status = if kind != 0 { drdynvc.CREATE_RESULT_OK } else { drdynvc.CREATE_RESULT_NO_LISTENER }
 
     let resp = drdynvc.CreateResponsePdu {
         channel_id: ch_id,
@@ -417,10 +394,44 @@ priv fn Client.handle_drdynvc_create(mut c: Client, cb_ch_id: u8, data: [u8])
     }.encode(cb_ch_id)
     c.send_drdynvc(resp)?
 
-    if emit_gfx_opened {
+    if kind == 1 {
+        let old_disp = c.display_control.disp_channel_id
+        if old_disp != 0 && old_disp != ch_id {
+            c.evict_dynamic_channel_id(old_disp)
+        }
+        c.evict_dynamic_channel_id(ch_id)
+        c.display_control.disp_channel_id = ch_id
+    } else if kind == 2 {
+        let old_gfx = c.display_control.gfx_channel_id
+        if old_gfx != 0 && old_gfx != ch_id {
+            c.evict_dynamic_channel_id(old_gfx)
+        }
+        c.evict_dynamic_channel_id(ch_id)
+        c.display_control.gfx_channel_id = ch_id
+        let need_reset = c.display_control.gfx_opened_once
+        c.display_control.gfx_opened_once = true
+        c.display_control.gfx_active = false
+        c.display_control.gfx_total = 0
+        if c.display_control.gfx_reasm.cap() > MAX_GRAPHICS_BUF_RETAIN {
+            c.display_control.gfx_reasm = std.bytes.Bytes.new()
+        } else {
+            c.display_control.gfx_reasm.clear()
+        }
+        if need_reset {
+            c.reset_graphics()
+        }
         push_event(mut c, .GraphicsOpened)
-    }
-    if emit_custom_opened {
+    } else if kind == 3 {
+        c.evict_dynamic_channel_id(ch_id)
+        if c.display_control.custom_by_name.remove(name) is .Some(old_id) {
+            if old_id != ch_id {
+                let _ = c.display_control.custom_by_id.remove(old_id)
+                let _ = c.display_control.partial.remove(old_id)
+                push_event(mut c, .DynamicChannelClosed { name: name.clone(), channel_id: old_id })
+            }
+        }
+        c.display_control.custom_by_id.insert(ch_id, name.clone())
+        c.display_control.custom_by_name.insert(name.clone(), ch_id)
         push_event(mut c, .DynamicChannelOpened { name, channel_id: ch_id })
     }
 }

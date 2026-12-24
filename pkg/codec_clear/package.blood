@@ -6,4 +6,8 @@ Package {
         Dep { name: "codec" }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
+    batches: [
+        Batch { name: "codec_clear", include: ["pkg/codec_clear/src/*.blood"], exclude: ["pkg/codec_clear/src/*_tests.blood", "pkg/codec_clear/src/*_bench.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/codec_clear/src/*_tests.blood", "pkg/codec_clear/src/*_bench.blood"] }
+    ]
 }

@@ -21,4 +21,8 @@ Package {
         Dep { name: "licensing", caps: [.Fs, .Random] }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
+    batches: [
+        Batch { name: "rdp", include: ["pkg/rdp/src/*.blood"], exclude: ["pkg/rdp/src/*_tests.blood", "pkg/rdp/src/*_bench.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/rdp/src/*_tests.blood", "pkg/rdp/src/*_bench.blood"] }
+    ]
 }

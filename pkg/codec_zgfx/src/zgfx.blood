@@ -231,6 +231,11 @@ priv fn decompress_multipart_inner(
     }
 
     let base_len = out.len()
+    let start_pos = z.pos
+    errdefer {
+        out.truncate(base_len)
+        z.pos = start_pos
+    }
     let rest = body[6..body.len()]
     for _ in 0..count {
         if rest.len() < 4 {

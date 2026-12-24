@@ -1,0 +1,929 @@
+namespace tear_hunt
+
+// Additional Tear models bringing tear_hunt to full coverage across all 22 pkg/* packages.
+
+// --- Model 14: drdynvc.ChannelTable bijection & reassembly ---
+
+priv struct DynvcTableState {
+    priv table: drdynvc.ChannelTable
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+pub fn DynvcTableState.new(bug: Option<str>) -> DynvcTableState {
+    DynvcTableState {
+        table: drdynvc.ChannelTable.new(32),
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-table"),
+    }
+}
+
+priv fn table_choices() -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let first = true
+    out.push_str("{\"choices\":[")
+    push_choice(mut out, mut first, "open_0", 1)
+    push_choice(mut out, mut first, "open_1_a", 2)
+    push_choice(mut out, mut first, "open_1_b", 2)
+    push_choice(mut out, mut first, "open_2_a", 2)
+    push_choice(mut out, mut first, "open_2_b", 2)
+    push_choice(mut out, mut first, "first_1", 2)
+    push_choice(mut out, mut first, "data_1", 2)
+    push_choice(mut out, mut first, "first_2", 1)
+    push_choice(mut out, mut first, "data_2", 1)
+    push_choice(mut out, mut first, "close_1", 2)
+    push_choice(mut out, mut first, "close_2", 1)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn table_act(mut st: DynvcTableState, op: str) {
+    if op == "open_0" {
+        if st.table.open(0, "a") {
+            st.last_fail_name = "dynvc-table-opened-id0"
+            st.last_fail_msg = "ChannelTable.open accepted reserved id 0"
+        }
+    } else if op == "open_1_a" {
+        let _ = st.table.open(1, "a")
+    } else if op == "open_1_b" {
+        let _ = st.table.open(1, "b")
+    } else if op == "open_2_a" {
+        let _ = st.table.open(2, "a")
+    } else if op == "open_2_b" {
+        let _ = st.table.open(2, "b")
+    } else if op == "first_1" {
+        let _ = try st.table.receive_data(1, true, 0, [4u8, 1, 2])
+    } else if op == "data_1" {
+        let _ = try st.table.receive_data(1, false, 0, [3u8, 4])
+    } else if op == "first_2" {
+        let _ = try st.table.receive_data(2, true, 0, [4u8, 5, 6])
+    } else if op == "data_2" {
+        let _ = try st.table.receive_data(2, false, 0, [7u8, 8])
+    } else if op == "close_1" {
+        let _ = st.table.close(1)
+    } else if op == "close_2" {
+        let _ = st.table.close(2)
+    }
+
+    if st.table.name_of(0).is_some() {
+        st.last_fail_name = "dynvc-table-id0-present"
+        st.last_fail_msg = "id 0 present in ChannelTable"
+    }
+    let a_id = st.table.id_of("a")
+    let b_id = st.table.id_of("b")
+    if a_id is .Some(id) && st.table.name_of(id) != .Some("a") {
+        st.last_fail_name = "dynvc-table-bijection-a"
+        st.last_fail_msg = "id_of(a)=$id but name_of($id) != Some(a)"
+    }
+    if b_id is .Some(id) && st.table.name_of(id) != .Some("b") {
+        st.last_fail_name = "dynvc-table-bijection-b"
+        st.last_fail_msg = "id_of(b)=$id but name_of($id) != Some(b)"
+    }
+    if a_id is .Some(ia) && b_id is .Some(ib) && ia == ib {
+        st.last_fail_name = "dynvc-table-dup-id"
+        st.last_fail_msg = "names a and b share id $ia"
+    }
+    if st.bug_planted && op == "open_2_a" {
+        st.last_fail_name = "planted-table-bug"
+        st.last_fail_msg = "planted bug fired"
+    }
+}
+
+// --- Model 15: codec_rfx Context & Frame lifecycle ---
+
+priv struct RfxModelState {
+    priv ctx: codec_rfx.Context
+    priv frame: codec_rfx.Frame
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+pub fn RfxModelState.new(bug: Option<str>) -> RfxModelState {
+    RfxModelState {
+        ctx: codec_rfx.Context.new(),
+        frame: codec_rfx.Frame.new(),
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-rfx"),
+    }
+}
+
+priv fn rfx_choices() -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let first = true
+    out.push_str("{\"choices\":[")
+    push_choice(mut out, mut first, "valid_header_empty", 2)
+    push_choice(mut out, mut first, "valid_rlgr1", 2)
+    push_choice(mut out, mut first, "valid_rlgr3", 2)
+    push_choice(mut out, mut first, "bad_sync", 1)
+    push_choice(mut out, mut first, "bad_dims", 1)
+    push_choice(mut out, mut first, "bad_entropy", 1)
+    push_choice(mut out, mut first, "bad_block_len", 1)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn push_rfx_block(mut out: std.bytes.Bytes, bt: u16, body: [u8]) {
+    out.push_u16_le(bt)
+    out.push_u32_le((6 + body.len()).to_u32())
+    if body.len() > 0 { out.push_bytes(body) }
+}
+
+priv fn build_rfx_msg(entropy: u16, w: u16, h: u16, bad_sync: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let sync = std.bytes.Bytes.with_capacity(6)
+    sync.push_u32_le(if bad_sync { 0xDEADBEEF } else { codec_rfx.SYNC_MAGIC })
+    sync.push_u16_le(codec_rfx.VERSION_1_0)
+    push_rfx_block(mut out, codec_rfx.BLOCK_SYNC, sync.view_of())
+
+    let ch = std.bytes.Bytes.with_capacity(6)
+    ch.push_byte(1)
+    ch.push_byte(0)
+    ch.push_u16_le(w)
+    ch.push_u16_le(h)
+    push_rfx_block(mut out, codec_rfx.BLOCK_CHANNELS, ch.view_of())
+
+    let ctx_b = std.bytes.Bytes.with_capacity(7)
+    ctx_b.push_byte(1)
+    ctx_b.push_byte(0xFF)
+    ctx_b.push_byte(0)
+    ctx_b.push_u16_le(64)
+    ctx_b.push_u16_le(entropy << 9)
+    push_rfx_block(mut out, codec_rfx.BLOCK_CONTEXT, ctx_b.view_of())
+
+    let fb = std.bytes.Bytes.with_capacity(8)
+    fb.push_byte(1)
+    fb.push_byte(0)
+    fb.push_u32_le(7)
+    fb.push_u16_le(0)
+    push_rfx_block(mut out, codec_rfx.BLOCK_FRAME_BEGIN, fb.view_of())
+
+    let fe = std.bytes.Bytes.with_capacity(2)
+    fe.push_byte(1)
+    fe.push_byte(0)
+    push_rfx_block(mut out, codec_rfx.BLOCK_FRAME_END, fe.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn rfx_act(mut st: RfxModelState, op: str) {
+    if op == "valid_header_empty" {
+        let msg = build_rfx_msg(codec_rfx.ENTROPY_RLGR1, 64, 64, false)
+        let res = try codec_rfx.parse_rfx_message_into(msg.view_of(), mut st.ctx, mut st.frame)
+        if res.is_err() {
+            st.last_fail_name = "rfx-valid-empty-failed"
+            st.last_fail_msg = "valid header-only RFX message failed"
+        } else if st.frame.tiles.len() != 0 || st.frame.frame_idx != 7 {
+            st.last_fail_name = "rfx-valid-empty-bad-frame"
+            st.last_fail_msg = "unexpected tiles=${st.frame.tiles.len()} idx=${st.frame.frame_idx}"
+        }
+    } else if op == "valid_rlgr1" {
+        let msg = build_rfx_msg(codec_rfx.ENTROPY_RLGR1, 128, 64, false)
+        let res = try codec_rfx.parse_rfx_message_into(msg.view_of(), mut st.ctx, mut st.frame)
+        if res.is_ok() && (st.ctx.entropy_mode != codec_rfx.RLGR1 || st.ctx.width != 128) {
+            st.last_fail_name = "rfx-rlgr1-ctx-mismatch"
+            st.last_fail_msg = "ctx mismatch after RLGR1"
+        }
+    } else if op == "valid_rlgr3" {
+        let msg = build_rfx_msg(codec_rfx.ENTROPY_RLGR3, 64, 128, false)
+        let res = try codec_rfx.parse_rfx_message_into(msg.view_of(), mut st.ctx, mut st.frame)
+        if res.is_ok() && (st.ctx.entropy_mode != codec_rfx.RLGR3 || st.ctx.height != 128) {
+            st.last_fail_name = "rfx-rlgr3-ctx-mismatch"
+            st.last_fail_msg = "ctx mismatch after RLGR3"
+        }
+    } else if op == "bad_sync" {
+        let msg = build_rfx_msg(codec_rfx.ENTROPY_RLGR1, 64, 64, true)
+        if (try codec_rfx.parse_rfx_message_into(msg.view_of(), mut st.ctx, mut st.frame)).is_ok() {
+            st.last_fail_name = "rfx-bad-sync-accepted"
+            st.last_fail_msg = "accepted invalid RFX sync magic"
+        }
+    } else if op == "bad_dims" {
+        let msg = build_rfx_msg(codec_rfx.ENTROPY_RLGR1, 0, 64, false)
+        if (try codec_rfx.parse_rfx_message_into(msg.view_of(), mut st.ctx, mut st.frame)).is_ok() {
+            st.last_fail_name = "rfx-zero-dim-accepted"
+            st.last_fail_msg = "accepted 0x64 RFX channel dims"
+        }
+    } else if op == "bad_entropy" {
+        let msg = build_rfx_msg(0x0F, 64, 64, false)
+        if (try codec_rfx.parse_rfx_message_into(msg.view_of(), mut st.ctx, mut st.frame)).is_ok() {
+            st.last_fail_name = "rfx-bad-entropy-accepted"
+            st.last_fail_msg = "accepted invalid RFX entropy mode"
+        }
+    } else if op == "bad_block_len" {
+        let msg: [u8; 6] = [0xC0, 0xCC, 0xFF, 0x00, 0x00, 0x00]
+        if (try codec_rfx.parse_rfx_message_into(msg, mut st.ctx, mut st.frame)).is_ok() {
+            st.last_fail_name = "rfx-bad-block-len-accepted"
+            st.last_fail_msg = "accepted truncated RFX block"
+        }
+    }
+    if st.bug_planted && op == "bad_sync" {
+        st.last_fail_name = "planted-rfx-bug"
+        st.last_fail_msg = "planted bug fired"
+    }
+}
+
+// --- Model 16: auth.NtlmSecurity poisoning & CredSSP downgrade ---
+
+priv struct AuthModelState {
+    priv sender: Option<auth.NtlmSecurity>
+    priv receiver: Option<auth.NtlmSecurity>
+    priv ever_poisoned: bool
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+priv fn make_ntlm_pair() -> Option<(auth.NtlmSecurity, auth.NtlmSecurity)> {
+    let ck: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let sk: [u8; 16] = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+    let cs: [u8; 16] = [0x11; 16]
+    let ss: [u8; 16] = [0x22; 16]
+    let s = (try auth.NtlmSecurity.new(ck, sk, cs, ss)).ok()?
+    let r = (try auth.NtlmSecurity.new(sk, ck, ss, cs)).ok()?
+    .Some((s, r))
+}
+
+pub fn AuthModelState.new(bug: Option<str>) -> AuthModelState {
+    let sender: Option<auth.NtlmSecurity> = .None
+    let receiver: Option<auth.NtlmSecurity> = .None
+    if make_ntlm_pair() is .Some((a, b)) {
+        sender = .Some(a)
+        receiver = .Some(b)
+    }
+    AuthModelState {
+        sender,
+        receiver,
+        ever_poisoned: false,
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-auth"),
+    }
+}
+
+priv fn auth_choices() -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let first = true
+    out.push_str("{\"choices\":[")
+    push_choice(mut out, mut first, "recv_valid", 3)
+    push_choice(mut out, mut first, "recv_bad_mac", 1)
+    push_choice(mut out, mut first, "recv_bad_seq", 1)
+    push_choice(mut out, mut first, "recv_truncated", 1)
+    push_choice(mut out, mut first, "credssp_check", 1)
+    push_choice(mut out, mut first, "wipe", 1)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn auth_act(mut st: AuthModelState, op: str) {
+    let s_opt = std.mem.replace(mut st.sender, .None)
+    let r_opt = std.mem.replace(mut st.receiver, .None)
+    let .Some(sender) = s_opt else { return }
+    let .Some(receiver) = r_opt else {
+        st.sender = .Some(sender)
+        return
+    }
+    if op == "recv_valid" {
+        let sealed = sender.gss_encrypt(b"tear-ntlm")
+        let res = try receiver.unseal(sealed.view_of())
+        if st.ever_poisoned && res.is_ok() {
+            st.last_fail_name = "auth-poisoned-accepted"
+            st.last_fail_msg = "poisoned NtlmSecurity accepted a message"
+        } else if !st.ever_poisoned && res is .Ok(plain) && !std.bytes.eq(plain.view_of(), b"tear-ntlm") {
+            st.last_fail_name = "auth-plaintext-mismatch"
+            st.last_fail_msg = "unsealed plaintext did not match"
+        }
+    } else if op == "recv_bad_mac" {
+        let sealed = sender.gss_encrypt(b"tear-ntlm")
+        sealed[4] ^= 0xFF
+        if (try receiver.unseal(sealed.view_of())).is_ok() {
+            st.last_fail_name = "auth-bad-mac-accepted"
+            st.last_fail_msg = "accepted tampered MAC"
+        }
+        st.ever_poisoned = true
+    } else if op == "recv_bad_seq" {
+        let sealed = sender.gss_encrypt(b"tear-ntlm")
+        sealed[12] ^= 0x01
+        if (try receiver.unseal(sealed.view_of())).is_ok() {
+            st.last_fail_name = "auth-bad-seq-accepted"
+            st.last_fail_msg = "accepted tampered sequence number"
+        }
+        st.ever_poisoned = true
+    } else if op == "recv_truncated" {
+        if (try receiver.unseal(b"\x01\x00\x00")).is_ok() {
+            st.last_fail_name = "auth-trunc-accepted"
+            st.last_fail_msg = "accepted truncated token"
+        }
+        st.ever_poisoned = true
+    } else if op == "credssp_check" {
+        if (try auth.validate_credssp_version(6, 5)).is_ok() {
+            st.last_fail_name = "auth-credssp-downgrade-accepted"
+            st.last_fail_msg = "CredSSP accepted downgrade 6->5"
+        }
+        if (try auth.validate_credssp_version(1, 6)).is_ok() {
+            st.last_fail_name = "auth-credssp-v1-accepted"
+            st.last_fail_msg = "CredSSP accepted v1"
+        }
+        let nonce: [u8; 4] = [1, 2, 3, 4]
+        let pk: [u8; 4] = [9, 8, 7, 6]
+        let c_pka = auth.compute_client_pub_key_auth(6, pk, nonce)
+        if c_pka.len() != 32 {
+            st.last_fail_name = "auth-credssp-v6-pka-len"
+            st.last_fail_msg = "expected 32-byte v6 pubKeyAuth hash"
+        }
+    } else if op == "wipe" {
+        receiver.wipe()
+        st.ever_poisoned = true
+    }
+    if st.ever_poisoned && !receiver.is_poisoned() {
+        st.last_fail_name = "auth-poison-cleared"
+        st.last_fail_msg = "NtlmSecurity.is_poisoned became false after poisoning"
+    }
+    if st.bug_planted && op == "wipe" {
+        st.last_fail_name = "planted-auth-bug"
+        st.last_fail_msg = "planted bug fired"
+    }
+    st.sender = .Some(sender)
+    st.receiver = .Some(receiver)
+}
+
+priv fn auth_is_poisoned(st: AuthModelState) -> bool {
+    match st.receiver {
+        .Some(r) => r.is_poisoned()
+        .None => false
+    }
+}
+
+priv fn auth_close(mut st: AuthModelState) {
+    let s_opt = std.mem.replace(mut st.sender, .None)
+    if move s_opt is .Some(s) { s.wipe() }
+    let r_opt = std.mem.replace(mut st.receiver, .None)
+    if move r_opt is .Some(r) { r.wipe() }
+}
+
+// --- Model 17: licensing.State MS-RDPELE lifecycle ---
+
+priv struct LicModelState {
+    priv st: licensing.State
+    priv has_keys: bool
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+pub fn LicModelState.new(bug: Option<str>) -> LicModelState {
+    LicModelState {
+        st: licensing.State.new(),
+        has_keys: false,
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-lic"),
+    }
+}
+
+priv fn lic_choices() -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let first = true
+    out.push_str("{\"choices\":[")
+    push_choice(mut out, mut first, "challenge_pdu", 2)
+    push_choice(mut out, mut first, "alert_valid_client", 2)
+    push_choice(mut out, mut first, "new_license", 2)
+    push_choice(mut out, mut first, "bad_magic", 1)
+    push_choice(mut out, mut first, "wipe", 1)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn lic_act(mut s: LicModelState, op: str) {
+    let cr: [u8; 32] = [0x11; 32]
+    let pm: [u8; 48] = [0x22; 48]
+    if op == "challenge_pdu" {
+        let body = std.bytes.Bytes.with_capacity(28)
+        body.push_u32_le(0)
+        body.push_u16_le(licensing.BB_ENCRYPTED_DATA_BLOB)
+        body.push_u16_le(4)
+        body.push_bytes([1u8, 2, 3, 4])
+        for _ in 0..16 { body.push_byte(0) }
+        if (try licensing.encode_licensing_pdu(licensing.LICENSE_PLATFORM_CHALLENGE, body.view_of())) is .Ok(pdu) {
+            let res = try s.st.handle_pdu_with_random(pdu.view_of(), "alice", "ws", cr, pm)
+            if !s.has_keys && !(res is .Err(.ChallengeBeforeRequest)) {
+                s.last_fail_name = "lic-challenge-before-request"
+                s.last_fail_msg = "expected ChallengeBeforeRequest when has_keys=false"
+            }
+        }
+    } else if op == "alert_valid_client" {
+        let body = std.bytes.Bytes.with_capacity(12)
+        body.push_u32_le(licensing.STATUS_VALID_CLIENT)
+        body.push_u32_le(0)
+        body.push_u16_le(0)
+        body.push_u16_le(0)
+        if (try licensing.encode_licensing_pdu(licensing.LICENSE_ERROR_ALERT, body.view_of())) is .Ok(pdu) {
+            let res = try s.st.handle_pdu_with_random(pdu.view_of(), "alice", "ws", cr, pm)
+            if !(res is .Ok(.Complete)) {
+                s.last_fail_name = "lic-alert-not-complete"
+                s.last_fail_msg = "STATUS_VALID_CLIENT did not return Complete"
+            }
+        }
+    } else if op == "new_license" {
+        if (try licensing.encode_licensing_pdu(licensing.LICENSE_NEW_LICENSE, b"\x00\x00\x00\x00")) is .Ok(pdu) {
+            let res = try s.st.handle_pdu_with_random(pdu.view_of(), "alice", "ws", cr, pm)
+            if !(res is .Ok(.Complete)) {
+                s.last_fail_name = "lic-new-not-complete"
+                s.last_fail_msg = "LICENSE_NEW_LICENSE did not return Complete"
+            }
+        }
+    } else if op == "bad_magic" {
+        if (try licensing.parse_licensing_pdu([0u8; 8])).is_ok() {
+            s.last_fail_name = "lic-bad-magic-accepted"
+            s.last_fail_msg = "parse_licensing_pdu accepted zero flags"
+        }
+    } else if op == "wipe" {
+        s.st.wipe()
+        s.has_keys = false
+    }
+    if s.bug_planted && op == "new_license" {
+        s.last_fail_name = "planted-lic-bug"
+        s.last_fail_msg = "planted bug fired"
+    }
+}
+
+priv fn lic_close(mut s: LicModelState) {
+    s.st.wipe()
+}
+
+// --- Model 18: rdp.Client events FIFO compaction, stream framing, fastpath/slowpath, disconnect ---
+
+priv struct EventsStreamState {
+    priv client: Option<rdp.Client>
+    priv expected_next: u64
+    priv next_push: u64
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+pub fn EventsStreamState.new(bug: Option<str>) -> EventsStreamState {
+    let cfg = rdp.ClientConfig.new("127.0.0.1:3389", "alice", "pw", 800, 600, 32)
+        .with_static_channel("fifo")
+    let c = rdp.Client.new(move cfg)
+    c.user_id = 1001
+    c.channel_id_map.insert("global", 1003)
+    c.channel_id_map.insert("fifo", 1005)
+    c.rebuild_static_by_id()
+    EventsStreamState {
+        client: .Some(c),
+        expected_next: 0,
+        next_push: 0,
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-events"),
+    }
+}
+
+priv fn events_choices() -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let first = true
+    out.push_str("{\"choices\":[")
+    push_choice(mut out, mut first, "push_1", 2)
+    push_choice(mut out, mut first, "push_20", 2)
+    push_choice(mut out, mut first, "pop_1", 3)
+    push_choice(mut out, mut first, "pop_16", 2)
+    push_choice(mut out, mut first, "fp_single", 1)
+    push_choice(mut out, mut first, "fp_multi", 1)
+    push_choice(mut out, mut first, "tpkt_trickle", 1)
+    push_choice(mut out, mut first, "close_idemp", 1)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn events_act(mut st: EventsStreamState, op: str) {
+    let slot = std.mem.replace(mut st.client, .None)
+    let .Some(c) = slot else { return }
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()), std.Log.Null } {
+        if op == "push_1" {
+            let b: [u8; 4] = [
+                st.next_push.to_u8(),
+                (st.next_push >> 8).to_u8(),
+                (st.next_push >> 16).to_u8(),
+                (st.next_push >> 24).to_u8(),
+            ]
+            let _ = try c.handle_static_channel_data(1005, svc_pkt(4, rdp.CHANNEL_FLAG_FIRST | rdp.CHANNEL_FLAG_LAST, b).view_of())
+            st.next_push += 1
+        } else if op == "push_20" {
+            for _ in 0..20 {
+                let b: [u8; 4] = [
+                    st.next_push.to_u8(),
+                    (st.next_push >> 8).to_u8(),
+                    (st.next_push >> 16).to_u8(),
+                    (st.next_push >> 24).to_u8(),
+                ]
+                let _ = try c.handle_static_channel_data(1005, svc_pkt(4, rdp.CHANNEL_FLAG_FIRST | rdp.CHANNEL_FLAG_LAST, b).view_of())
+                st.next_push += 1
+            }
+        } else if op == "pop_1" {
+            if c.pop_event() is .Some(.StaticChannelData { data, .. }) {
+                let got = std.bytes.load_u32_le(data.view_of(), 0).to_u64()
+                if got != st.expected_next {
+                    st.last_fail_name = "events-fifo-order"
+                    st.last_fail_msg = "got event $got != expected ${st.expected_next}"
+                }
+                st.expected_next += 1
+            } else if st.expected_next < st.next_push {
+                st.last_fail_name = "events-lost"
+                st.last_fail_msg = "pop_event returned None while expected=${st.expected_next} < next_push=${st.next_push}"
+            }
+        } else if op == "pop_16" {
+            for _ in 0..16 {
+                if c.pop_event() is .Some(.StaticChannelData { data, .. }) {
+                    let got = std.bytes.load_u32_le(data.view_of(), 0).to_u64()
+                    if got != st.expected_next {
+                        st.last_fail_name = "events-fifo-order"
+                        st.last_fail_msg = "got event $got != expected ${st.expected_next}"
+                        break
+                    }
+                    st.expected_next += 1
+                } else {
+                    break
+                }
+            }
+        } else if op == "fp_single" {
+            // Uncompressed fast-path update (code=1, len=2)
+            let fp: [u8; 5] = [0x01, 0x02, 0x00, 0xAA, 0xBB]
+            let res = try c.decompress_fastpath(fp)
+            if !(res is .Ok(v) && v.view_of().eq(fp)) {
+                st.last_fail_name = "fp-single-mismatch"
+                st.last_fail_msg = "uncompressed fast-path round-trip mismatch"
+            }
+        } else if op == "fp_multi" {
+            let fp: [u8; 10] = [0x01, 0x02, 0x00, 0x11, 0x22, 0x02, 0x02, 0x00, 0x33, 0x44]
+            let res = try c.decompress_fastpath(fp)
+            if !(res is .Ok(v) && v.view_of().eq(fp)) {
+                st.last_fail_name = "fp-multi-mismatch"
+                st.last_fail_msg = "multi uncompressed fast-path mismatch"
+            }
+        } else if op == "tpkt_trickle" {
+            if !c.closed {
+                Shared.with_mutex(pipe) { mut p =>
+                    p.max_chunk = 1
+                    p.push_rx([0x03, 0x00, 0x00, 0x07, 0xDE, 0xAD, 0xBE])
+                }
+                let out = std.bytes.Bytes.new()
+                let res = try c.receive_tpkt_into(mut out)
+                if !(res.is_ok() && out.view_of().eq([0xDEu8, 0xAD, 0xBE])) {
+                    st.last_fail_name = "tpkt-trickle-failed"
+                    st.last_fail_msg = "receive_tpkt_into failed under max_chunk=1"
+                }
+            }
+        } else if op == "close_idemp" {
+            c.close_in_place()
+            c.close_in_place()
+            if !c.is_closed() || !c.config.password.is_empty() {
+                st.last_fail_name = "close-not-idempotent-or-unwiped"
+                st.last_fail_msg = "close_in_place did not close or wipe password"
+            }
+        }
+        if c.events_pos >= 64 && c.events_pos * 2 >= c.events.len() {
+            st.last_fail_name = "events-not-compacted"
+            st.last_fail_msg = "events_pos=${c.events_pos} len=${c.events.len()} missed compaction"
+        }
+        if st.bug_planted && op == "fp_single" {
+            st.last_fail_name = "planted-events-bug"
+            st.last_fail_msg = "planted bug fired"
+        }
+    }
+    let prev = std.mem.replace(mut st.client, .Some(c))
+    if move prev is .Some(old) {
+        rdp.Client.abort(move old)
+    }
+}
+
+priv fn events_close(move st: EventsStreamState) {
+    let EventsStreamState { client, .. } = st
+    if move client is .Some(c) {
+        rdp.Client.abort(move c)
+    }
+}
+
+// --- Model 19: rdpedisp, rdpegfx, fastpath, codec, tpkt/x224/mcs/gcc/encoding/wire, tls_rdp ---
+
+priv struct CodecWireState {
+    priv pal: codec.Palette
+    priv bm_scratch: codec.BitmapScratch
+    priv pl_scratch: codec.PlanarScratch
+    priv ns_scratch: codec.NSCodecScratch
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+pub fn CodecWireState.new(bug: Option<str>) -> CodecWireState {
+    CodecWireState {
+        pal: codec.Palette.default_system(),
+        bm_scratch: codec.BitmapScratch.new(),
+        pl_scratch: codec.PlanarScratch.new(),
+        ns_scratch: codec.NSCodecScratch.new(),
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-wire"),
+    }
+}
+
+priv fn codec_wire_choices() -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let first = true
+    out.push_str("{\"choices\":[")
+    push_choice(mut out, mut first, "rdpedisp_clamp", 2)
+    push_choice(mut out, mut first, "rdpedisp_caps_sat", 1)
+    push_choice(mut out, mut first, "rdpegfx_avc_roundtrip", 2)
+    push_choice(mut out, mut first, "fastpath_parse", 2)
+    push_choice(mut out, mut first, "codec_planar_ns", 2)
+    push_choice(mut out, mut first, "framing_roundtrip", 2)
+    push_choice(mut out, mut first, "tls_rdp_helpers", 1)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn codec_wire_act(mut st: CodecWireState, op: str) {
+    if op == "rdpedisp_clamp" {
+        let enc = rdpedisp.MonitorLayoutPdu.single(101, 9000).encode()
+        match (try rdpedisp.parse_monitor_layout(enc.view_of())) {
+            .Ok(parsed) => {
+                if parsed.monitors.len() != 1 || parsed.monitors[0].width != 200 || parsed.monitors[0].height != 8192 {
+                    st.last_fail_name = "rdpedisp-clamp-mismatch"
+                    st.last_fail_msg = "expected clamped 200x8192"
+                }
+            }
+            .Err(_) => {
+                st.last_fail_name = "rdpedisp-parse-failed"
+                st.last_fail_msg = "valid encoded MonitorLayoutPdu failed parse"
+            }
+        }
+    } else if op == "rdpedisp_caps_sat" {
+        let caps = rdpedisp.CapsPdu {
+            max_num_monitors: 0xFFFF,
+            max_monitor_area_factor_a: 0xFFFF,
+            max_monitor_area_factor_b: 0xFFFF,
+            max_monitor_area_size: 0,
+        }.encode()
+        match (try rdpedisp.parse_caps(caps.view_of())) {
+            .Ok(p) => {
+                if p.max_monitor_area_size != std.u32.MAX {
+                    st.last_fail_name = "rdpedisp-caps-no-sat"
+                    st.last_fail_msg = "expected saturated u32::MAX"
+                }
+            }
+            .Err(_) => {
+                st.last_fail_name = "rdpedisp-caps-failed"
+                st.last_fail_msg = "parse_caps failed on valid input"
+            }
+        }
+    } else if op == "rdpegfx_avc_roundtrip" {
+        let w2s1 = rdpegfx.build_wire_to_surface_1(
+            3, rdpegfx.CODEC_UNCOMPRESSED, rdpegfx.PIXEL_FORMAT_XRGB8888,
+            rdpegfx.Rect { left: 0, top: 0, right: 2, bottom: 2 },
+            [1u8, 2, 3, 4],
+        )
+        match (try rdpegfx.next_pdu(w2s1.view_of())) {
+            .Ok((hdr, payload, rest)) => {
+                if hdr.cmd_id != rdpegfx.CMD_WIRE_TO_SURFACE_1 || rest.len() != 0 {
+                    st.last_fail_name = "rdpegfx-next-pdu-bad"
+                    st.last_fail_msg = "unexpected header or trailing bytes"
+                }
+                if (try rdpegfx.parse_wire_to_surface_1(payload)).is_err() {
+                    st.last_fail_name = "rdpegfx-w2s1-parse-failed"
+                    st.last_fail_msg = "parse_wire_to_surface_1 failed"
+                }
+            }
+            .Err(_) => {
+                st.last_fail_name = "rdpegfx-next-pdu-err"
+                st.last_fail_msg = "next_pdu failed on valid w2s1"
+            }
+        }
+        // AVC444 lc=3 must be rejected
+        if (try rdpegfx.demux_avc444_spans([0x00, 0x00, 0x00, 0xC0, 0x01])).is_ok() {
+            st.last_fail_name = "rdpegfx-avc444-lc3-accepted"
+            st.last_fail_msg = "accepted invalid lc=3"
+        }
+    } else if op == "fastpath_parse" {
+        let buf = std.bytes.Bytes.new()
+        buf.push_byte(fastpath.UpdateCode.Synchronize.to_u8())
+        buf.push_u16_le(2)
+        buf.push_u16_le(0)
+        buf.push_byte(fastpath.UpdateCode.PtrNull.to_u8())
+        buf.push_u16_le(0)
+        match (try fastpath.parse_updates(buf.view_of())) {
+            .Ok(ups) => {
+                if ups.len() != 2 {
+                    st.last_fail_name = "fastpath-count-mismatch"
+                    st.last_fail_msg = "expected 2 updates, got ${ups.len()}"
+                }
+            }
+            .Err(_) => {
+                st.last_fail_name = "fastpath-parse-failed"
+                st.last_fail_msg = "parse_updates failed on valid stream"
+            }
+        }
+    } else if op == "codec_planar_ns" {
+        let dst = std.Vec.zeroed_u8(4 * 4 * 4)
+        let planar = std.bytes.Bytes.new()
+        planar.push_byte(codec.PLANAR_FLAG_NO_ALPHA)
+        for _ in 0..16 { planar.push_byte(0xAA) }
+        for _ in 0..16 { planar.push_byte(0x55) }
+        for _ in 0..16 { planar.push_byte(0x11) }
+        let res = try codec.decode_planar_into_with_scratch(
+            mut dst.slice_mut(0, dst.len()), 16, planar.view_of(), 4, 4, false, mut st.pl_scratch,
+        )
+        if res.is_err() || dst[0] != 0xAA || dst[1] != 0x55 || dst[2] != 0x11 || dst[3] != 0xFF {
+            st.last_fail_name = "codec-planar-mismatch"
+            st.last_fail_msg = "planar decode pixel mismatch"
+        }
+        // Truncated NSCodec must error cleanly without panicking.
+        if (try codec.decode_nscodec_into_with_scratch(
+            mut dst.slice_mut(0, dst.len()), 16, [0u8; 4], 4, 4, true, mut st.ns_scratch,
+        )).is_ok() {
+            st.last_fail_name = "codec-nscodec-trunc-accepted"
+            st.last_fail_msg = "truncated NSCodec accepted"
+        }
+    } else if op == "framing_roundtrip" {
+        // MCS SendDataRequest/Indication + X.224 + TPKT + GCC + encoding PER/BER + wire ByteBufReader
+        let ind = std.bytes.Bytes.new()
+        ind.push_byte(mcs.APP_SEND_DATA_INDICATION << 2)
+        ind.push_u16_be(0)
+        ind.push_u16_be(1003)
+        ind.push_byte(0x70)
+        ind.push_byte(2)
+        ind.push_bytes([0xCAu8, 0xFE])
+        match (try mcs.decode_send_data_indication(ind.view_of())) {
+            .Ok((ch, off, len)) => {
+                if ch != 1003 || len != 2 || ind.view_of()[off] != 0xCA {
+                    st.last_fail_name = "mcs-decode-mismatch"
+                    st.last_fail_msg = "mcs indication mismatch"
+                }
+            }
+            .Err(_) => {
+                st.last_fail_name = "mcs-decode-failed"
+                st.last_fail_msg = "valid MCS indication failed"
+            }
+        }
+        // GCC encode request
+        if (try gcc.encode_conference_create_request([1u8, 2, 3, 4])).is_err() {
+            st.last_fail_name = "gcc-encode-failed"
+            st.last_fail_msg = "gcc encode failed"
+        }
+        // Encoding BER integer round-trip
+        let ber = std.bytes.Bytes.new()
+        encoding.ber_write_integer_into(12345, mut ber)
+        let br = std.bytes.Reader.new(ber.view_of())
+        match (try encoding.ber_read_integer(mut br)) {
+            .Ok(v) => {
+                if v != 12345 {
+                    st.last_fail_name = "ber-int-mismatch"
+                    st.last_fail_msg = "ber read $v != 12345"
+                }
+            }
+            .Err(_) => {
+                st.last_fail_name = "ber-int-failed"
+                st.last_fail_msg = "ber_read_integer failed"
+            }
+        }
+        // X.224 + TPKT header bounds
+        if (try tpkt.parse_header([0x03, 0x00, 0x00, 0x03])).is_ok() {
+            st.last_fail_name = "tpkt-short-len-accepted"
+            st.last_fail_msg = "tpkt accepted length < 4"
+        }
+        if (try x224.decode_data_header([0x02, 0xF0, 0x80])).is_err() {
+            st.last_fail_name = "x224-data-hdr-failed"
+            st.last_fail_msg = "x224 valid data header failed"
+        }
+        // wire.ByteBufReader trickle check
+        let wr = wire.ByteBufReader.from_bytes([1u8, 2, 3])
+        if wr.buffered_len() != 3 {
+            st.last_fail_name = "wire-reader-len"
+            st.last_fail_msg = "expected buffered_len=3"
+        }
+    } else if op == "tls_rdp_helpers" {
+        if !tls_rdp.is_ip_literal("127.0.0.1") || tls_rdp.is_ip_literal("example.com") {
+            st.last_fail_name = "tls-ip-literal-mismatch"
+            st.last_fail_msg = "is_ip_literal wrong"
+        }
+        let sni = tls_rdp.resolve_server_name("", "example.com", false)
+        if sni != "example.com" {
+            st.last_fail_name = "tls-resolve-sni"
+            st.last_fail_msg = "resolve_server_name returned $sni"
+        }
+        let c_rand: [u8; 32] = [1; 32]
+        let x_priv: [u8; 32] = [2; 32]
+        let p256: [u8; 32] = [3; 32]
+        let p384: [u8; 48] = [4; 48]
+        match (try tls_rdp.Tls12Client.new("example.com", c_rand, x_priv, p256, p384)) {
+            .Ok(cl) => {
+                let tx = std.bytes.Bytes.new()
+                cl.write_client_hello(mut tx)
+                if tx.len() < 40 || tx.byte(0) != 0x16 {
+                    st.last_fail_name = "tls12-ch-bad"
+                    st.last_fail_msg = "TLS 1.2 ClientHello malformed"
+                }
+                cl.wipe()
+            }
+            .Err(_) => {
+                st.last_fail_name = "tls12-new-failed"
+                st.last_fail_msg = "Tls12Client.new failed"
+            }
+        }
+    }
+    if st.bug_planted && op == "framing_roundtrip" {
+        st.last_fail_name = "planted-wire-bug"
+        st.last_fail_msg = "planted bug fired"
+    }
+}
+
+// --- Model 20: rdp.Client connect validation & DemandActive clamping ---
+
+priv struct ConnectCapsState {
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+pub fn ConnectCapsState.new(bug: Option<str>) -> ConnectCapsState {
+    ConnectCapsState {
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-connect"),
+    }
+}
+
+priv fn connect_choices() -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let first = true
+    out.push_str("{\"choices\":[")
+    push_choice(mut out, mut first, "empty_addr", 1)
+    push_choice(mut out, mut first, "zero_dims", 1)
+    push_choice(mut out, mut first, "reject_plaintext_downgrade", 2)
+    push_choice(mut out, mut first, "bad_demand_active", 1)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn connect_act(mut st: ConnectCapsState, op: str) {
+    let pipe_raw = wire.MemPipe.new()
+    if op == "reject_plaintext_downgrade" {
+        // TPKT(19) + X.224 CC + RDP_NEG_RSP selecting PROTOCOL_RDP (0)
+        pipe_raw.push_rx([
+            0x03, 0x00, 0x00, 0x13,
+            0x0E, 0xD0, 0x00, 0x00, 0x12, 0x34, 0x00,
+            0x02, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ])
+    }
+    let pipe = Shared.new(Mutex.new(pipe_raw))
+    defer Shared.release_mutex(move pipe)
+    provide {
+        wire.Transport.Memory(pipe.share()),
+        wire.CertVerifier.RejectAll,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.TlsRoots.Empty,
+        std.Log.Null,
+    } {
+        if op == "empty_addr" {
+            let c = rdp.Client.new(rdp.ClientConfig.new("   ", "u", "p", 800, 600, 32))
+            let r = try c.connect()
+            rdp.Client.abort(move c)
+            if !(r is .Err(.InvalidConfig { .. })) {
+                st.last_fail_name = "connect-empty-addr-not-rejected"
+                st.last_fail_msg = "expected InvalidConfig for blank addr"
+            }
+        } else if op == "zero_dims" {
+            let c = rdp.Client.new(rdp.ClientConfig.new("127.0.0.1", "u", "p", 0, 600, 32))
+            let r = try c.connect()
+            rdp.Client.abort(move c)
+            if !(r is .Err(.InvalidDimensions(_))) {
+                st.last_fail_name = "connect-zero-dims-not-rejected"
+                st.last_fail_msg = "expected InvalidDimensions for 0x600"
+            }
+        } else if op == "reject_plaintext_downgrade" {
+            let c = rdp.Client.new(rdp.ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+            let r = try c.connection_initiation()
+            rdp.Client.abort(move c)
+            if !(r is .Err(.ProtocolDowngrade { .. })) {
+                st.last_fail_name = "connect-downgrade-not-rejected"
+                st.last_fail_msg = "expected ProtocolDowngrade for PROTOCOL_RDP response"
+            }
+        } else if op == "bad_demand_active" {
+            let c = rdp.Client.new(rdp.ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+            let r = try c.process_demand_active([0u8; 4])
+            rdp.Client.abort(move c)
+            if r.is_ok() {
+                st.last_fail_name = "connect-bad-demand-accepted"
+                st.last_fail_msg = "accepted truncated DemandActivePDU"
+            }
+        }
+    }
+    if st.bug_planted && op == "empty_addr" {
+        st.last_fail_name = "planted-connect-bug"
+        st.last_fail_msg = "planted bug fired"
+    }
+}

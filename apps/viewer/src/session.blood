@@ -533,11 +533,11 @@ priv fn run_single_session(
     defer rdp.TcpConn.release(move conn_poll)
 
     if insecure {
-        provide { wire.Transport.Tcp(move conn), wire.CertVerifier.AllowAll } {
+        provide { rdp.TcpTransport(move conn), wire.CertVerifier.AllowAll } {
             run_client_session(move config, conn_poll, screen, cmds)
         }
     } else {
-        provide { wire.Transport.Tcp(move conn), wire.CertVerifier.RejectAll } {
+        provide { rdp.TcpTransport(move conn), wire.CertVerifier.RejectAll } {
             run_client_session(move config, conn_poll, screen, cmds)
         }
     }
@@ -678,11 +678,11 @@ pub fn run_headless_screenshot(
     }
 
     if insecure {
-        provide { wire.Transport.Tcp(move conn), wire.CertVerifier.AllowAll } {
+        provide { rdp.TcpTransport(move conn), wire.CertVerifier.AllowAll } {
             run_screenshot_session(move config, out_path, max_frames)
         }
     } else {
-        provide { wire.Transport.Tcp(move conn), wire.CertVerifier.RejectAll } {
+        provide { rdp.TcpTransport(move conn), wire.CertVerifier.RejectAll } {
             run_screenshot_session(move config, out_path, max_frames)
         }
     }

@@ -1,0 +1,1051 @@
+namespace tear_hunt
+
+// Deep adversarial Tear models targeting subtle state, codec, framing, and boundary bugs.
+
+// --- Deep Model 1: codec_rfx cross-frame state & stale Frame.tiles ---
+
+priv fn build_rfx_real_msg(frame_idx: u32, w: u16, h: u16, tile_bad: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let sync = std.bytes.Bytes.with_capacity(6)
+    sync.push_u32_le(codec_rfx.SYNC_MAGIC)
+    sync.push_u16_le(codec_rfx.VERSION_1_0)
+    push_rfx_block(mut out, codec_rfx.BLOCK_SYNC, sync.view_of())
+
+    let ch = std.bytes.Bytes.with_capacity(6)
+    ch.push_byte(1)
+    ch.push_byte(0)
+    ch.push_u16_le(w)
+    ch.push_u16_le(h)
+    push_rfx_block(mut out, codec_rfx.BLOCK_CHANNELS, ch.view_of())
+
+    let ctx_b = std.bytes.Bytes.with_capacity(7)
+    ctx_b.push_byte(1)
+    ctx_b.push_byte(0xFF)
+    ctx_b.push_byte(0)
+    ctx_b.push_u16_le(64)
+    ctx_b.push_u16_le(codec_rfx.ENTROPY_RLGR1 << 9)
+    push_rfx_block(mut out, codec_rfx.BLOCK_CONTEXT, ctx_b.view_of())
+
+    let fb = std.bytes.Bytes.with_capacity(8)
+    fb.push_byte(1)
+    fb.push_byte(0)
+    fb.push_u32_le(frame_idx)
+    fb.push_u16_le(0)
+    push_rfx_block(mut out, codec_rfx.BLOCK_FRAME_BEGIN, fb.view_of())
+
+    let reg = std.bytes.Bytes.with_capacity(17)
+    reg.push_byte(1)
+    reg.push_byte(0)
+    reg.push_byte(0)
+    reg.push_u16_le(1)
+    reg.push_u16_le(0)
+    reg.push_u16_le(0)
+    reg.push_u16_le(64)
+    reg.push_u16_le(64)
+    reg.push_u16_le(codec_rfx.BLOCK_REGION_TYPE)
+    reg.push_u16_le(1)
+    push_rfx_block(mut out, codec_rfx.BLOCK_REGION, reg.view_of())
+
+    // Build a 1-tile tileset with 1 quant table (all 6s) and valid 3-byte all-zero RLGR1 streams.
+    let comp_len: u16 = if tile_bad { 2 } else { 3 }
+    let tile_len = 19 + (comp_len.to_u64() * 3)
+    let ts = std.bytes.Bytes.with_capacity(24 + tile_len)
+    ts.push_byte(1) // codecId
+    ts.push_byte(0) // channelId
+    ts.push_u16_le(codec_rfx.BLOCK_TILESET)
+    ts.push_u16_le(0) // idx
+    ts.push_u16_le(codec_rfx.ENTROPY_RLGR1 << 10)
+    ts.push_byte(1) // numQuant
+    ts.push_byte(64) // tileSize
+    ts.push_u16_le(1) // numTiles
+    ts.push_u32_le(tile_len.to_u32())
+    // Quant (5 bytes = ten 6s = 0x66)
+    for _ in 0..5 { ts.push_byte(0x66) }
+    // TS_RFX_TILE
+    ts.push_u16_le(codec_rfx.BLOCK_TILE)
+    ts.push_u32_le(tile_len.to_u32())
+    ts.push_byte(0) // qy
+    ts.push_byte(0) // qcb
+    ts.push_byte(0) // qcr
+    ts.push_u16_le(0) // tx
+    ts.push_u16_le(0) // ty
+    ts.push_u16_le(comp_len)
+    ts.push_u16_le(comp_len)
+    ts.push_u16_le(comp_len)
+    if tile_bad {
+        ts.push_bytes([0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+    } else {
+        ts.push_bytes([0u8, 0, 0, 0, 0, 0, 0, 0, 0])
+    }
+    push_rfx_block(mut out, codec_rfx.BLOCK_EXTENSION, ts.view_of())
+
+    let fe = std.bytes.Bytes.with_capacity(2)
+    fe.push_byte(1)
+    fe.push_byte(0)
+    push_rfx_block(mut out, codec_rfx.BLOCK_FRAME_END, fe.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct DeepRfxState {
+    priv ctx: codec_rfx.Context
+    priv frame: codec_rfx.Frame
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+pub fn DeepRfxState.new(bug: Option<str>) -> DeepRfxState {
+    DeepRfxState {
+        ctx: codec_rfx.Context.new(),
+        frame: codec_rfx.Frame.new(),
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-deep-rfx"),
+    }
+}
+
+priv fn deep_rfx_choices() -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let first = true
+    out.push_str("{\"choices\":[")
+    push_choice(mut out, mut first, "valid_frame_1", 2)
+    push_choice(mut out, mut first, "fail_frame_2_bad_tile", 2)
+    push_choice(mut out, mut first, "fail_frame_3_bad_dims", 1)
+    push_choice(mut out, mut first, "trailing_garbage_3b", 1)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn deep_rfx_act(mut st: DeepRfxState, op: str) {
+    if op == "valid_frame_1" {
+        let msg = build_rfx_real_msg(1, 64, 64, false)
+        let res = try codec_rfx.parse_rfx_message_into(msg.view_of(), mut st.ctx, mut st.frame)
+        if res.is_err() {
+            st.last_fail_name = "rfx-seed-frame-invalid"
+            st.last_fail_msg = "valid_frame_1 unexpectedly failed to parse"
+        }
+    } else if op == "fail_frame_2_bad_tile" {
+        // Put frame_idx=2 and a bad tile (or truncated TS_RFX_TILE inside tileset after valid FRAME_BEGIN + REGION)
+        let msg = build_rfx_real_msg(2, 64, 64, true)
+        // Corrupt the last 2 bytes of the tileset to force an error during decode or parse
+        let n = msg.len()
+        let cut = msg[0..n - 10]
+        let prev_tiles = st.frame.tiles.len()
+        let prev_idx = st.frame.frame_idx
+        let res = try codec_rfx.parse_rfx_message_into(cut, mut st.ctx, mut st.frame)
+        if res.is_err() && prev_tiles > 0 && st.frame.frame_idx != prev_idx && st.frame.tiles.len() > 0 {
+            st.last_fail_name = "rfx-error-leaves-mixed-frame-state"
+            st.last_fail_msg = "parse_rfx_message_into failed: frame_idx updated from $prev_idx to ${st.frame.frame_idx} while frame.tiles kept ${st.frame.tiles.len()} stale tile(s)"
+        }
+    } else if op == "fail_frame_3_bad_dims" {
+        let msg = build_rfx_real_msg(3, 0, 64, false)
+        let prev_tiles = st.frame.tiles.len()
+        let res = try codec_rfx.parse_rfx_message_into(msg.view_of(), mut st.ctx, mut st.frame)
+        if res.is_err() && prev_tiles > 0 && st.frame.rects.len() == 0 && st.frame.tiles.len() > 0 {
+            st.last_fail_name = "rfx-error-clears-rects-keeps-tiles"
+            st.last_fail_msg = "parse_rfx_message_into failed on bad dims yet cleared rects while leaving ${st.frame.tiles.len()} stale tile(s)"
+        }
+    } else if op == "trailing_garbage_3b" {
+        let msg = build_rfx_real_msg(4, 64, 64, false)
+        let b = std.bytes.Bytes.from_vec(move msg)
+        b.push_bytes([0xDEu8, 0xAD, 0xBE])
+        let res = try codec_rfx.parse_rfx_message_into(b.view_of(), mut st.ctx, mut st.frame)
+        if res.is_ok() {
+            // Document if trailing < 6 bytes are silently ignored
+        }
+    }
+    if st.bug_planted && op == "valid_frame_1" {
+        st.last_fail_name = "planted-deep-rfx-bug"
+        st.last_fail_msg = "planted bug fired"
+    }
+}
+
+// --- Deep Model 2: codec_progressive multi-tile partial failure ---
+
+priv fn build_prog_partial_fail_msg() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    // WBT_FRAME_BEGIN (len=12)
+    out.push_u16_le(codec_progressive.BLOCK_FRAME_BEGIN)
+    out.push_u32_le(12)
+    out.push_u32_le(1)
+    out.push_u16_le(0)
+
+    // Tile 0: valid TILE_SIMPLE at (0,0), qIdx=[0,0,0], flags=0, 3 zero bytes per plane (all-zero RLGR1).
+    let t0 = std.bytes.Bytes.with_capacity(40)
+    t0.push_u16_le(codec_progressive.BLOCK_TILE_SIMPLE)
+    t0.push_u32_le(31)
+    t0.push_byte(0) // qIdxY
+    t0.push_byte(0) // qIdxCb
+    t0.push_byte(0) // qIdxCr
+    t0.push_u16_le(0) // xIdx
+    t0.push_u16_le(0) // yIdx
+    t0.push_byte(0) // flags
+    t0.push_u16_le(3) // yLen
+    t0.push_u16_le(3) // cbLen
+    t0.push_u16_le(3) // crLen
+    t0.push_u16_le(0) // tailLen
+    for _ in 0..9 { t0.push_byte(0) }
+
+    // Tile 1: invalid TILE_SIMPLE at (1,0) with qIdxY = 5 (out of range for 1 quant!).
+    let t1 = std.bytes.Bytes.with_capacity(32)
+    t1.push_u16_le(codec_progressive.BLOCK_TILE_SIMPLE)
+    t1.push_u32_le(22)
+    t1.push_byte(5) // bad qIdxY!
+    t1.push_byte(0)
+    t1.push_byte(0)
+    t1.push_u16_le(1) // xIdx
+    t1.push_u16_le(0) // yIdx
+    t1.push_byte(0)
+    t1.push_u16_le(0)
+    t1.push_u16_le(0)
+    t1.push_u16_le(0)
+    t1.push_u16_le(0)
+
+    let tile_data_size = t0.len() + t1.len()
+    let reg_body_len: u64 = 12 + 8 + 5 + tile_data_size
+    out.push_u16_le(codec_progressive.BLOCK_REGION)
+    out.push_u32_le((6 + reg_body_len).to_u32())
+    out.push_byte(64) // tileSize
+    out.push_u16_le(1) // numRects
+    out.push_byte(1) // numQuant
+    out.push_byte(0) // numProgQuant
+    out.push_byte(0) // flags
+    out.push_u16_le(2) // numTiles
+    out.push_u32_le(tile_data_size.to_u32())
+    // Rect (0,0,128,64)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(128)
+    out.push_u16_le(64)
+    // Quant (all 6s)
+    for _ in 0..5 { out.push_byte(0x66) }
+    out.push_bytes(t0.view_of())
+    out.push_bytes(t1.view_of())
+
+    // WBT_FRAME_END (len=6)
+    out.push_u16_le(codec_progressive.BLOCK_FRAME_END)
+    out.push_u32_le(6)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct DeepProgState {
+    priv dec: codec_progressive.Decoder
+    priv rgba: Vec<u8>
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+pub fn DeepProgState.new(bug: Option<str>) -> DeepProgState {
+    let d = codec_progressive.Decoder.new()
+    let _ = try d.create_surface(1, 128, 64)
+    DeepProgState {
+        dec: d,
+        rgba: std.Vec.zeroed_u8(128 * 64 * 4),
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-deep-prog"),
+    }
+}
+
+priv fn deep_prog_choices() -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    let first = true
+    out.push_str("{\"choices\":[")
+    push_choice(mut out, mut first, "partial_fail_region", 2)
+    push_choice(mut out, mut first, "reset_and_recreate", 1)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn deep_prog_act(mut st: DeepProgState, op: str) {
+    if op == "partial_fail_region" {
+        for i in 0..st.rgba.len() { st.rgba[i] = 0x5A }
+        let msg = build_prog_partial_fail_msg()
+        let res = try st.dec.decompress_into(1, msg.view_of(), mut st.rgba.slice_mut(0, st.rgba.len()), 128 * 4)
+        // codec_progressive intentionally draws valid sibling tiles and reports them in updated_rects()
+        // (matching FreeRDP and progressive_tests.blood). Invariant: dst[0] only changes if updated_rects() covers it.
+        if res.is_err() && st.rgba[0] != 0x5A && st.dec.updated_rects().len() == 0 {
+            st.last_fail_name = "prog-partial-error-unrecorded-blit"
+            st.last_fail_msg = "decompress_into mutated dst[0]=${st.rgba[0]} without recording updated_rects()"
+        }
+    } else if op == "reset_and_recreate" {
+        st.dec.reset()
+        let _ = try st.dec.create_surface(1, 128, 64)
+    }
+    if st.bug_planted && op == "reset_and_recreate" {
+        st.last_fail_name = "planted-deep-prog-bug"
+        st.last_fail_msg = "planted bug fired"
+    }
+}
+
+// --- Deep Model 3: rdp.Client Auto-Detect clock wrap, Connect/DemandActive huge dims, static_by_id stale ---
+
+priv struct DeepRdpState {
+    priv client: Option<rdp.Client>
+    priv mode: str
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+pub fn DeepRdpState.new(mode: str, bug: Option<str>) -> DeepRdpState {
+    let cfg = rdp.ClientConfig.new("127.0.0.1:3389", "alice", "pw", 800, 600, 32)
+        .with_static_channel("ch1")
+        .with_static_channel("ch2")
+        .with_audio(true)
+        .with_graphics(true)
+    let c = rdp.Client.new(move cfg)
+    c.user_id = 1001
+    c.channel_id_map.insert("global", 1003)
+    c.channel_id_map.insert("ch1", 1005)
+    c.rebuild_static_by_id()
+    DeepRdpState {
+        client: .Some(c),
+        mode: mode.clone(),
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-deep-rdp"),
+    }
+}
+
+priv fn deep_rdp_choices(st: DeepRdpState) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let first = true
+    out.push_str("{\"choices\":[")
+    if st.mode == "bw" {
+        push_choice(mut out, mut first, "bw_elapsed_u32_wrap", 1)
+    } else if st.mode == "dims" {
+        push_choice(mut out, mut first, "demand_active_65535", 1)
+    } else if st.mode == "static" {
+        push_choice(mut out, mut first, "static_map_added_late", 1)
+    } else if st.mode == "rdpsnd" {
+        push_choice(mut out, mut first, "rdpsnd_during_caps_exchange", 1)
+    } else if st.mode == "gfx" {
+        push_choice(mut out, mut first, "gfx_data_first_overwrite", 1)
+    } else {
+        push_choice(mut out, mut first, "bw_elapsed_u32_wrap", 2)
+        push_choice(mut out, mut first, "demand_active_65535", 2)
+        push_choice(mut out, mut first, "static_map_added_late", 2)
+        push_choice(mut out, mut first, "rdpsnd_during_caps_exchange", 2)
+        push_choice(mut out, mut first, "gfx_data_first_overwrite", 1)
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn deep_rdp_act(mut st: DeepRdpState, op: str) {
+    let slot = std.mem.replace(mut st.client, .None)
+    let .Some(c) = slot else { return }
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()), std.sys.Clock.Test, std.Log.Null } {
+        if op == "bw_elapsed_u32_wrap" {
+            std.sys.Clock.Test.reset()
+            let _ = try c.handle_autodetect(make_ad_req(pdu.AUTODETECT_BW_START, b"").view_of())
+            // Advance by 2^32 ms = 4_294_967_296 ms (wraps to 0 in u32!).
+            std.sys.Clock.Test.advance(std.time.millis(4_294_967_296))
+            let _ = try c.handle_autodetect(make_ad_req(pdu.AUTODETECT_BW_STOP, b"").view_of())
+            let tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+            // Last 8 bytes of BW_RESULTS_CONTINUOUS are time_ms(u32 LE) + bytes(u32 LE).
+            if tx.len() >= 8 {
+                let reported_ms = std.bytes.load_u32_le(tx.view_of(), tx.len() - 8)
+                if reported_ms == 0 {
+                    st.last_fail_name = "autodetect-elapsed-ms-u32-wrap"
+                    st.last_fail_msg = "BW_STOP wrapped elapsed_ms (2^32 ms) to u32 0 instead of saturating to u32::MAX"
+                }
+            }
+        } else if op == "demand_active_65535" {
+            let bmp = (try pdu.CapabilitySet.Bitmap(pdu.BitmapCapabilitySet.new(65535, 65535)).serialize()).ok() ?? []
+            let b = std.bytes.Bytes.with_capacity(64)
+            let source = b"RDP\x00"
+            b.push_u16_le(0) // placeholder totalLength
+            b.push_u16_le(0x0011)
+            b.push_u16_le(1001)
+            b.push_u32_le(0x00010001) // shareId
+            b.push_u16_le(source.len().to_u16())
+            b.push_u16_le((4 + bmp.len()).to_u16())
+            b.push_bytes(source)
+            b.push_u16_le(1)
+            b.push_u16_le(0)
+            b.push_bytes(bmp.view_of())
+            b.push_u32_le(0) // sessionId
+            b.put_u16_le(0, b.len().to_u16())
+            let res = try c.process_demand_active(b.view_of())
+            if res.is_ok() && (c.desktop_width == 65535 || c.desktop_height == 65535) {
+                st.last_fail_name = "demand-active-accepts-65535-dims"
+                st.last_fail_msg = "process_demand_active accepted ${c.desktop_width}x${c.desktop_height} without validate_framebuffer_dimensions"
+            } else if !(res is .Err(.InvalidDimensions { .. })) || c.desktop_width != 800 || c.desktop_height != 600 {
+                st.last_fail_name = "demand-active-unexpected-err"
+                st.last_fail_msg = "expected InvalidDimensions leaving 800x600 unchanged, got ${c.desktop_width}x${c.desktop_height}"
+            }
+        } else if op == "static_map_added_late" {
+            c.channel_id_map.insert("ch2", 1006)
+            let pkt = svc_pkt(2, rdp.CHANNEL_FLAG_FIRST | rdp.CHANNEL_FLAG_LAST, b"hi")
+            let res = try c.handle_static_channel_data(1006, pkt.view_of())
+            if res is .Ok(false) {
+                st.last_fail_name = "static-by-id-stale-cache"
+                st.last_fail_msg = "channel ch2 (1006) added to channel_id_map after rebuild_static_by_id was not recognized by handle_static_channel_data"
+            }
+        } else if op == "rdpsnd_during_caps_exchange" {
+            c.channel_id_map.insert(audio.CHANNEL_RDPSND.clone(), 1007)
+            c.rebuild_static_by_id()
+            // Build an MCS SendDataIndication on channel 1007 wrapping an RDPSND Close PDU.
+            let snd = audio.build_channel_pdu(audio.MSG_CLOSE, b"")
+            let mcs_pdu = std.bytes.Bytes.with_capacity(8 + snd.len())
+            mcs_pdu.push_byte(mcs.APP_SEND_DATA_INDICATION << 2)
+            mcs_pdu.push_u16_be(0)
+            mcs_pdu.push_u16_be(1007)
+            mcs_pdu.push_byte(0x70)
+            if snd.len() > 0x7F {
+                mcs_pdu.push_u16_be(snd.len().to_u16() | 0x8000)
+            } else {
+                mcs_pdu.push_byte(snd.len().to_u8())
+            }
+            mcs_pdu.push_bytes(snd.view_of())
+            let frame = std.bytes.Bytes.with_capacity(7 + mcs_pdu.len())
+            frame.push_byte(0x03)
+            frame.push_byte(0x00)
+            frame.push_u16_be((7 + mcs_pdu.len()).to_u16())
+            frame.push_bytes([0x02u8, 0xF0, 0x80])
+            frame.push_bytes(mcs_pdu.view_of())
+            Shared.with_mutex(pipe) { mut p => p.push_rx(frame.view_of()) }
+            let res = try c.capabilities_exchange()
+            // receive_io_into never dispatches c.rdpsnd_ch; it falls through to decompress_slowpath/DemandActive and fails!
+            let evs = c.drain_events()
+            let got_audio_close = false
+            for ev in evs {
+                if ev is .AudioClose {
+                    got_audio_close = true
+                }
+            }
+            if !got_audio_close && res.is_err() {
+                st.last_fail_name = "rdpsnd-breaks-caps-exchange"
+                st.last_fail_msg = "RDPSND PDU on rdpsnd_ch during capabilities_exchange was not dispatched to handle_rdpsnd and failed receive_io_into/DemandActive"
+            }
+        } else if op == "gfx_data_first_overwrite" {
+            let _ = try c.handle_drdynvc(build_dynvc_create(7, rdpegfx.CHANNEL_NAME).view_of())
+            let h1 = drdynvc.Header { cb_ch_id: 0, sp: 0, cmd: drdynvc.CMD_DATA_FIRST }.encode()
+            let _ = try c.handle_drdynvc([h1, 7u8, 10, 0xE0, 0x04, 'a', 'b'])
+            let _ = try c.handle_drdynvc([h1, 7u8, 0, 0xDE, 0xAD])
+            if c.display_control.gfx_active {
+                st.last_fail_name = "gfx-data-first-total0-kept-active"
+                st.last_fail_msg = "DATA_FIRST with total=0 left gfx_active=true"
+            }
+        }
+    }
+    if st.bug_planted && (op == "gfx_data_first_overwrite" || st.mode.len() > 0) {
+        st.last_fail_name = "planted-deep-rdp-bug"
+        st.last_fail_msg = "planted bug fired"
+    }
+    let prev = std.mem.replace(mut st.client, .Some(c))
+    if move prev is .Some(old) {
+        rdp.Client.abort(move old)
+    }
+}
+
+priv fn deep_rdp_close(move st: DeepRdpState) {
+    let DeepRdpState { client, .. } = st
+    if move client is .Some(c) {
+        rdp.Client.abort(move c)
+    }
+}
+
+// --- Deep Model 4: rdpedisp & framing bounds ---
+
+priv struct DeepEdidState {
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+pub fn DeepEdidState.new(bug: Option<str>) -> DeepEdidState {
+    DeepEdidState {
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-deep-disp-pdu"),
+    }
+}
+
+priv fn deep_edid_choices() -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    let first = true
+    out.push_str("{\"choices\":[")
+    push_choice(mut out, mut first, "caps_length_exceeds_slice", 2)
+    push_choice(mut out, mut first, "layout_length_mismatch", 1)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn deep_edid_act(mut st: DeepEdidState, op: str) {
+    if op == "caps_length_exceeds_slice" {
+        let buf = std.bytes.Bytes.with_capacity(20)
+        buf.push_u32_le(rdpedisp.PDU_TYPE_CAPS)
+        buf.push_u32_le(0xFFFF) // declared length 65535 > actual 20 bytes!
+        buf.push_u32_le(1)
+        buf.push_u32_le(1920)
+        buf.push_u32_le(1080)
+        if (try rdpedisp.parse_caps(buf.view_of())).is_ok() {
+            st.last_fail_name = "rdpedisp-caps-accepts-length-gt-slice"
+            st.last_fail_msg = "parse_caps accepted declared length=65535 on a 20-byte slice"
+        }
+    } else if op == "layout_length_mismatch" {
+        let buf = std.bytes.Bytes.with_capacity(56)
+        buf.push_u32_le(rdpedisp.PDU_TYPE_MONITOR_LAYOUT)
+        buf.push_u32_le(56)
+        buf.push_u32_le(40)
+        buf.push_u32_le(0)
+        for _ in 0..40 { buf.push_byte(0) }
+        let _ = try rdpedisp.parse_monitor_layout(buf.view_of())
+    }
+    if st.bug_planted && op == "layout_length_mismatch" {
+        st.last_fail_name = "planted-deep-disp-pdu-bug"
+        st.last_fail_msg = "planted bug fired"
+    }
+}
+
+// --- Deep Model 5: mppc randomized compressed round-trips & wraparound ---
+
+@overflow(wrap)
+priv fn mppc_rng_next(mut s: u64) -> u64 {
+    s = s * 6364136223846793005u64 + 1442695040888963407u64
+    s
+}
+
+priv fn bw_push(mut out: std.bytes.Bytes, mut acc: u64, mut nbits: u64, val: u64, width: u64) {
+    acc = (acc << width) | (val & ((1u64 << width) - 1))
+    nbits += width
+    while nbits >= 8 {
+        nbits -= 8
+        out.push_byte(((acc >> nbits) & 0xFF).to_u8())
+    }
+}
+
+priv fn bw_flush(mut out: std.bytes.Bytes, mut acc: u64, mut nbits: u64) {
+    if nbits > 0 {
+        out.push_byte(((acc << (8 - nbits)) & 0xFF).to_u8())
+        acc = 0
+        nbits = 0
+    }
+}
+
+priv fn encode_mppc_lit(mut out: std.bytes.Bytes, mut acc: u64, mut nbits: u64, b: u8) {
+    if b < 0x80 {
+        bw_push(mut out, mut acc, mut nbits, b.to_u64(), 8)
+    } else {
+        bw_push(mut out, mut acc, mut nbits, 0b10, 2)
+        bw_push(mut out, mut acc, mut nbits, (b & 0x7F).to_u64(), 7)
+    }
+}
+
+priv fn encode_mppc_match(mut out: std.bytes.Bytes, mut acc: u64, mut nbits: u64, big: bool, offset: u64, length: u64) {
+    if big {
+        if offset < 64 {
+            bw_push(mut out, mut acc, mut nbits, 0b11111, 5)
+            bw_push(mut out, mut acc, mut nbits, offset, 6)
+        } else if offset < 320 {
+            bw_push(mut out, mut acc, mut nbits, 0b11110, 5)
+            bw_push(mut out, mut acc, mut nbits, offset - 64, 8)
+        } else if offset < 2368 {
+            bw_push(mut out, mut acc, mut nbits, 0b1110, 4)
+            bw_push(mut out, mut acc, mut nbits, offset - 320, 11)
+        } else {
+            bw_push(mut out, mut acc, mut nbits, 0b110, 3)
+            bw_push(mut out, mut acc, mut nbits, offset - 2368, 16)
+        }
+    } else if offset < 64 {
+        bw_push(mut out, mut acc, mut nbits, 0b1111, 4)
+        bw_push(mut out, mut acc, mut nbits, offset, 6)
+    } else if offset < 320 {
+        bw_push(mut out, mut acc, mut nbits, 0b1110, 4)
+        bw_push(mut out, mut acc, mut nbits, offset - 64, 8)
+    } else {
+        bw_push(mut out, mut acc, mut nbits, 0b110, 3)
+        bw_push(mut out, mut acc, mut nbits, offset - 320, 13)
+    }
+    if length == 3 {
+        bw_push(mut out, mut acc, mut nbits, 0, 1)
+    } else {
+        let bits: u64 = 64 - length.leading_zeros()
+        let extra_bits = bits - 1
+        let ones = extra_bits - 1
+        for _ in 0..ones {
+            bw_push(mut out, mut acc, mut nbits, 1, 1)
+        }
+        bw_push(mut out, mut acc, mut nbits, 0, 1)
+        bw_push(mut out, mut acc, mut nbits, length - (1u64 << extra_bits), extra_bits)
+    }
+}
+
+priv struct DeepMppcState {
+    priv dec: mppc.Decompressor
+    priv rng: u64
+    priv big: bool
+    priv hist: Vec<u8>
+    priv pos: u64
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+pub fn DeepMppcState.new(bug: Option<str>) -> DeepMppcState {
+    DeepMppcState {
+        dec: mppc.Decompressor.new(),
+        rng: 0x123456789ABCDEFu64,
+        big: false,
+        hist: std.Vec.zeroed_u8(mppc.HISTORY_8K),
+        pos: 0,
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-deep-mppc"),
+    }
+}
+
+priv fn deep_mppc_choices() -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let first = true
+    out.push_str("{\"choices\":[")
+    push_choice(mut out, mut first, "pkt_lits_and_matches", 4)
+    push_choice(mut out, mut first, "pkt_offset_8192_wrap", 2)
+    push_choice(mut out, mut first, "pkt_overlap_short", 2)
+    push_choice(mut out, mut first, "pkt_front_clobber", 2)
+    push_choice(mut out, mut first, "pkt_flush", 1)
+    push_choice(mut out, mut first, "pkt_at_front", 1)
+    push_choice(mut out, mut first, "switch_mode", 1)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn deep_mppc_run_pkt(mut st: DeepMppcState, flags: u8, ops_count: u64, force_offset: u64) {
+    let h_len = if st.big { mppc.HISTORY_64K } else { mppc.HISTORY_8K }
+    if (flags & mppc.PACKET_AT_FRONT) != 0 {
+        st.pos = 0
+    }
+    if (flags & mppc.PACKET_FLUSHED) != 0 {
+        st.pos = 0
+        for i in 0..h_len { st.hist[i] = 0 }
+    }
+    let enc = std.bytes.Bytes.new()
+    let expected = std.bytes.Bytes.new()
+    let acc: u64 = 0
+    let nbits: u64 = 0
+    let sim_pos = st.pos
+    for _ in 0..ops_count {
+        if sim_pos + 64 >= h_len { break }
+        let r = mppc_rng_next(mut st.rng)
+        let do_match = (force_offset > 0) || ((r & 1) == 1 && sim_pos > 16)
+        if do_match {
+            let max_off = if h_len == mppc.HISTORY_64K { 65536u64 } else { 8192u64 }
+            let off: u64 = if force_offset > 0 {
+                if force_offset == 8192 && st.big { 65536u64 } else { force_offset }
+            } else {
+                let choices: [u64; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 16, 32]
+                let pick = choices[((r >> 8) % 10)]
+                if pick < max_off { pick } else { 1 }
+            }
+            let mlen: u64 = 3 + ((r >> 16) % 40)
+            if sim_pos + mlen >= h_len { break }
+            encode_mppc_match(mut enc, mut acc, mut nbits, st.big, off, mlen)
+            let mask = h_len - 1
+            for i in 0..mlen {
+                let b = st.hist[(sim_pos + h_len - (off & mask)) & mask]
+                st.hist[sim_pos] = b
+                expected.push_byte(b)
+                sim_pos += 1
+            }
+        } else {
+            let b = ((r >> 24) & 0xFF).to_u8()
+            encode_mppc_lit(mut enc, mut acc, mut nbits, b)
+            st.hist[sim_pos] = b
+            expected.push_byte(b)
+            sim_pos += 1
+        }
+    }
+    bw_flush(mut enc, mut acc, mut nbits)
+    let out = std.bytes.Bytes.new()
+    let res = try st.dec.decompress_into(enc.view_of(), flags, mut out)
+    if res is .Ok(n) {
+        if n != expected.len() || !std.bytes.eq(out.view_of(), expected.view_of()) {
+            st.last_fail_name = "mppc-roundtrip-mismatch"
+            st.last_fail_msg = "MPPC output mismatch (big=${st.big} force_off=$force_offset got=$n want=${expected.len()} pos=${st.pos})"
+        }
+    } else {
+        st.last_fail_name = "mppc-valid-stream-failed"
+        st.last_fail_msg = "MPPC rejected valid encoded stream (big=${st.big} force_off=$force_offset sim_pos=$sim_pos)"
+    }
+    st.pos = sim_pos
+}
+
+priv fn deep_mppc_act(mut st: DeepMppcState, op: str) {
+    let mode_flag = if st.big { mppc.PACKET_COMPR_TYPE_64K } else { mppc.PACKET_COMPR_TYPE_8K }
+    if op == "pkt_lits_and_matches" {
+        deep_mppc_run_pkt(mut st, mppc.PACKET_COMPRESSED | mode_flag, 8, 0)
+    } else if op == "pkt_offset_8192_wrap" {
+        deep_mppc_run_pkt(mut st, mppc.PACKET_COMPRESSED | mode_flag, 2, 8192)
+    } else if op == "pkt_overlap_short" {
+        let offs: [u64; 5] = [1, 2, 3, 5, 7]
+        let pick = offs[(mppc_rng_next(mut st.rng) >> 32) % 5]
+        deep_mppc_run_pkt(mut st, mppc.PACKET_COMPRESSED | mode_flag, 2, pick)
+    } else if op == "pkt_front_clobber" {
+        // Seed 32 distinct non-zero bytes in history, rewind with PACKET_AT_FRONT,
+        // emit short match (offset=4, length=5) which triggers SIMD u32x4 overwrite of hist[4..20],
+        // then emit a wrapped match (offset=8192) reading hist[9..19] to expose clobbered bytes.
+        let dec = mppc.Decompressor.new()
+        let enc1 = std.bytes.Bytes.new()
+        let acc1: u64 = 0
+        let nb1: u64 = 0
+        for i in 0..32u64 {
+            encode_mppc_lit(mut enc1, mut acc1, mut nb1, (0x21 + i).to_u8())
+        }
+        bw_flush(mut enc1, mut acc1, mut nb1)
+        let o1 = std.bytes.Bytes.new()
+        let _ = try dec.decompress_into(enc1.view_of(), mppc.PACKET_COMPRESSED | mppc.PACKET_FLUSHED | mppc.PACKET_COMPR_TYPE_8K, mut o1)
+        let enc2 = std.bytes.Bytes.new()
+        let acc2: u64 = 0
+        let nb2: u64 = 0
+        // 4 literals at pos 0..4, then match(offset=4, length=5) writing pos 4..9 (clobbers pos 9..20!).
+        encode_mppc_lit(mut enc2, mut acc2, mut nb2, 0x41)
+        encode_mppc_lit(mut enc2, mut acc2, mut nb2, 0x42)
+        encode_mppc_lit(mut enc2, mut acc2, mut nb2, 0x43)
+        encode_mppc_lit(mut enc2, mut acc2, mut nb2, 0x44)
+        encode_mppc_match(mut enc2, mut acc2, mut nb2, false, 4, 5)
+        // Wrapped match offset=8192 reads hist[9..19] (preserved tail should be 0x2A..0x33).
+        encode_mppc_match(mut enc2, mut acc2, mut nb2, false, 8192, 10)
+        bw_flush(mut enc2, mut acc2, mut nb2)
+        let o2 = std.bytes.Bytes.new()
+        let r2 = try dec.decompress_into(enc2.view_of(), mppc.PACKET_COMPRESSED | mppc.PACKET_AT_FRONT | mppc.PACKET_COMPR_TYPE_8K, mut o2)
+        if r2 is .Ok(19) {
+            let v = o2.view_of()
+            if v[9] != 0x2Au8 {
+                st.last_fail_name = "mppc-simd-fastpath-clobbers-history"
+                st.last_fail_msg = "offset=4 len=5 fast path overwrote preserved history at pos 9 (got ${v[9]}, expected 42)"
+            }
+        }
+    } else if op == "pkt_flush" {
+        deep_mppc_run_pkt(mut st, mppc.PACKET_COMPRESSED | mppc.PACKET_FLUSHED | mode_flag, 4, 0)
+    } else if op == "pkt_at_front" {
+        deep_mppc_run_pkt(mut st, mppc.PACKET_COMPRESSED | mppc.PACKET_AT_FRONT | mode_flag, 4, 0)
+    } else if op == "switch_mode" {
+        st.big = !st.big
+        let h_len = if st.big { mppc.HISTORY_64K } else { mppc.HISTORY_8K }
+        st.hist = std.Vec.zeroed_u8(h_len)
+        st.pos = 0
+        deep_mppc_run_pkt(mut st, mppc.PACKET_COMPRESSED | mppc.PACKET_FLUSHED | (if st.big { mppc.PACKET_COMPR_TYPE_64K } else { mppc.PACKET_COMPR_TYPE_8K }), 4, 0)
+    }
+    if st.bug_planted && op == "pkt_overlap_short" {
+        st.last_fail_name = "planted-deep-mppc-bug"
+        st.last_fail_msg = "planted bug fired"
+    }
+}
+
+// --- Deep Model 6: ZGFX 2.5 MiB ring wraparound & distance==0 raw blocks ---
+
+priv fn zgfx_bw_push(mut out: std.bytes.Bytes, mut acc: u64, mut nbits: u64, val: u64, width: u64) {
+    acc = (acc << width) | (val & ((1u64 << width) - 1))
+    nbits += width
+    while nbits >= 8 {
+        nbits -= 8
+        out.push_byte(((acc >> nbits) & 0xFF).to_u8())
+    }
+}
+
+priv fn zgfx_bw_finish(mut out: std.bytes.Bytes, mut acc: u64, mut nbits: u64) {
+    let pad: u8 = if nbits > 0 { (8 - nbits).to_u8() } else { 0 }
+    if nbits > 0 {
+        out.push_byte(((acc << (8 - nbits)) & 0xFF).to_u8())
+    }
+    out.push_byte(pad)
+}
+
+priv fn zgfx_make_raw_token_seg(prefix_lit: u8, raw_bytes: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16 + raw_bytes.len())
+    out.push_byte(codec_zgfx.SEGMENTED_SINGLE)
+    out.push_byte(codec_zgfx.PACKET_COMPRESSED)
+    let acc: u64 = 0
+    let nbits: u64 = 0
+    // 1 literal (9 bits: '0' + byte)
+    zgfx_bw_push(mut out, mut acc, mut nbits, prefix_lit.to_u64(), 9)
+    // Match token prefix for distance=0: 1 0001 (5 bits) + 5 value bits = 00000
+    zgfx_bw_push(mut out, mut acc, mut nbits, 0b10001, 5)
+    zgfx_bw_push(mut out, mut acc, mut nbits, 0, 5)
+    // 15-bit raw length
+    zgfx_bw_push(mut out, mut acc, mut nbits, raw_bytes.len(), 15)
+    // Align to byte boundary
+    if nbits > 0 {
+        let skip = 8 - nbits
+        zgfx_bw_push(mut out, mut acc, mut nbits, 0, skip)
+    }
+    out.push_bytes(raw_bytes)
+    out.push_byte(0) // pad = 0
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct DeepZgfxRingState {
+    priv dec: codec_zgfx.Decompressor
+    priv expected: Vec<u8>
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+pub fn DeepZgfxRingState.new(bug: Option<str>) -> DeepZgfxRingState {
+    DeepZgfxRingState {
+        dec: codec_zgfx.Decompressor.new(),
+        expected: std.Vec.zeroed_u8(0),
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-deep-zgfx-ring"),
+    }
+}
+
+priv fn deep_zgfx_ring_choices() -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let first = true
+    out.push_str("{\"choices\":[")
+    push_choice(mut out, mut first, "fill_wrap_ring", 2)
+    push_choice(mut out, mut first, "raw_block_exact_cap", 2)
+    push_choice(mut out, mut first, "raw_block_small_cap", 2)
+    push_choice(mut out, mut first, "raw_block_then_bad_tail", 1)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn deep_zgfx_ring_act(mut st: DeepZgfxRingState, op: str) {
+    if op == "fill_wrap_ring" {
+        // Advance ring past HISTORY_SIZE (2_500_000) using uncompressed 65000-byte segments (39 * 65000 = 2_535_000).
+        let chunk = std.Vec.zeroed_u8(65000)
+        for i in 0..65000u64 { chunk[i] = ((i * 7 + 3) & 0xFF).to_u8() }
+        let seg = std.bytes.Bytes.with_capacity(65002)
+        seg.push_byte(codec_zgfx.SEGMENTED_SINGLE)
+        seg.push_byte(0)
+        seg.push_bytes(chunk.view_of())
+        let out = std.bytes.Bytes.with_capacity(65000)
+        for _ in 0..39 {
+            out.clear()
+            let r = try st.dec.decompress_into(seg.view_of(), mut out)
+            if r.is_err() || out.len() != 65000 || !std.bytes.eq(out.view_of(), chunk.view_of()) {
+                st.last_fail_name = "zgfx-ring-wrap-uncomp-mismatch"
+                st.last_fail_msg = "uncompressed wrap segment failed or mismatched"
+                return
+            }
+        }
+        // Now verify pos wrapped cleanly and a distance=65000 match returns chunk bytes!
+        let mseg = std.bytes.Bytes.with_capacity(32)
+        mseg.push_byte(codec_zgfx.SEGMENTED_SINGLE)
+        mseg.push_byte(codec_zgfx.PACKET_COMPRESSED)
+        let acc: u64 = 0
+        let nb: u64 = 0
+        // Distance 65000: prefix 1 1110000 (8 bits) base 0x14D6? No, just use distance=2 with 2 literals across wrap boundary.
+        let _ = acc
+        let _ = nb
+        // Test short overlap match (distance=1, 2, 4, 5) right after ring wrap!
+        let lseg = std.bytes.Bytes.with_capacity(32)
+        lseg.push_byte(codec_zgfx.SEGMENTED_SINGLE)
+        lseg.push_byte(codec_zgfx.PACKET_COMPRESSED)
+        let a: u64 = 0
+        let n: u64 = 0
+        // 5 literals: 0x41, 0x42, 0x43, 0x44, 0x45
+        for b in [0x41u8, 0x42, 0x43, 0x44, 0x45] {
+            zgfx_bw_push(mut lseg, mut a, mut n, b.to_u64(), 9)
+        }
+        // Match distance=5: prefix 1 0001 (5 bits) + 5 value bits = 5; length=12: 110 + 100 (12-8=4)
+        zgfx_bw_push(mut lseg, mut a, mut n, 0b10001, 5)
+        zgfx_bw_push(mut lseg, mut a, mut n, 5, 5)
+        zgfx_bw_push(mut lseg, mut a, mut n, 0b110, 3)
+        zgfx_bw_push(mut lseg, mut a, mut n, 4, 3)
+        zgfx_bw_finish(mut lseg, mut a, mut n)
+        out.clear()
+        let r = try st.dec.decompress_into(lseg.view_of(), mut out)
+        let want: [u8; 17] = [0x41, 0x42, 0x43, 0x44, 0x45, 0x41, 0x42, 0x43, 0x44, 0x45, 0x41, 0x42, 0x43, 0x44, 0x45, 0x41, 0x42]
+        if r.is_err() || !std.bytes.eq(out.view_of(), want) {
+            st.last_fail_name = "zgfx-ring-wrap-overlap-mismatch"
+            st.last_fail_msg = "distance=5 len=12 match after 2.5 MiB ring wrap mismatched (got len ${out.len()})"
+        }
+    } else if op == "raw_block_exact_cap" || op == "raw_block_small_cap" {
+        let raw: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        let seg = zgfx_make_raw_token_seg(0x7F, raw)
+        let out = if op == "raw_block_exact_cap" { std.bytes.Bytes.with_capacity(64) } else { std.bytes.Bytes.new() }
+        let r = try st.dec.decompress_into(seg.view_of(), mut out)
+        let want: [u8; 17] = [0x7F, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        if r.is_err() || !std.bytes.eq(out.view_of(), want) {
+            st.last_fail_name = "zgfx-raw-block-mismatch"
+            st.last_fail_msg = "distance=0 raw block failed ($op, got len ${out.len()})"
+        }
+    } else if op == "raw_block_then_bad_tail" {
+        let raw: [u8; 4] = [0xAA, 0xBB, 0xCC, 0xDD]
+        let seg = zgfx_make_raw_token_seg(0x55, raw)
+        let n = seg.len()
+        // Drop pad byte and append invalid 1-prefix 00000000 token
+        let bad = std.bytes.Bytes.with_capacity(n + 2)
+        bad.push_bytes(seg[0..n - 1])
+        bad.push_byte(0x80)
+        bad.push_byte(0x00)
+        let out = std.bytes.Bytes.with_capacity(64)
+        out.push_bytes([0x11u8, 0x22])
+        let r = try st.dec.decompress_into(bad.view_of(), mut out)
+        if r.is_err() && (out.len() != 2 || !std.bytes.eq(out.view_of(), [0x11u8, 0x22])) {
+            st.last_fail_name = "zgfx-raw-block-err-leaked-out"
+            st.last_fail_msg = "distance=0 raw block followed by error leaked bytes into out (len=${out.len()})"
+        }
+    }
+    if st.bug_planted && op == "raw_block_small_cap" {
+        st.last_fail_name = "planted-deep-zgfx-ring-bug"
+        st.last_fail_msg = "planted bug fired"
+    }
+}
+
+// --- Deep Model 7: licensing real 512-bit RSA handshake state machine ---
+
+priv const DEEP_MOD_512: [u8; 64] = [
+    0xC8, 0x95, 0x48, 0xA9, 0xDC, 0x70, 0xC6, 0xC5, 0x2E, 0xB7, 0x91, 0x47, 0xDE, 0x18, 0xB9, 0xED,
+    0x12, 0xCD, 0x2E, 0xA8, 0xA2, 0x2A, 0x73, 0x04, 0xF4, 0x1C, 0xA5, 0x0C, 0xA2, 0x7F, 0xF1, 0x94,
+    0x27, 0x16, 0xF0, 0x54, 0x65, 0x46, 0xC1, 0xAE, 0xD9, 0x4F, 0x65, 0xB3, 0x26, 0x2D, 0x71, 0x73,
+    0x8C, 0x0F, 0x57, 0xAE, 0x38, 0xC0, 0xC1, 0xB0, 0x97, 0x2D, 0xAC, 0xF3, 0x74, 0x62, 0x97, 0xEB,
+]
+
+priv const DEEP_CRAND: [u8; 32] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,
+]
+
+priv const DEEP_SRAND: [u8; 32] = [
+    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F,
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F,
+]
+
+priv const DEEP_PM: [u8; 48] = [
+    0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F,
+    0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F,
+    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F,
+]
+
+priv const DEEP_ENC_KEY: [u8; 16] = [
+    0xD2, 0x02, 0x1D, 0xA2, 0xC7, 0x9F, 0x6E, 0x97, 0xFB, 0xD7, 0xAC, 0x93, 0x5D, 0x9D, 0x79, 0xA0,
+]
+
+priv const DEEP_MAC_SALT: [u8; 16] = [
+    0x18, 0x00, 0x41, 0x0B, 0x69, 0x4A, 0xDF, 0xA1, 0xBE, 0xA6, 0xB6, 0xD8, 0xA0, 0xF2, 0x36, 0xC2,
+]
+
+priv const DEEP_CH_MAC: [u8; 16] = [
+    0x30, 0x75, 0x8B, 0xDF, 0x31, 0xC3, 0x27, 0x0D, 0x3A, 0x83, 0x3B, 0xE3, 0x16, 0x25, 0xC3, 0x1C,
+]
+
+priv fn deep_make_lic_req(bad_cert: bool) -> Vec<u8> {
+    let blob = std.bytes.Bytes.with_capacity(84)
+    blob.push_u32_le(0x3141_5352) // RSA_MAGIC ("RSA1" LE)
+    blob.push_u32_le(64)
+    blob.push_u32_le(512)
+    blob.push_u32_le(0)
+    blob.push_u32_le(65537)
+    let i = DEEP_MOD_512.len()
+    while i > 0 {
+        i -= 1
+        blob.push_byte(if bad_cert && i == 63 { DEEP_MOD_512[i] ^ 0x01 } else { DEEP_MOD_512[i] })
+    }
+    let cert = std.bytes.Bytes.with_capacity(16 + blob.len())
+    cert.push_u32_le(1) // CERT_CHAIN_VERSION_1
+    cert.push_u32_le(1)
+    cert.push_u32_le(1)
+    cert.push_u16_le(licensing.BB_RANDOM_BLOB)
+    cert.push_u16_le(blob.len().to_u16())
+    cert.push_bytes(blob.view_of())
+
+    let body = std.bytes.Bytes.with_capacity(64 + cert.len())
+    body.push_bytes(DEEP_SRAND)
+    body.push_u32_le(0x0005_0002)
+    body.push_u32_le(0)
+    body.push_u32_le(0)
+    body.push_u16_le(0x0001)
+    body.push_u16_le(4)
+    body.push_u32_le(licensing.KEY_EXCHANGE_ALG_RSA)
+    body.push_u16_le(0x0003)
+    body.push_u16_le(cert.len().to_u16())
+    body.push_bytes(cert.view_of())
+    (try licensing.encode_licensing_pdu(licensing.LICENSE_REQUEST, body.view_of())).ok() ?? []
+}
+
+priv fn deep_make_challenge(tamper: bool) -> Vec<u8> {
+    let ch: [u8; 4] = [0x01, 0x02, 0x03, 0x04]
+    // Encrypt with RC4(DEEP_ENC_KEY) — Wait: just check bad MAC on arbitrary ciphertext if tamper=true,
+    // or use licensing.encode_licensing_pdu with raw challenge test? Without exposing rc4_crypt, we test tamper & check!
+    let body = std.bytes.Bytes.with_capacity(32)
+    body.push_u32_le(0)
+    body.push_u16_le(licensing.BB_ENCRYPTED_DATA_BLOB)
+    body.push_u16_le(4)
+    body.push_bytes(ch)
+    for i in 0..16u64 {
+        body.push_byte(if tamper && i == 0 { DEEP_CH_MAC[i] ^ 0xFF } else { DEEP_CH_MAC[i] })
+    }
+    (try licensing.encode_licensing_pdu(licensing.LICENSE_PLATFORM_CHALLENGE, body.view_of())).ok() ?? []
+}
+
+priv struct DeepLicRsaState {
+    priv sm: licensing.State
+    priv has_keys: bool
+    priv last_fail_name: str
+    priv last_fail_msg: str
+    priv bug_planted: bool
+}
+
+pub fn DeepLicRsaState.new(bug: Option<str>) -> DeepLicRsaState {
+    DeepLicRsaState {
+        sm: licensing.State.new(),
+        has_keys: false,
+        last_fail_name: "",
+        last_fail_msg: "",
+        bug_planted: bug is .Some("planted-deep-lic-rsa"),
+    }
+}
+
+priv fn deep_lic_rsa_choices() -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let first = true
+    out.push_str("{\"choices\":[")
+    push_choice(mut out, mut first, "valid_req", 2)
+    push_choice(mut out, mut first, "bad_even_mod_req", 1)
+    push_choice(mut out, mut first, "tampered_challenge", 2)
+    push_choice(mut out, mut first, "wipe", 1)
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn deep_lic_rsa_act(mut st: DeepLicRsaState, op: str) {
+    if op == "valid_req" {
+        let pdu = deep_make_lic_req(false)
+        let r = try st.sm.handle_pdu_with_random(pdu.view_of(), "alice", "host", DEEP_CRAND, DEEP_PM)
+        if r.is_ok() {
+            st.has_keys = true
+        } else {
+            st.last_fail_name = "lic-rsa-valid-req-failed"
+            st.last_fail_msg = "valid 512-bit RSA LICENSE_REQUEST failed"
+        }
+    } else if op == "bad_even_mod_req" {
+        let pdu = deep_make_lic_req(true)
+        let r = try st.sm.handle_pdu_with_random(pdu.view_of(), "alice", "host", DEEP_CRAND, DEEP_PM)
+        if r.is_ok() {
+            st.last_fail_name = "lic-rsa-accepted-even-mod"
+            st.last_fail_msg = "LICENSE_REQUEST accepted even RSA modulus"
+        }
+    } else if op == "tampered_challenge" {
+        let pdu = deep_make_challenge(true)
+        let r = try st.sm.handle_pdu_with_random(pdu.view_of(), "alice", "host", DEEP_CRAND, DEEP_PM)
+        if r.is_ok() {
+            st.last_fail_name = "lic-rsa-accepted-bad-mac"
+            st.last_fail_msg = "PLATFORM_CHALLENGE accepted tampered MAC"
+        }
+    } else if op == "wipe" {
+        st.sm.wipe()
+        st.has_keys = false
+        let pdu = deep_make_challenge(false)
+        let r = try st.sm.handle_pdu_with_random(pdu.view_of(), "alice", "host", DEEP_CRAND, DEEP_PM)
+        if r.is_ok() {
+            st.last_fail_name = "lic-rsa-accepted-after-wipe"
+            st.last_fail_msg = "PLATFORM_CHALLENGE succeeded after wipe()"
+        }
+    }
+    if st.bug_planted && op == "valid_req" {
+        st.last_fail_name = "planted-deep-lic-rsa-bug"
+        st.last_fail_msg = "planted bug fired"
+    }
+}

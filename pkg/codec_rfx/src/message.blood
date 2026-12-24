@@ -23,6 +23,12 @@ pub fn parse_rfx_message_into(data: [u8], mut ctx: Context, mut frame: Frame) fa
     frame.frame_idx = 0
     frame.rects.clear()
     ctx.jobs.clear()
+    errdefer {
+        frame.frame_idx = 0
+        frame.rects.clear()
+        frame.tiles.clear()
+        ctx.jobs.clear()
+    }
 
     let off: u64 = 0
     while data.len() - off >= 6 {

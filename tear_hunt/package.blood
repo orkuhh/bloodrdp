@@ -1,0 +1,29 @@
+Package {
+    name: "tear_hunt"
+    entry: "tear_hunt.main"
+    caps: [.Clock, .Fs, .Net, .Random, .Stdio]
+    deps: [
+        Dep { name: "wire" }
+        Dep { name: "encoding" }
+        Dep { name: "tpkt" }
+        Dep { name: "x224" }
+        Dep { name: "gcc" }
+        Dep { name: "mcs" }
+        Dep { name: "pdu" }
+        Dep { name: "fastpath" }
+        Dep { name: "drdynvc" }
+        Dep { name: "rdpedisp" }
+        Dep { name: "rdpegfx" }
+        Dep { name: "audio" }
+        Dep { name: "auth", caps: [.Clock, .Random] }
+        Dep { name: "mppc" }
+        Dep { name: "codec" }
+        Dep { name: "codec_zgfx" }
+        Dep { name: "codec_clear" }
+        Dep { name: "codec_rfx" }
+        Dep { name: "codec_progressive" }
+        Dep { name: "tls_rdp", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "licensing", caps: [.Fs, .Random] }
+        Dep { name: "rdp", caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

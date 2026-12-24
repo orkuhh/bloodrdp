@@ -24,5 +24,6 @@ Workspace {
         "pkg/rdp",
         "examples/connect",
         "apps/viewer",
+        "tear_hunt",
     ]
 }

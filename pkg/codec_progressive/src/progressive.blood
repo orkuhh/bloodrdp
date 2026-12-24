@@ -332,6 +332,7 @@ pub fn Decoder.decompress_into(
 
     d.state = 0
     d.updated.clear()
+    let pending_ctx_flags = d.ctx_flags
     let tile_err: Option<Error> = .None
     let off: u64 = 0
 
@@ -356,7 +357,7 @@ pub fn Decoder.decompress_into(
         } else if typ == BLOCK_FRAME_END {
             parse_frame_end(mut d, data[body_start..body_end])?
         } else if typ == BLOCK_CONTEXT {
-            parse_context(mut d, data[body_start..body_end])?
+            parse_context(mut d, mut pending_ctx_flags, data[body_start..body_end])?
         } else if typ == BLOCK_REGION {
             let te = decode_region(mut d, s_idx, data, body_start, body_end, mut dst, dst_stride)?
             if tile_err is .None {
@@ -370,6 +371,7 @@ pub fn Decoder.decompress_into(
     if tile_err is .Some(err) {
         fail err
     }
+    d.ctx_flags = pending_ctx_flags
 }
 
 priv fn parse_sync(mut d: Decoder, b: [u8]) fails { Error } {
@@ -402,7 +404,7 @@ priv fn parse_frame_end(mut d: Decoder, b: [u8]) fails { Error } {
     d.state |= ST_FRAME_END
 }
 
-priv fn parse_context(mut d: Decoder, b: [u8]) fails { Error } {
+priv fn parse_context(mut d: Decoder, mut ctx_flags: u8, b: [u8]) fails { Error } {
     if b.len() != 4 {
         fail .InvalidBlockSize { block_type: BLOCK_CONTEXT, size: b.len() + 6 }
     }
@@ -410,7 +412,7 @@ priv fn parse_context(mut d: Decoder, b: [u8]) fails { Error } {
     if ts != TILE_SIZE.to_u16() {
         fail .InvalidContextTileSize { tile_size: ts }
     }
-    d.ctx_flags = b[3]
+    ctx_flags = b[3]
     d.state |= ST_CONTEXT
 }
 

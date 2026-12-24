@@ -576,11 +576,11 @@ priv fn decode_compressed(
             fail .Corrupt
         }
         if offset <= pos {
-            if offset >= 8 && length <= 8 && pos + 8 <= h_len {
+            if offset >= 8 && length == 8 && pos + 8 <= h_len {
                 std.bytes.store_u64_le_slice(mut hist, pos, std.bytes.load_u64_le(hist, pos - offset))
-            } else if offset >= 16 && length <= 16 && pos + 16 <= h_len {
+            } else if offset >= 16 && length == 16 && pos + 16 <= h_len {
                 std.simd.u8x16.store(std.simd.u8x16.load(hist, pos - offset), mut hist, pos)
-            } else if offset == 4 && length <= 16 && pos + 16 <= h_len {
+            } else if offset == 4 && length == 16 && pos + 16 <= h_len {
                 let px = std.bytes.load_u32_le(hist, pos - 4)
                 std.simd.u32x4.store(std.simd.u32x4.splat(px), mut hist, pos)
             } else {

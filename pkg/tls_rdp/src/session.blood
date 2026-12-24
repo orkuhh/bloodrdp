@@ -123,12 +123,12 @@ priv fn map_tls13_error(err: tls.Error) -> Error {
 
 priv fn send_all_tx(mut tx: std.bytes.Bytes) needs { wire.Transport } fails { Error } {
     if tx.len() == 0 { return }
+    defer tx.clear()
     try {
         wire.Transport.send_all(tx.view_of())?
     } catch {
         err => fail Error.Transport(err)
     }
-    tx.clear()
 }
 
 priv fn send_all_tx_quiet(mut tx: std.bytes.Bytes) needs { wire.Transport } {
@@ -290,7 +290,7 @@ priv fn connect_tls13(
     let seed = draw_random_array32()?
     let now = std.sys.Clock.wall()
     let cfg = tls.ClientConfig { server_name, roots }
-    let hs = tls.TlsHandshake.client(cfg, seed, now)
+    let hs = tls.TlsHandshake.client(move cfg, seed, now)
     std.mem.volatile_zero(mut seed)
 
     let rx_cipher = std.bytes.Bytes.with_capacity(TLS_CIPHERTEXT_READ_BUF_SIZE)

@@ -944,6 +944,9 @@ priv fn run_gui(move cli: CliConfig) -> u8
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, StderrLog } {
+        if std.sys.Env.arg(0) is .Some("--tear-host") && std.sys.Env.arg(1).is_none() {
+            return tear_main()
+        }
         let cli = match parse_cli() {
             .Ok(c) => move c
             .Err(msg) => {
