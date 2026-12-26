@@ -5,6 +5,7 @@ test "keymap maps named, extended, function, and ASCII keys to PS/2 Set-1 scanco
     assert map_key_to_scancode(.Enter) == .Some(Scancode { code: 0x1C, extended: false })
     assert map_key_to_scancode(.Space) == .Some(Scancode { code: 0x39, extended: false })
     assert map_key_to_scancode(.Up) == .Some(Scancode { code: 0x48, extended: true })
+    assert map_key_to_scancode(.Insert) == .Some(Scancode { code: 0x52, extended: true })
     assert map_key_to_scancode(.Delete) == .Some(Scancode { code: 0x53, extended: true })
     assert map_key_to_scancode(.F { n: 1u8 }) == .Some(Scancode { code: 0x3B, extended: false })
     assert map_key_to_scancode(.F { n: 12u8 }) == .Some(Scancode { code: 0x58, extended: false })

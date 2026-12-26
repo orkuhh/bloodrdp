@@ -31,6 +31,7 @@ pub fn map_key_to_scancode(key: ui.KeyIn) -> Option<Scancode> {
         .End => .Some(Scancode { code: 0x4F, extended: true })
         .Down => .Some(Scancode { code: 0x50, extended: true })
         .PageDown => .Some(Scancode { code: 0x51, extended: true })
+        .Insert => .Some(Scancode { code: 0x52, extended: true })
         .Delete => .Some(Scancode { code: 0x53, extended: true })
         .F { n } => map_fn_key(n)
         .Char { ch } => map_ascii_to_scancode(ch)
