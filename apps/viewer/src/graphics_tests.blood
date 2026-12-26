@@ -1,0 +1,409 @@
+namespace viewer
+
+priv fn push_cache_store(mut out: std.bytes.Bytes, sid: u16, slot: u16, r: rdpegfx.Rect) {
+    out.push_u16_le(rdpegfx.CMD_SURFACE_TO_CACHE)
+    out.push_u16_le(0)
+    out.push_u32_le(28)
+    out.push_u16_le(sid)
+    out.push_u64_le(0x0123456789ABCDEF)
+    out.push_u16_le(slot)
+    out.push_u16_le(r.left)
+    out.push_u16_le(r.top)
+    out.push_u16_le(r.right)
+    out.push_u16_le(r.bottom)
+}
+
+priv fn push_cache_blit(mut out: std.bytes.Bytes, slot: u16, sid: u16, pts: [rdpegfx.Point]) {
+    out.push_u16_le(rdpegfx.CMD_CACHE_TO_SURFACE)
+    out.push_u16_le(0)
+    out.push_u32_le((14 + pts.len() * 4).to_u32())
+    out.push_u16_le(slot)
+    out.push_u16_le(sid)
+    out.push_u16_le(pts.len().to_u16())
+    for p in pts {
+        out.push_u16_le(p.x)
+        out.push_u16_le(p.y)
+    }
+}
+
+priv fn push_cache_evict(mut out: std.bytes.Bytes, slot: u16) {
+    out.push_u16_le(rdpegfx.CMD_EVICT_CACHE_ENTRY)
+    out.push_u16_le(0)
+    out.push_u32_le(10)
+    out.push_u16_le(slot)
+}
+
+priv fn push_egfx_start_frame(mut out: std.bytes.Bytes, id: u32) {
+    out.push_u16_le(rdpegfx.CMD_START_FRAME)
+    out.push_u16_le(0)
+    out.push_u32_le(16)
+    out.push_u32_le(0)
+    out.push_u32_le(id)
+}
+
+test "screenshot readiness follows the displayed pixels across empty frames and surface replacement" {
+    let fb = Framebuffer.new(2, 1)
+    let b = std.bytes.Bytes.new()
+    provide { std.Log.Null } {
+        push_egfx_create_and_map(mut b, 1, 2, 1)
+        push_egfx_end_frame(mut b, 1)
+        let (_, empty) = fb.apply_graphics_pdus(b.view_of())
+        assert empty.len() == 1 && !fb.has_pixels
+        b.clear()
+        push_egfx_start_frame(mut b, 2)
+        push_egfx_w2s1(mut b, 1, rdpegfx.CODEC_UNCOMPRESSED, 0, 0, 1, 1, [1, 2, 3, 0])
+        let _ = fb.apply_graphics_pdus(b.view_of())
+        assert !fb.has_pixels
+        b.clear()
+        push_egfx_end_frame(mut b, 2)
+        let _ = fb.apply_graphics_pdus(b.view_of())
+        assert fb.has_pixels && fb.rgba[0] == 3
+        b.clear()
+        push_egfx_create_and_map(mut b, 1, 2, 1)
+        let _ = fb.apply_graphics_pdus(b.view_of())
+        assert !fb.has_pixels
+        b.clear()
+        push_egfx_w2s1(mut b, 1, rdpegfx.CODEC_UNCOMPRESSED, 0, 0, 1, 1, [3, 2, 1, 0])
+        let _ = fb.apply_graphics_pdus(b.view_of())
+        assert fb.has_pixels && fb.rgba[0] == 1
+        assert reset_dark_framebuffer(mut fb, 2, 1) && !fb.has_pixels
+    }
+}
+
+test "EGFX caches a cropped snapshot independently of its source and clips multi-point restores" {
+    let fb = Framebuffer.new(4, 3)
+    let b = std.bytes.Bytes.new()
+    push_egfx_create_and_map(mut b, 7, 4, 3)
+    push_egfx_w2s1(mut b, 7, rdpegfx.CODEC_UNCOMPRESSED, 1, 1, 3, 3, [
+        0, 0, 11, 0, 0, 0, 12, 0,
+        0, 0, 21, 0, 0, 0, 22, 0,
+    ])
+    push_cache_store(mut b, 7, 4096, rdpegfx.Rect { left: 1, top: 1, right: 3, bottom: 3 })
+    b.push_u16_le(rdpegfx.CMD_DELETE_SURFACE)
+    b.push_u16_le(0)
+    b.push_u32_le(10)
+    b.push_u16_le(7)
+    push_egfx_create_and_map(mut b, 8, 4, 3)
+    push_egfx_end_frame(mut b, 11)
+    provide { std.Log.Null } {
+        let _ = fb.apply_graphics_pdus(b.view_of())
+        let dark = fb.rgba[0]
+        b.clear()
+        push_cache_blit(mut b, 4096, 8, [
+            rdpegfx.Point { x: 0, y: 0 },
+            rdpegfx.Point { x: 3, y: 2 },
+            rdpegfx.Point { x: 65535, y: 65535 },
+        ])
+        push_egfx_end_frame(mut b, 12)
+        let (changed, acks) = fb.apply_graphics_pdus(b.view_of())
+        assert changed
+        assert acks.len() == 1 && acks[0] == 12
+        assert fb.rgba[0] == 11 && fb.rgba[4] == 12 && fb.rgba[8] == dark
+        assert fb.rgba[16] == 21 && fb.rgba[20] == 22 && fb.rgba[24] == dark
+        assert fb.rgba[40] == dark && fb.rgba[44] == 11 && fb.rgba[47] == 255
+
+        b.clear()
+        push_cache_evict(mut b, 4096)
+        push_cache_evict(mut b, 4096)
+        push_cache_blit(mut b, 4096, 8, [rdpegfx.Point { x: 2, y: 0 }])
+        let (after_evict, _) = fb.apply_graphics_pdus(b.view_of())
+        assert !after_evict && fb.rgba[8] == dark
+    }
+}
+
+test "EGFX publishes only completed logical frames across graphics channel messages" {
+    let fb = Framebuffer.new(2, 1)
+    let b = std.bytes.Bytes.new()
+    push_egfx_create_and_map(mut b, 1, 2, 1)
+    provide { std.Log.Null } {
+        let _ = fb.apply_graphics_pdus(b.view_of())
+        let dark = fb.rgba[0]
+        b.clear()
+        push_egfx_start_frame(mut b, 41)
+        push_egfx_w2s1(mut b, 1, rdpegfx.CODEC_UNCOMPRESSED, 0, 0, 1, 1, [0, 0, 75, 0])
+        let (partial, none) = fb.apply_graphics_pdus(b.view_of())
+        assert !partial && none.is_empty()
+        assert fb.rgba[0] == dark && fb.frames_decoded == 0
+        b.clear()
+        push_egfx_end_frame(mut b, 40)
+        let (mismatch, bad_acks) = fb.apply_graphics_pdus(b.view_of())
+        assert !mismatch && bad_acks.is_empty() && fb.rgba[0] == dark
+        b.clear()
+        push_egfx_end_frame(mut b, 41)
+        push_egfx_start_frame(mut b, 42)
+        push_egfx_w2s1(mut b, 1, rdpegfx.CODEC_UNCOMPRESSED, 1, 0, 2, 1, [0, 0, 99, 0])
+        let (first, ack1) = fb.apply_graphics_pdus(b.view_of())
+        assert first && ack1.len() == 1 && ack1[0] == 41
+        assert fb.rgba[0] == 75 && fb.rgba[4] == dark
+        b.clear()
+        push_egfx_end_frame(mut b, 42)
+        let (second, ack2) = fb.apply_graphics_pdus(b.view_of())
+        assert second && ack2.len() == 1 && ack2[0] == 42
+        assert fb.rgba[4] == 99 && fb.frames_decoded == 2
+    }
+}
+
+test "EGFX rejects invalid resets and over-budget mappings and defers clearing a shrunken surface" {
+    let fb = Framebuffer.new(2, 1)
+    let b = std.bytes.Bytes.new()
+    push_egfx_create_and_map(mut b, 7, 2, 1)
+    push_egfx_w2s1(mut b, 7, rdpegfx.CODEC_UNCOMPRESSED, 0, 0, 2, 1, [0, 0, 73, 0, 0, 0, 95, 0])
+    provide { std.Log.Null } {
+        let _ = fb.apply_graphics_pdus(b.view_of())
+        assert fb.rgba[0] == 73 && fb.rgba[4] == 95 && fb.progressive.is_empty()
+        b.clear()
+        push_egfx_create_and_map(mut b, 8, 8192, 8192)
+        vtear_push_reset(mut b, 0, 4)
+        let (invalid, _) = fb.apply_graphics_pdus(b.view_of())
+        assert !invalid && fb.output_surface_id == .Some(7) && fb.surfaces.len() == 1
+        assert fb.rgba[0] == 73 && fb.rgba[4] == 95
+        b.clear()
+        push_egfx_start_frame(mut b, 11)
+        vtear_push_create(mut b, 7, 1, 1)
+        push_egfx_w2s1(mut b, 7, rdpegfx.CODEC_UNCOMPRESSED, 0, 0, 1, 1, [0, 0, 26, 0])
+        let (partial, _) = fb.apply_graphics_pdus(b.view_of())
+        assert !partial && fb.rgba[0] == 73 && fb.rgba[4] == 95
+        b.clear()
+        push_egfx_end_frame(mut b, 11)
+        let (done, _) = fb.apply_graphics_pdus(b.view_of())
+        assert done && fb.rgba[0] == 26 && fb.rgba[4] == 0x12
+    }
+}
+
+priv fn push_progressive_context(mut b: std.bytes.Bytes, sid: u16, cid: u32, flags: u8) {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_le(codec_progressive.BLOCK_CONTEXT)
+    payload.push_u32_le(10)
+    payload.push_byte(0)
+    payload.push_u16_le(64)
+    payload.push_byte(flags)
+    let pdu = rdpegfx.build_wire_to_surface_2(sid, rdpegfx.CODEC_PROGRESSIVE, cid, rdpegfx.PIXEL_FORMAT_XRGB8888, payload.view_of())
+    b.push_bytes(pdu.view_of())
+}
+
+priv fn push_delete_context(mut b: std.bytes.Bytes, sid: u16, cid: u32) {
+    b.push_u16_le(rdpegfx.CMD_DELETE_ENCODING_CONTEXT)
+    b.push_u16_le(0)
+    b.push_u32_le(14)
+    b.push_u16_le(sid)
+    b.push_u32_le(cid)
+}
+
+test "EGFX isolates Progressive contexts by surface and 32-bit ID and retires only the named history" {
+    let fb = Framebuffer.new(128, 64)
+    let b = std.bytes.Bytes.new()
+    push_egfx_create_and_map(mut b, 1, 128, 64)
+    vtear_push_create(mut b, 2, 128, 64)
+    provide { std.Log.Null } {
+        let _ = fb.apply_graphics_pdus(b.view_of())
+        assert fb.progressive.is_empty()
+        b.clear()
+        push_progressive_context(mut b, 1, 0, 1)
+        push_progressive_context(mut b, 1, 0x10000, 2)
+        push_progressive_context(mut b, 2, 0, 3)
+        push_progressive_context(mut b, 1, 0, 4)
+        push_delete_context(mut b, 2, 0x10000)
+        let (changed, _) = fb.apply_graphics_pdus(b.view_of())
+        assert !changed && fb.progressive.len() == 3
+        assert fb.progressive[0].decoder.context_flags() == 4
+        assert fb.progressive[1].decoder.context_flags() == 2
+        assert fb.progressive[2].decoder.context_flags() == 3
+        b.clear()
+        push_delete_context(mut b, 1, 0)
+        push_delete_context(mut b, 1, 0)
+        let _ = fb.apply_graphics_pdus(b.view_of())
+        assert fb.progressive.len() == 2 && fb.progressive[0].context_id == 0x10000
+        b.clear()
+        push_progressive_context(mut b, 1, 0, 5)
+        vtear_push_delete(mut b, 2)
+        let _ = fb.apply_graphics_pdus(b.view_of())
+        assert fb.progressive.len() == 2 && fb.progressive[1].decoder.context_flags() == 5
+        b.clear()
+        vtear_push_create(mut b, 1, 16, 16)
+        let _ = fb.apply_graphics_pdus(b.view_of())
+        assert fb.progressive.is_empty()
+        let malformed = rdpegfx.build_wire_to_surface_2(1, rdpegfx.CODEC_PROGRESSIVE, 7, rdpegfx.PIXEL_FORMAT_XRGB8888, [1])
+        let _ = fb.apply_graphics_pdus(malformed.view_of())
+        assert fb.progressive.is_empty()
+    }
+}
+
+test "EGFX caps request the small cache and only supported graphics modes" {
+    let raw = viewer_graphics_caps()
+    let (hdr, payload, tail) = rdpegfx.next_pdu(raw.view_of())?
+    assert hdr.cmd_id == rdpegfx.CMD_CAPS_ADVERTISE && tail.is_empty()
+    assert payload.len() == 38 && std.bytes.load_u16_le(payload, 0) == 3
+    let versions: [u32; 3] = [rdpegfx.CAP_VERSION_107, rdpegfx.CAP_VERSION_81, rdpegfx.CAP_VERSION_8]
+    for i in 0..3 {
+        let at = 2 + i * 12
+        let cap = rdpegfx.parse_caps_confirm(payload[at..(at + 12)])?
+        assert cap.version == versions[i]
+        let .Some(flags) = cap.flags() else { assert false; return }
+        if i == 0 {
+            assert flags == (rdpegfx.CAP_FLAG_SMALL_CACHE | rdpegfx.CAP_FLAG_AVC_DISABLED | rdpegfx.CAP_FLAG_SCALED_MAP_DISABLE)
+        } else {
+            assert flags == rdpegfx.CAP_FLAG_THIN_CLIENT
+        }
+    }
+}
+
+test "EGFX rejects invalid slots, budgets and source rectangles without damaging valid entries" {
+    let fb = Framebuffer.new(4, 4)
+    let b = std.bytes.Bytes.new()
+    push_egfx_create_and_map(mut b, 1, 4, 4)
+    let r = rdpegfx.Rect { left: 0, top: 0, right: 2, bottom: 2 }
+    push_cache_store(mut b, 1, 0, r)
+    push_cache_store(mut b, 1, 4097, r)
+    push_cache_store(mut b, 2, 1, r)
+    provide { std.Log.Null } {
+        let _ = fb.apply_graphics_pdus(b.view_of())
+        assert fb.bitmap_cache.slots.is_empty()
+        b.clear()
+        push_cache_store(mut b, 1, 1, r)
+        push_cache_store(mut b, 1, 1, rdpegfx.Rect { left: 1, top: 1, right: 5, bottom: 4 })
+        push_cache_store(mut b, 1, 1, rdpegfx.Rect { left: 2, top: 1, right: 1, bottom: 3 })
+        let _ = fb.apply_graphics_pdus(b.view_of())
+        assert fb.bitmap_cache.used == 16 && fb.bitmap_cache.slots[0].key == 0x0123456789ABCDEF
+        // Simulate the other slots filling the remaining byte budget without allocating 16 MiB.
+        fb.bitmap_cache.used = GFX_CACHE_BYTES
+        b.clear()
+        push_cache_store(mut b, 1, 2, r)
+        push_cache_store(mut b, 1, 1, rdpegfx.Rect { left: 0, top: 0, right: 1, bottom: 1 })
+        let _ = fb.apply_graphics_pdus(b.view_of())
+        assert fb.bitmap_cache.slots.len() == 1
+        assert fb.bitmap_cache.used == GFX_CACHE_BYTES - 12 && fb.bitmap_cache.slots[0].rgba.len() == 4
+        fb.resize(3, 3)
+        assert fb.bitmap_cache.slots.len() == 1
+        close_graphics_channel(mut fb)
+        assert fb.bitmap_cache.used == 0 && fb.bitmap_cache.slots.is_empty()
+    }
+}
+
+test "EGFX bounds repeated writes before mutating a surface and counts only clipped pixels" {
+    let fb = Framebuffer.new(256, 256)
+    let b = std.bytes.Bytes.new()
+    push_egfx_create_and_map(mut b, 1, 256, 256)
+    let r = rdpegfx.Rect { left: 0, top: 0, right: 256, bottom: 256 }
+    let color = rdpegfx.Color32 { r: 0xAA, g: 0, b: 0, xa: 255 }
+    let rects: Vec<rdpegfx.Rect> = []
+    let pts: Vec<rdpegfx.Point> = []
+    for _ in 0..1025 {
+        rects.push(r)
+        pts.push(rdpegfx.Point { x: 0, y: 0 })
+    }
+    provide { std.Log.Null } {
+        let _ = fb.apply_graphics_pdus(b.view_of())
+        let dark = fb.rgba[0]
+        b.clear()
+        b.push_bytes(rdpegfx.build_solid_fill(1, color, rects.view_of()))
+        b.push_bytes(rdpegfx.build_surface_to_surface(1, 1, r, pts.view_of()))
+        push_cache_store(mut b, 1, 1, r)
+        push_cache_blit(mut b, 1, 1, pts.view_of())
+        let (changed, _) = fb.apply_graphics_pdus(b.view_of())
+        assert !changed && fb.rgba[0] == dark && fb.surfaces[0].rgba[0] == dark
+        assert fb.tile_tmp.is_empty()
+        for i in 0..pts.len() {
+            pts[i].x = 255
+            rects[i].left = 255
+        }
+        assert fills_fit(256, 256, rects.view_of())
+        assert blits_fit(fb.surfaces[0], 256, 256, pts.view_of())
+    }
+}
+
+test "EGFX overlapping scroll preserves original pixels in every direction and across multiple targets" {
+    let fb = Framebuffer.new(4, 4)
+    let r = rdpegfx.Rect { left: 0, top: 0, right: 3, bottom: 3 }
+    let targets: [rdpegfx.Point; 2] = [rdpegfx.Point { x: 1, y: 1 }, rdpegfx.Point { x: 0, y: 1 }]
+    let b = std.bytes.Bytes.new()
+    let raw = std.bytes.Bytes.new()
+    for i in 1..=16 { raw.push_u32_le(i.to_u32() << 16) }
+    push_egfx_create_and_map(mut b, 1, 4, 4)
+    push_egfx_w2s1(mut b, 1, rdpegfx.CODEC_UNCOMPRESSED, 0, 0, 4, 4, raw.view_of())
+    provide { std.Log.Null } {
+        let _ = fb.apply_graphics_pdus(b.view_of())
+        let down = rdpegfx.build_surface_to_surface(1, 1, r, targets[0..1])
+        let _ = fb.apply_graphics_pdus(down.view_of())
+        assert fb.rgba[20] == 1 && fb.rgba[40] == 6 && fb.rgba[60] == 11
+        let up = rdpegfx.build_surface_to_surface(1, 1,
+            rdpegfx.Rect { left: 1, top: 1, right: 4, bottom: 4 }, [rdpegfx.Point { x: 0, y: 0 }])
+        let _ = fb.apply_graphics_pdus(up.view_of())
+        assert fb.rgba[0] == 1 && fb.rgba[20] == 6 && fb.rgba[40] == 11
+        let multi = rdpegfx.build_surface_to_surface(1, 1, r, targets)
+        let _ = fb.apply_graphics_pdus(multi.view_of())
+        assert fb.rgba[16] == 1 && fb.rgba[36] == 6 && fb.rgba[56] == 11 && fb.rgba[60] == 11
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_warm_graphics_batch(mut fb: Framebuffer, b: [u8], mut replies: GraphicsReplies) -> bool needs { std.Log } {
+    let changed = fb.apply_graphics_pdus_into(b, mut replies.ids)
+    for id in replies.ids {
+        replies.decoded = append_next_ack(mut replies.ack, id, replies.decoded)
+    }
+    changed
+}
+
+test "EGFX fill, scroll, bitmap cache and frame reply reuse warm buffers without heap allocations" {
+    let fb = Framebuffer.new(8, 8)
+    let replies = GraphicsReplies {}
+    let b = std.bytes.Bytes.new()
+    push_egfx_create_and_map(mut b, 1, 8, 8)
+    provide { std.Log.Null } {
+        let _ = fb.apply_graphics_pdus(b.view_of())
+        b.clear()
+        let r = rdpegfx.Rect { left: 0, top: 0, right: 2, bottom: 2 }
+        let fill = rdpegfx.build_solid_fill(1, rdpegfx.Color32 { b: 42, g: 0, r: 0, xa: 0 }, [r])
+        b.push_bytes(fill.view_of())
+        push_cache_store(mut b, 1, 1, r)
+        let scroll = rdpegfx.build_surface_to_surface(1, 1, r, [rdpegfx.Point { x: 1, y: 1 }])
+        b.push_bytes(scroll.view_of())
+        push_cache_blit(mut b, 1, 1, [rdpegfx.Point { x: 6, y: 6 }])
+        push_egfx_end_frame(mut b, 123)
+        let _ = fb.apply_graphics_pdus_into(b.view_of(), mut replies.ids)
+        replies.ack = std.bytes.Bytes.with_capacity(20)
+        assert apply_warm_graphics_batch(mut fb, b.view_of(), mut replies)
+        assert replies.ids.len() == 1 && replies.ids[0] == 123 && replies.ack.len() == 20
+        assert fb.rgba[254] == 42
+    }
+}
+
+test "graphics channel sends an ordered per-frame acknowledgement and discards cache on close" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()), std.Log.Null } {
+        let client = rdp.Client.new(rdp.ClientConfig.new("test", "u", "p", 8, 8, 32).with_graphics(true))
+        defer rdp.Client.close(move client)
+        client.user_id = 1001
+        client.channel_id_map.insert("drdynvc", 1005)
+        client.init_display_control(1005)
+        client.display_control.gfx_channel_id = 5
+        let fb = Framebuffer.new(8, 8)
+        fb.frames_decoded = 7
+        let replies = GraphicsReplies {}
+        let b = std.bytes.Bytes.new()
+        push_egfx_create_and_map(mut b, 1, 8, 8)
+        push_cache_store(mut b, 1, 1, rdpegfx.Rect { left: 0, top: 0, right: 2, bottom: 1 })
+        push_egfx_end_frame(mut b, 101)
+        push_egfx_end_frame(mut b, 102)
+        let bytes = std.bytes.Bytes.into_vec(move b)
+        assert process_frame_event(mut client, mut fb, .GraphicsData(move bytes), mut replies)? is .Presented
+        assert fb.frames_decoded == 9 && fb.bitmap_cache.used == 8
+        let tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        let off: u64 = 0
+        for i in 1..=2 {
+            assert off + 4 <= tx.len()
+            let len = std.bytes.load_u16_be(tx.view_of(), off + 2).to_u64()
+            assert len >= 20 && off + len <= tx.len()
+            let at = off + len - 20
+            let (hdr, payload, _) = rdpegfx.next_pdu(tx.view_of()[at..(off + len)])?
+            assert hdr.cmd_id == rdpegfx.CMD_FRAME_ACKNOWLEDGE
+            assert std.bytes.load_u32_le(payload, 4) == 100 + i.to_u32()
+            assert std.bytes.load_u32_le(payload, 8) == i.to_u32()
+            off += len
+        }
+        assert off == tx.len()
+        let _ = process_frame_event(mut client, mut fb, .GraphicsClosed, mut replies)?
+        assert fb.surfaces.is_empty() && fb.bitmap_cache.slots.is_empty()
+    }
+}

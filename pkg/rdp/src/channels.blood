@@ -679,20 +679,22 @@ pub fn Client.request_resize(mut c: Client, width: u64, height: u64)
     if !c.display_control.enabled {
         fail Error.DisplayControl { msg: "display control not enabled" }
     }
+    // Apply area limits to the exact dimensions the monitor layout encoder sends.
+    let (w, h) = rdpedisp.monitor_size(width.to_u32(), height.to_u32())
     if !c.display_control.ready {
-        c.display_control.pending_width = width.to_u32()
-        c.display_control.pending_height = height.to_u32()
+        c.display_control.pending_width = w
+        c.display_control.pending_height = h
         c.display_control.has_pending = true
         return
     }
     if c.display_control.caps is .Some(caps) {
-        if caps.max_monitor_area_size > 0 && width * height > caps.max_monitor_area_size.to_u64() {
+        if caps.max_monitor_area_size > 0 && w * h > caps.max_monitor_area_size {
             fail Error.DisplayControl {
-                msg: "requested resolution ${width}x${height} exceeds server max area ${caps.max_monitor_area_size}",
+                msg: "requested resolution ${w}x${h} exceeds server max area ${caps.max_monitor_area_size}",
             }
         }
     }
-    let layout = rdpedisp.MonitorLayoutPdu.single(width.to_u32(), height.to_u32())
+    let layout = rdpedisp.MonitorLayoutPdu.single(w, h)
     if layout.monitors.len() > 0 {
         let (ds, dv) = resolve_scale(c.config.desktop_scale, c.config.device_scale)
         layout.monitors[0].desktop_scale_factor = ds

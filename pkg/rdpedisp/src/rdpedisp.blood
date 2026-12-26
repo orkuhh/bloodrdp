@@ -166,24 +166,11 @@ pub fn MonitorLayoutPdu.single(width: u32, height: u32) -> MonitorLayoutPdu {
     }
 }
 
-/// Clamps width (rounded down to an even number) and height into `200..=8192`.
-priv fn clamp_monitor(m: MonitorDef) -> MonitorDef {
-    let w = m.width - (m.width % 2)
-    let clamped_w = if w < MIN_MONITOR_DIM {
-        MIN_MONITOR_DIM
-    } else if w > MAX_MONITOR_DIM {
-        MAX_MONITOR_DIM
-    } else {
-        w
-    }
-    let clamped_h = if m.height < MIN_MONITOR_DIM {
-        MIN_MONITOR_DIM
-    } else if m.height > MAX_MONITOR_DIM {
-        MAX_MONITOR_DIM
-    } else {
-        m.height
-    }
-    MonitorDef { width: clamped_w, height: clamped_h, ..m }
+/// Dimensions actually sent in a monitor layout, including the even-width rule.
+pub fn monitor_size(width: u32, height: u32) -> (u32, u32) {
+    let w = std.num.clamp(width - width % 2, MIN_MONITOR_DIM, MAX_MONITOR_DIM)
+    let h = std.num.clamp(height, MIN_MONITOR_DIM, MAX_MONITOR_DIM)
+    (w, h)
 }
 
 /// Appends the wire encoding of `MonitorLayoutPdu` to `out`, enforcing width/height clamping.
@@ -195,7 +182,8 @@ pub fn MonitorLayoutPdu.encode_into(m: MonitorLayoutPdu, mut out: std.bytes.Byte
     out.push_u32_le(MONITOR_LAYOUT_SIZE.to_u32())
     out.push_u32_le(count.to_u32())
     for mon in m.monitors {
-        let clamped = clamp_monitor(mon)
+        let (width, height) = monitor_size(mon.width, mon.height)
+        let clamped = MonitorDef { width, height, ..mon }
         clamped.encode_into(mut out)
     }
 }
@@ -229,6 +217,9 @@ pub fn parse_monitor_layout(data: [u8]) -> MonitorLayoutPdu fails { DispError } 
     let rem = data[16..length.to_u64()]
     if count.to_u64() > rem.len() / MONITOR_LAYOUT_SIZE {
         fail .ExcessiveMonitorCount { count, remaining: rem.len() }
+    }
+    if count.to_u64() * MONITOR_LAYOUT_SIZE != rem.len() {
+        fail .InvalidLength { length }
     }
     let monitors: Vec<MonitorDef> = Vec.with_capacity(count.to_u64())
     for i in 0..count.to_u64() {

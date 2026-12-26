@@ -2,6 +2,15 @@ namespace tear_hunt
 
 // Minimal Tear v4 JSON-lines host driving real BloodRDP stateful components.
 
+// Keep a failed prerequisite visible to the next Tear "check" request. A model
+// must exercise its intended path before the state invariants can say anything.
+priv fn expect_step(mut name: str, mut msg: str, ok: bool, op: str) {
+    if !ok && name.is_empty() {
+        name = "unexpected-action-result"
+        msg = "Unexpected result for model action '$op'"
+    }
+}
+
 // --- JSON helpers ---
 
 priv fn escape_json_into(mut out: std.bytes.Bytes, s: str) {
@@ -392,6 +401,12 @@ priv struct DynvcClientState {
     priv bug_planted: bool
 }
 
+priv fn register_test_channels(mut c: rdp.Client) {
+    let a = try c.add_dynamic_channel("a")
+    let b = try c.add_dynamic_channel("b")
+    assert a.is_ok() && b.is_ok()
+}
+
 priv fn make_test_client() -> rdp.Client {
     let cfg = rdp.ClientConfig.new("127.0.0.1:3389", "alice", "pw", 800, 600, 32)
         .with_display_control(true)
@@ -399,8 +414,7 @@ priv fn make_test_client() -> rdp.Client {
     let c = rdp.Client.new(move cfg)
     c.user_id = 1001
     c.init_display_control(1005)
-    c.add_dynamic_channel("a") catch { _ => () }
-    c.add_dynamic_channel("b") catch { _ => () }
+    register_test_channels(mut c)
     c
 }
 
@@ -439,6 +453,20 @@ priv fn build_disp_caps(id: u32) -> Vec<u8> {
     drdynvc.encode_data(id, caps.view_of())
 }
 
+priv fn apply_channel_op(mut c: rdp.Client, op: str) -> bool needs { wire.Transport, std.Log } {
+    let packet = if op == "open_disp_1" { build_dynvc_create(1, rdpedisp.CHANNEL_NAME) }
+        else if op == "open_disp_2" { build_dynvc_create(2, rdpedisp.CHANNEL_NAME) }
+        else if op == "open_gfx_1" { build_dynvc_create(1, rdpegfx.CHANNEL_NAME) }
+        else if op == "open_gfx_2" { build_dynvc_create(2, rdpegfx.CHANNEL_NAME) }
+        else if op == "open_a_1" { build_dynvc_create(1, "a") }
+        else if op == "open_a_2" { build_dynvc_create(2, "a") }
+        else if op == "open_b_1" { build_dynvc_create(1, "b") }
+        else if op == "close_1" { build_dynvc_close(1) }
+        else if op == "close_2" { build_dynvc_close(2) }
+        else { return false }
+    (try c.handle_drdynvc(packet.view_of())).is_ok()
+}
+
 priv fn dynvc_choices() -> str {
     let out = std.bytes.Bytes.with_capacity(1024)
     let first = true
@@ -473,11 +501,7 @@ priv fn dynvc_act(mut st: DynvcClientState, op: str) {
     let .Some(c) = slot else { return }
     let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
     provide { wire.Transport.Memory(move pipe), std.Log.Null } {
-        if op == "open_disp_1" {
-            let _ = try c.handle_drdynvc(build_dynvc_create(1, rdpedisp.CHANNEL_NAME).view_of())
-        } else if op == "open_disp_2" {
-            let _ = try c.handle_drdynvc(build_dynvc_create(2, rdpedisp.CHANNEL_NAME).view_of())
-        } else if op == "disp_caps_1" {
+        if op == "disp_caps_1" {
             let ok = (try c.handle_drdynvc(build_disp_caps(1).view_of())).is_ok()
             if ok && c.display_control.disp_channel_id == 1 {
                 st.disp_caps_seen_for_id = 1
@@ -487,20 +511,9 @@ priv fn dynvc_act(mut st: DynvcClientState, op: str) {
             if ok && c.display_control.disp_channel_id == 2 {
                 st.disp_caps_seen_for_id = 2
             }
-        } else if op == "open_gfx_1" {
-            let _ = try c.handle_drdynvc(build_dynvc_create(1, rdpegfx.CHANNEL_NAME).view_of())
-        } else if op == "open_gfx_2" {
-            let _ = try c.handle_drdynvc(build_dynvc_create(2, rdpegfx.CHANNEL_NAME).view_of())
-        } else if op == "open_a_1" {
-            let _ = try c.handle_drdynvc(build_dynvc_create(1, "a").view_of())
-        } else if op == "open_a_2" {
-            let _ = try c.handle_drdynvc(build_dynvc_create(2, "a").view_of())
-        } else if op == "open_b_1" {
-            let _ = try c.handle_drdynvc(build_dynvc_create(1, "b").view_of())
-        } else if op == "close_1" {
-            let _ = try c.handle_drdynvc(build_dynvc_close(1).view_of())
-        } else if op == "close_2" {
-            let _ = try c.handle_drdynvc(build_dynvc_close(2).view_of())
+        } else {
+            let ok = apply_channel_op(mut c, op)
+            expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
         }
         drain_dynvc_events(mut c, mut st)
 
@@ -696,19 +709,22 @@ priv fn sendfail_act(mut st: DynvcSendFailState, op: str) {
         let prev_gfx = c.display_control.gfx_channel_id
         let prev_custom = c.display_control.custom_by_id.len()
         if op == "open_disp_fail" {
-            let _ = try c.handle_drdynvc(build_dynvc_create(1, rdpedisp.CHANNEL_NAME).view_of())
+            let rejected = (try c.handle_drdynvc(build_dynvc_create(1, rdpedisp.CHANNEL_NAME).view_of())) is .Err(.Transport(_))
+            expect_step(mut st.last_fail_name, mut st.last_fail_msg, rejected, op)
             if c.display_control.disp_channel_id != prev_disp {
                 st.last_fail_name = "dynvc-create-mutates-disp-before-send-ok"
                 st.last_fail_msg = "send_drdynvc failed yet disp_channel_id mutated from $prev_disp to ${c.display_control.disp_channel_id}"
             }
         } else if op == "open_gfx_fail" {
-            let _ = try c.handle_drdynvc(build_dynvc_create(1, rdpegfx.CHANNEL_NAME).view_of())
+            let rejected = (try c.handle_drdynvc(build_dynvc_create(1, rdpegfx.CHANNEL_NAME).view_of())) is .Err(.Transport(_))
+            expect_step(mut st.last_fail_name, mut st.last_fail_msg, rejected, op)
             if c.display_control.gfx_channel_id != prev_gfx {
                 st.last_fail_name = "dynvc-create-mutates-gfx-before-send-ok"
                 st.last_fail_msg = "send_drdynvc failed yet gfx_channel_id mutated from $prev_gfx to ${c.display_control.gfx_channel_id} with no GraphicsOpened event"
             }
         } else if op == "open_a_fail" {
-            let _ = try c.handle_drdynvc(build_dynvc_create(1, "a").view_of())
+            let rejected = (try c.handle_drdynvc(build_dynvc_create(1, "a").view_of())) is .Err(.Transport(_))
+            expect_step(mut st.last_fail_name, mut st.last_fail_msg, rejected, op)
             if c.display_control.custom_by_id.len() != prev_custom {
                 st.last_fail_name = "dynvc-create-mutates-custom-before-send-ok"
                 st.last_fail_msg = "send_drdynvc failed yet custom_by_id changed with no DynamicChannelOpened event"
@@ -776,20 +792,24 @@ priv fn mppc_act(mut st: MppcModelState, op: str) {
     if op == "lit_8k" {
         // Two literals 0x41 ('A'), 0x42 ('B') MSB-first: 0x41, 0x42
         let pkt: [u8; 2] = [0x41, 0x42]
-        let _ = try st.dec.decompress_into(pkt, mppc.PACKET_COMPRESSED | mppc.PACKET_COMPR_TYPE_8K, mut st.out_buf)
+        let ok = (try st.dec.decompress_into(pkt, mppc.PACKET_COMPRESSED | mppc.PACKET_COMPR_TYPE_8K, mut st.out_buf)).is_ok()
+        expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
     } else if op == "lit_64k" {
         let pkt: [u8; 2] = [0x43, 0x44]
-        let _ = try st.dec.decompress_into(pkt, mppc.PACKET_COMPRESSED | mppc.PACKET_COMPR_TYPE_64K, mut st.out_buf)
+        let ok = (try st.dec.decompress_into(pkt, mppc.PACKET_COMPRESSED | mppc.PACKET_COMPR_TYPE_64K, mut st.out_buf)).is_ok()
+        expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
     } else if op == "flushed_8k" {
         let pkt: [u8; 1] = [0x55]
-        let _ = try st.dec.decompress_into(pkt, mppc.PACKET_FLUSHED | mppc.PACKET_COMPR_TYPE_8K, mut st.out_buf)
+        let ok = (try st.dec.decompress_into(pkt, mppc.PACKET_FLUSHED | mppc.PACKET_COMPR_TYPE_8K, mut st.out_buf)).is_ok()
+        expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
         if st.dec.pos() != 0 {
             st.last_fail_name = "mppc-flushed-pos-nonzero"
             st.last_fail_msg = "PACKET_FLUSHED left pos=${st.dec.pos()}"
         }
     } else if op == "at_front_64k" {
         let pkt: [u8; 1] = [0x56]
-        let _ = try st.dec.decompress_into(pkt, mppc.PACKET_AT_FRONT | mppc.PACKET_COMPR_TYPE_64K, mut st.out_buf)
+        let ok = (try st.dec.decompress_into(pkt, mppc.PACKET_AT_FRONT | mppc.PACKET_COMPR_TYPE_64K, mut st.out_buf)).is_ok()
+        expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
         if st.dec.pos() != 0 {
             st.last_fail_name = "mppc-at-front-pos-nonzero"
             st.last_fail_msg = "PACKET_AT_FRONT left pos=${st.dec.pos()}"
@@ -874,7 +894,8 @@ priv fn prog_choices() -> str {
 
 priv fn prog_act(mut st: ProgModelState, op: str) {
     if op == "create_1" {
-        let _ = try st.dec.create_surface(1, 64, 64)
+        let ok = (try st.dec.create_surface(1, 64, 64)).is_ok()
+        expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
     } else if op == "create_1_invalid" {
         let had = st.dec.surface_view(1).is_some()
         let res = try st.dec.create_surface(1, 0, 64)
@@ -968,28 +989,30 @@ priv fn svc_act(mut st: SvcModelState, op: str) {
     let .Some(c) = slot else { return }
     let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
     provide { wire.Transport.Memory(move pipe), std.Log.Null } {
-        let was_active = match c.static_channels.get_view("testch") {
-            .Some(ch) => ch.active
-            .None => false
+        let (was_active, buffered) = match c.static_channels.get_view("testch") {
+            .Some(ch) => (ch.active, ch.buf.len())
+            .None => (false, 0u64)
         }
-        if op == "single_ok" {
-            let _ = try c.handle_static_channel_data(1005, svc_pkt(4, rdp.CHANNEL_FLAG_FIRST | rdp.CHANNEL_FLAG_LAST, b"abcd").view_of())
-        } else if op == "first_4_of_8" {
-            let _ = try c.handle_static_channel_data(1005, svc_pkt(8, rdp.CHANNEL_FLAG_FIRST, b"abcd").view_of())
-        } else if op == "mid_2" {
-            let _ = try c.handle_static_channel_data(1005, svc_pkt(8, 0, b"ef").view_of())
-        } else if op == "last_4" {
-            let _ = try c.handle_static_channel_data(1005, svc_pkt(8, rdp.CHANNEL_FLAG_LAST, b"efgh").view_of())
-        } else if op == "last_short" {
-            let _ = try c.handle_static_channel_data(1005, svc_pkt(8, rdp.CHANNEL_FLAG_LAST, b"x").view_of())
-        } else if op == "oversized_hdr" {
-            let _ = try c.handle_static_channel_data(1005, svc_pkt(0xFFFFFFFF, rdp.CHANNEL_FLAG_FIRST, b"x").view_of())
-        } else if op == "first_compressed_bad" {
-            // cf = 0x20 (PACKET_COMPRESSED | 8K) with invalid offset 0
-            let _ = try c.handle_static_channel_data(1005, svc_pkt(8, rdp.CHANNEL_FLAG_FIRST | (0x20u32 << 16), [0xF0, 0x00, 0x00, 0x00]).view_of())
-        } else if op == "single_trunc" {
-            let _ = try c.handle_static_channel_data(1005, svc_pkt(10, rdp.CHANNEL_FLAG_FIRST | rdp.CHANNEL_FLAG_LAST, b"hi").view_of())
+        let both = rdp.CHANNEL_FLAG_FIRST | rdp.CHANNEL_FLAG_LAST
+        let packet = if op == "single_ok" { svc_pkt(4, both, b"abcd") }
+            else if op == "first_4_of_8" { svc_pkt(8, rdp.CHANNEL_FLAG_FIRST, b"abcd") }
+            else if op == "mid_2" { svc_pkt(8, 0, b"ef") }
+            else if op == "last_4" { svc_pkt(8, rdp.CHANNEL_FLAG_LAST, b"efgh") }
+            else if op == "last_short" { svc_pkt(8, rdp.CHANNEL_FLAG_LAST, b"x") }
+            else if op == "oversized_hdr" { svc_pkt(0xFFFFFFFF, rdp.CHANNEL_FLAG_FIRST, b"x") }
+            else if op == "first_compressed_bad" { svc_pkt(8, rdp.CHANNEL_FLAG_FIRST | (0x20u32 << 16), [0xF0, 0, 0, 0]) }
+            else { svc_pkt(10, both, b"hi") }
+        let result = try c.handle_static_channel_data(1005, packet.view_of())
+        // An orphan tail is ignored. Once a stream is active, a short final
+        // fragment must fail unless earlier fragments already filled it.
+        let expected = if op == "first_compressed_bad" {
+            result is .Err(.Mppc(_))
+        } else if op == "oversized_hdr" || op == "single_trunc" || (op == "last_short" && was_active && buffered + 1 < 8) {
+            result is .Err(.ChannelError { .. })
+        } else {
+            result is .Ok(true)
         }
+        expect_step(mut st.last_fail_name, mut st.last_fail_msg, expected, op)
         let now_active = match c.static_channels.get_view("testch") {
             .Some(ch) => ch.active
             .None => false
@@ -1066,11 +1089,7 @@ priv fn disp_reopen_act(mut st: DispReopenState, op: str) {
     let .Some(c) = slot else { return }
     let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
     provide { wire.Transport.Memory(move pipe), std.Log.Null } {
-        if op == "open_disp_1" {
-            let _ = try c.handle_drdynvc(build_dynvc_create(1, rdpedisp.CHANNEL_NAME).view_of())
-        } else if op == "open_disp_2" {
-            let _ = try c.handle_drdynvc(build_dynvc_create(2, rdpedisp.CHANNEL_NAME).view_of())
-        } else if op == "disp_caps_1" {
+        if op == "disp_caps_1" {
             let ok = (try c.handle_drdynvc(build_disp_caps(1).view_of())).is_ok()
             if ok && c.display_control.disp_channel_id == 1 {
                 st.caps_seen_id = 1
@@ -1080,12 +1099,10 @@ priv fn disp_reopen_act(mut st: DispReopenState, op: str) {
             if ok && c.display_control.disp_channel_id == 2 {
                 st.caps_seen_id = 2
             }
-        } else if op == "close_1" {
-            let _ = try c.handle_drdynvc(build_dynvc_close(1).view_of())
-        } else if op == "close_2" {
-            let _ = try c.handle_drdynvc(build_dynvc_close(2).view_of())
-        } else if op == "resize_1024" {
-            let _ = try c.request_resize(1024, 768)
+        } else {
+            let ok = if op == "resize_1024" { (try c.request_resize(1024, 768)).is_ok() }
+                else { apply_channel_op(mut c, op) }
+            expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
         }
         let _ = c.drain_events()
         let disp_id = c.display_control.disp_channel_id
@@ -1238,7 +1255,8 @@ priv fn vbar_act(mut st: ClearVbarState, op: str) {
     } else if op == "cache_reset" {
         let pkt: [u8; 14] = [codec_clear.FLAG_CACHE_RESET, st.seq, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         let dst = std.Vec.zeroed_u8(1 * 4 * 4)
-        let _ = try st.dec.decompress_into(mut dst.slice_mut(0, dst.len()), 4, pkt, 1, 4)
+        let ok = (try st.dec.decompress_into(mut dst.slice_mut(0, dst.len()), 4, pkt, 1, 4)).is_ok()
+        expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
         st.seq = next_seq(st.seq)
     } else if op == "reset" {
         st.dec.reset()
@@ -1252,6 +1270,7 @@ priv fn vbar_act(mut st: ClearVbarState, op: str) {
 
 priv struct AutodetectModelState {
     priv client: Option<rdp.Client>
+    priv payload_bytes: u64 = 0
     priv started: bool
     priv last_fail_name: str
     priv last_fail_msg: str
@@ -1304,29 +1323,34 @@ priv fn ad_act(mut st: AutodetectModelState, op: str) {
     defer Shared.release_mutex(move pipe)
     provide { wire.Transport.Memory(pipe.share()), std.sys.Clock.Fixed, std.Log.Null } {
         if op == "bw_start" {
-            let _ = try c.handle_autodetect(make_ad_req(pdu.AUTODETECT_BW_START, b"").view_of())
+            let ok = (try c.handle_autodetect(make_ad_req(pdu.AUTODETECT_BW_START, b"").view_of())).is_ok()
+            expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
             st.started = true
+            st.payload_bytes = 0
         } else if op == "bw_payload_100" {
             let extra = std.bytes.Bytes.with_capacity(102)
             extra.push_u16_le(100)
             for _ in 0..100 { extra.push_byte(0xAA) }
-            let _ = try c.handle_autodetect(make_ad_req(pdu.AUTODETECT_BW_PAYLOAD, extra.view_of()).view_of())
+            let ok = (try c.handle_autodetect(make_ad_req(pdu.AUTODETECT_BW_PAYLOAD, extra.view_of()).view_of())).is_ok()
+            expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
+            if st.started { st.payload_bytes += 100 }
         } else if op == "bw_stop" {
-            let _ = try c.handle_autodetect(make_ad_req(pdu.AUTODETECT_BW_STOP, b"").view_of())
+            let ok = (try c.handle_autodetect(make_ad_req(pdu.AUTODETECT_BW_STOP, b"").view_of())).is_ok()
+            expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
             let tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
-            if st.started && tx.len() > 0 {
-                // TPKT(4)+X224(3)+MCS(7)+header(6)+time_ms(4)+byte_count(4)
-                let off: u64 = 4 + 3 + 7 + 6
-                if tx.len() >= off + 8 {
-                    let bc = std.bytes.load_u32_le(tx.view_of(), off + 4)
-                    if bc == 0 {
-                        // ok if no payload sent
-                    }
-                }
+            if st.started {
+                // TPKT + X.224 + MCS + Security Header + Auto-Detect header, then time and bytes.
+                let counted = tx.len() == 32
+                    && std.bytes.load_u16_le(tx.view_of(), 22) == pdu.AUTODETECT_BW_RESULTS_CONTINUOUS
+                    && std.bytes.load_u32_le(tx.view_of(), 28).to_u64() == st.payload_bytes
+                expect_step(mut st.last_fail_name, mut st.last_fail_msg, counted, "bandwidth payload accounting")
+            } else {
+                expect_step(mut st.last_fail_name, mut st.last_fail_msg, tx.is_empty(), "inactive bandwidth stop")
             }
             st.started = false
         } else if op == "rtt_req" {
-            let _ = try c.handle_autodetect(make_ad_req(pdu.AUTODETECT_RTT_REQUEST, b"").view_of())
+            let ok = (try c.handle_autodetect(make_ad_req(pdu.AUTODETECT_RTT_REQUEST, b"").view_of())).is_ok()
+            expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
         }
         if st.bug_planted && op == "rtt_req" {
             st.last_fail_name = "planted-ad-bug"
@@ -1408,7 +1432,8 @@ priv fn reasm_act(mut st: DrdynvcReasmState, op: str) {
         }
     } else if op == "first_bad_sel" {
         let pkt: [u8; 2] = [4, 'x']
-        let _ = try st.r.push_first(1, 3, pkt)
+        let rejected = (try st.r.push_first(1, 3, pkt)) is .Err(.InvalidLengthSelector { selector: 3 })
+        expect_step(mut st.last_fail_name, mut st.last_fail_msg, rejected, op)
     } else if op == "data_6" {
         let pkt: [u8; 6] = ['1', '2', '3', '4', '5', '6']
         let res = try st.r.push_data(1, pkt)
@@ -1455,8 +1480,7 @@ priv fn CustomEvictState.new(bug: Option<str>) -> CustomEvictState {
     let c = rdp.Client.new(move cfg)
     c.user_id = 1001
     c.init_display_control(1005)
-    c.add_dynamic_channel("a") catch { _ => () }
-    c.add_dynamic_channel("b") catch { _ => () }
+    register_test_channels(mut c)
     CustomEvictState {
         client: .Some(c),
         open_a: false,
@@ -1485,17 +1509,8 @@ priv fn custom_evict_act(mut st: CustomEvictState, op: str) {
     let .Some(c) = slot else { return }
     let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
     provide { wire.Transport.Memory(move pipe), std.Log.Null } {
-        if op == "open_a_1" {
-            let _ = try c.handle_drdynvc(build_dynvc_create(1, "a").view_of())
-        } else if op == "open_a_2" {
-            let _ = try c.handle_drdynvc(build_dynvc_create(2, "a").view_of())
-        } else if op == "open_b_1" {
-            let _ = try c.handle_drdynvc(build_dynvc_create(1, "b").view_of())
-        } else if op == "close_1" {
-            let _ = try c.handle_drdynvc(build_dynvc_close(1).view_of())
-        } else if op == "close_2" {
-            let _ = try c.handle_drdynvc(build_dynvc_close(2).view_of())
-        }
+        let ok = apply_channel_op(mut c, op)
+        expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
         while c.pop_event() is .Some(ev) {
             match ev {
                 .DynamicChannelOpened { name, .. } => {

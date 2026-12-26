@@ -1,0 +1,29 @@
+namespace viewer
+
+/// A small scrolling update on a 1080p desktop, including the dirty rectangle present.
+pub fn bench_egfx_scroll(mut b: std.perf.Bencher) -> u64 {
+    let fb = Framebuffer.new(1920, 1080)
+    let setup: [u8] = [
+        9, 0, 0, 0, 15, 0, 0, 0, 1, 0, 128, 7, 56, 4, 32,
+        15, 0, 0, 0, 20, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let fill = rdpegfx.build_solid_fill(1, rdpegfx.Color32 { b: 3, g: 2, r: 1, xa: 255 },
+        [rdpegfx.Rect { left: 16, top: 16, right: 272, bottom: 32 }])
+    let scroll = rdpegfx.build_surface_to_surface(1, 1,
+        rdpegfx.Rect { left: 16, top: 16, right: 272, bottom: 144 },
+        [rdpegfx.Point { x: 16, y: 32 }])
+    let batch = std.bytes.Bytes.new()
+    batch.push_bytes(fill.view_of())
+    batch.push_bytes(scroll.view_of())
+    let checksum: u64 = 0
+    provide { std.Log.Null } {
+        let _ = fb.apply_graphics_pdus(setup)
+        let _ = fb.apply_graphics_pdus(batch.view_of())
+        b.set_bytes_per_iter(256 * 144 * 4)
+        while b.step() {
+            let (changed, _) = fb.apply_graphics_pdus(batch.view_of())
+            if changed { checksum += fb.rgba[(32 * 1920 + 16) * 4].to_u64() }
+        }
+    }
+    checksum
+}

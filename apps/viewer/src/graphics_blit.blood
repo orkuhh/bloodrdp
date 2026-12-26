@@ -1,0 +1,178 @@
+namespace viewer
+
+// MS-RDPEGFX 3.3.1.4. Every capability set offered by the viewer requests the small cache.
+priv const GFX_CACHE_SLOTS: u64 = 4096
+priv const GFX_CACHE_BYTES: u64 = 16 * 1024 * 1024
+
+// A short command can repeat the same large write up to 65,535 times. Limit
+// the total clipped work to one maximum framebuffer before making any writes.
+priv const MAX_COMMAND_PIXELS: u64 = wire.MAX_FRAMEBUFFER_BYTES / 4
+
+priv fn fills_fit(sw: u64, sh: u64, rects: [rdpegfx.Rect]) -> bool {
+    if sw * sh * rects.len() <= MAX_COMMAND_PIXELS { return true }
+    let pixels: u64 = 0
+    for r in rects {
+        let x = r.left.to_u64()
+        let y = r.top.to_u64()
+        let right = std.num.min(sw, r.right.to_u64())
+        let bottom = std.num.min(sh, r.bottom.to_u64())
+        if x < right && y < bottom {
+            pixels += (right - x) * (bottom - y)
+            if pixels > MAX_COMMAND_PIXELS { return false }
+        }
+    }
+    true
+}
+
+priv fn blits_fit(s: SurfaceBuf, w: u64, h: u64, points: [rdpegfx.Point]) -> bool {
+    if w * h * points.len() <= MAX_COMMAND_PIXELS { return true }
+    let pixels: u64 = 0
+    for pt in points {
+        let x = pt.x.to_u64()
+        let y = pt.y.to_u64()
+        if x >= s.width || y >= s.height { continue }
+        pixels += std.num.min(w, s.width - x) * std.num.min(h, s.height - y)
+        if pixels > MAX_COMMAND_PIXELS { return false }
+    }
+    true
+}
+
+priv struct CachedBitmap {
+    priv key: u64 = 0
+    priv width: u64 = 0
+    priv height: u64 = 0
+    priv rgba: Vec<u8> = []
+}
+
+priv struct BitmapCache {
+    // Allocate slot metadata lazily. Wire slots are one-based.
+    priv slots: Vec<CachedBitmap> = []
+    priv used: u64 = 0
+}
+
+priv fn source_size(s: SurfaceBuf, r: rdpegfx.Rect) -> Option<(u64, u64)> {
+    if r.right <= r.left || r.bottom <= r.top
+        || r.right.to_u64() > s.width || r.bottom.to_u64() > s.height {
+        return .None
+    }
+    .Some(((r.right - r.left).to_u64(), (r.bottom - r.top).to_u64()))
+}
+
+// Callers validate and clip both rectangles before copying. The source starts at its
+// top-left pixel. A full-width span on both sides only needs one copy.
+priv fn copy_opaque_rows(
+    mut dst: Vec<u8>, dst_width: u64, x: u64, y: u64, src: [u8], src_width: u64, cols: u64, rows: u64,
+) {
+    let row_bytes = cols * 4
+    let offset = (y * dst_width + x) * 4
+    if cols == src_width && cols == dst_width {
+        let n = row_bytes * rows
+        let _ = std.slice.copy_bytes(mut dst.slice_mut(offset, offset + n), src[0..n])
+        return
+    }
+    for row in 0..rows {
+        let from = row * src_width * 4
+        let to = offset + row * dst_width * 4
+        let _ = std.slice.copy_bytes(mut dst.slice_mut(to, to + row_bytes), src[from..(from + row_bytes)])
+    }
+}
+
+priv fn snapshot_rect(s: SurfaceBuf, r: rdpegfx.Rect, mut dst: Vec<u8>) {
+    let w = (r.right - r.left).to_u64()
+    let h = (r.bottom - r.top).to_u64()
+    let offset = (r.top.to_u64() * s.width + r.left.to_u64()) * 4
+    copy_opaque_rows(mut dst, w, 0, 0, s.rgba.view_of()[offset..s.rgba.len()], s.width, w, h)
+}
+
+priv fn store_bitmap(mut cache: BitmapCache, s: SurfaceBuf, pdu: rdpegfx.SurfaceToCachePdu) {
+    let slot = pdu.cache_slot.to_u64()
+    if slot == 0 || slot > GFX_CACHE_SLOTS { return }
+    let .Some((w, h)) = source_size(s, pdu.rect_src) else { return }
+    let i = slot - 1
+    let old = if i < cache.slots.len() { cache.slots[i].rgba.len() } else { 0 }
+    let bytes = w * h * 4
+    let next = cache.used - old + bytes
+    if next > GFX_CACHE_BYTES { return }
+
+    if cache.slots.len() < slot {
+        cache.slots.reserve(slot - cache.slots.len())
+        while cache.slots.len() < slot { cache.slots.push(CachedBitmap {}) }
+    }
+    // Never retain a large backing allocation after replacing an entry with a smaller one.
+    if old != bytes { cache.slots[i].rgba = std.Vec.zeroed_u8(bytes) }
+    snapshot_rect(s, pdu.rect_src, mut cache.slots[i].rgba)
+    cache.slots[i].key = pdu.cache_key
+    cache.slots[i].width = w
+    cache.slots[i].height = h
+    cache.used = next
+}
+
+priv fn evict_bitmap(mut cache: BitmapCache, slot: u64) {
+    if slot == 0 || slot > cache.slots.len() { return }
+    cache.used -= cache.slots[slot - 1].rgba.len()
+    cache.slots[slot - 1] = CachedBitmap {}
+}
+
+// One destination on the same surface needs no snapshot. Move bottom-up when scrolling
+// down so that a destination row never overwrites a source row still to be read.
+priv fn scroll_surface(mut s: SurfaceBuf, r: rdpegfx.Rect, w: u64, h: u64, pt: rdpegfx.Point) -> bool {
+    let sx = r.left.to_u64()
+    let sy = r.top.to_u64()
+    let x = pt.x.to_u64()
+    let y = pt.y.to_u64()
+    if x >= s.width || y >= s.height || (x == sx && y == sy) { return false }
+    let cols = std.num.min(w, s.width - x)
+    let rows = std.num.min(h, s.height - y)
+    let stride = s.width * 4
+    if cols == s.width {
+        s.rgba.copy_within(y * stride, sy * stride, rows * stride)
+    } else {
+        for i in 0..rows {
+            let row = if y > sy { rows - 1 - i } else { i }
+            s.rgba.copy_within((y + row) * stride + x * 4, (sy + row) * stride + sx * 4, cols * 4)
+        }
+    }
+    mark_surface_dirty(mut s, x, y, x + cols, y + rows)
+    true
+}
+
+priv fn blit_snapshot(mut s: SurfaceBuf, pixels: [u8], w: u64, h: u64, pts: [rdpegfx.Point]) -> bool {
+    let changed = false
+    for pt in pts {
+        let x = pt.x.to_u64()
+        let y = pt.y.to_u64()
+        if x >= s.width || y >= s.height { continue }
+        let cols = std.num.min(w, s.width - x)
+        let rows = std.num.min(h, s.height - y)
+        copy_opaque_rows(mut s.rgba, s.width, x, y, pixels, w, cols, rows)
+        mark_surface_dirty(mut s, x, y, x + w, y + h)
+        changed = true
+    }
+    changed
+}
+
+priv fn apply_surface_copy(mut fb: Framebuffer, payload: [u8]) -> bool {
+    let .Ok((src, dst, r)) = try rdpegfx.parse_surface_to_surface_into(payload, mut fb.dest_pts) else { return false }
+    if fb.dest_pts.is_empty() { return false }
+    let .Some(si) = find_surface_idx(fb.surfaces.view_of(), src) else { return false }
+    let .Some(di) = find_surface_idx(fb.surfaces.view_of(), dst) else { return false }
+    let .Some((w, h)) = source_size(fb.surfaces[si], r) else { return false }
+    if si == di && fb.dest_pts.len() == 1 {
+        return scroll_surface(mut fb.surfaces[si], r, w, h, fb.dest_pts[0])
+    }
+    if !blits_fit(fb.surfaces[di], w, h, fb.dest_pts.view_of()) { return false }
+    // All destinations, including overlapping ones, must see the original pixels.
+    ensure_tmp(mut fb.tile_tmp, w * h * 4)
+    snapshot_rect(fb.surfaces[si], r, mut fb.tile_tmp)
+    blit_snapshot(mut fb.surfaces[di], fb.tile_tmp.view_of(), w, h, fb.dest_pts.view_of())
+}
+
+priv fn apply_cache_copy(mut fb: Framebuffer, payload: [u8]) -> bool {
+    let .Ok((raw_slot, dst)) = try rdpegfx.parse_cache_to_surface_into(payload, mut fb.dest_pts) else { return false }
+    let slot = raw_slot.to_u64()
+    if slot == 0 { return false }
+    let .Some(i) = find_surface_idx(fb.surfaces.view_of(), dst) else { return false }
+    let .Some(bitmap) = fb.bitmap_cache.slots.get_view(slot - 1) else { return false }
+    if bitmap.rgba.is_empty() || !blits_fit(fb.surfaces[i], bitmap.width, bitmap.height, fb.dest_pts.view_of()) { return false }
+    blit_snapshot(mut fb.surfaces[i], bitmap.rgba.view_of(), bitmap.width, bitmap.height, fb.dest_pts.view_of())
+}

@@ -9,50 +9,68 @@
 </div>
 
 > [!WARNING]
-> **BloodRDP is early pre-alpha and built on [Blood](https://github.com/anomalyco/blood) `v0.0.23`, with no backward compatibility before 1.0.**
+> **BloodRDP is early pre-alpha and targets [Blood v0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24). APIs can change before 1.0.**
 > The cryptography, NTLMv2/CredSSP, and TLS implementations are unaudited. **Do not use them in production.**
 
-BloodRDP is a Remote Desktop Protocol client library written in Blood. It implements the full RDP stack from TPKT, TLS/NLA, and MCS through RemoteFX, ClearCodec, and EGFX across 22 native packages with no C or assembly dependencies.
+BloodRDP is a Remote Desktop Protocol client library and native desktop viewer. Its 22 protocol packages are written in Blood. The viewer uses Blood's native `ui` bindings for windows, input and rendering.
 
 - **Portable SIMD codecs.** Pixel format conversion, YCoCg/YCbCr transforms, RDP6 planar deltas, and RemoteFX/Progressive inverse DWTs use Blood's `std.simd`, verified bit-for-bit against scalar reference implementations. No hand-written assembly.
 - **Zero-allocation hot paths.** Frame decoders, MPPC/ZGFX bulk decompressors, and Fast-Path input encoders reuse caller-owned buffers and pass `@budget(max_heap_allocs: 0)` tests in steady state.
 - **Easy to test.** Network I/O, certificate verification, clocks, and randomness are Blood services (`wire.Transport`, `wire.CertVerifier`, `std.sys.Clock`, `std.sys.Random`), so handshakes and channel sessions run deterministically in memory without sockets.
-  - **Formal models, fuzzing, and differential checks.** Stateful security boundaries (`auth.NtlmSecurity`, `drdynvc.ChannelTable`, `licensing.State`) are verified with exhaustive `verify.Model` + `Spec.conform` + fail-first `verify.breaks` mutation gates, decoders are checked against scalar references with `verify.compare` and coverage-guided `@tag("fuzz", "vm")` VM fuzz roots, and the viewer GPU pipeline is tested headlessly via `ui.Window.headless`.
+- **Formal models, fuzzing, and differential checks.** Stateful security boundaries (`auth.NtlmSecurity`, `drdynvc.ChannelTable`, `licensing.State`) are verified with exhaustive `verify.Model` + `Spec.conform` + fail-first `verify.breaks` mutation gates, decoders are checked against scalar references with `verify.compare` and coverage-guided `@tag("fuzz", "vm")` VM fuzz roots, and the viewer GPU pipeline is tested headlessly via `ui.Window.headless`.
 - **Strict protocol security.** TLS 1.2 and 1.3 with RFC 8446 downgrade-sentinel checks, NTLMv2 + CredSSP v6 with RFC 5929 channel bindings, constant-time MAC verification, fail-closed NTLM receive poisoning, bounded dynamic channel maps, and volatile zeroization of secrets.
 - **Modern RDP features.** Fast-Path output and input, MPPC 8K/64K and ZGFX bulk compression, RLE, Planar, NSCodec, ClearCodec, RemoteFX (RLGR1/RLGR3), Progressive RFX, MS-RDPEGFX (including AVC420/AVC444 demux), MS-RDPEDISP display resize, RDPSND audio, MS-RDPELE licensing, and Network Auto-Detect.
 
 ## Get started
 
-Install [Blood](https://github.com/anomalyco/blood) `v0.0.23`, then clone and test BloodRDP:
+Install [Blood v0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) and the tools for your platform. The workspace pins the compiler version. The lockfile pins all 12 dependencies, including the `color`, `gpu` and `motion` packages used by Blood's UI.
 
 ```sh
 git clone https://github.com/orkuhh/bloodrdp && cd bloodrdp
-blood test
-blood build viewer.main -o ./bloodrdp
+blood pkg fetch
+blood --frozen test
+blood --frozen build viewer.main --release -o ./bloodrdp
 ./bloodrdp
 ```
 
-Or connect directly from the terminal (or capture a headless frame to PPM):
+On Windows, use `blood --frozen build viewer.main --release -o .\bloodrdp.exe` and launch `.\bloodrdp.exe` from PowerShell. Once dependencies have been fetched, `--frozen` checks the lockfile and uses the local package cache.
+
+Enter credentials in the connection form, or supply `RDP_PASSWORD` through your environment for a terminal session. A password passed with `--password` can appear in process listings and shell history.
 
 ```sh
-./bloodrdp --host 127.0.0.1 --user alice --password secret --connect
-./bloodrdp --host 127.0.0.1 --user alice --password secret --screenshot frame.ppm
+./bloodrdp --host desktop.example.com --user alice --connect
+./bloodrdp --host desktop.example.com --user alice --screenshot frame.ppm
 ```
 
 | Platform | Needs |
 |---|---|
-| macOS 15+ on Apple Silicon | Blood `v0.0.23`, Xcode Command Line Tools |
-| Linux x86-64 | Blood `v0.0.23`, glibc 2.27+, Clang 16+ |
-| Linux arm64 | Blood `v0.0.23`, glibc 2.27+, Clang 16+ |
-| Windows 10/11 x86-64 | Experimental (see [Blood](https://github.com/anomalyco/blood)) |
+| macOS 15+ on Apple Silicon | Xcode Command Line Tools 16.3+ for the viewer |
+| Linux x86-64 or arm64 | glibc 2.27+ and Clang 16+ for the compiler. See below for the desktop renderer. |
+| Windows 10/11 x86-64 | Experimental. Use Clang 16+, `lld-link`, Visual Studio C++ Build Tools and a Windows SDK. See the [Windows guide](https://github.com/anomalyco/blood/blob/v0.0.24/docs/windows-bootstrap.md). |
 
-To build for older CPUs, set `BLOOD_CPU=generic`.
+The [Linux desktop renderer](https://github.com/anomalyco/blood/blob/v0.0.24/pkg/ui/README.md) needs Clang 19+, Vulkan, `wgpu-native` v29, and development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. Headless UI tests and PPM capture work without a desktop renderer.
+
+Set `BLOOD_CPU=generic` when building for older CPUs.
+
+### Viewer behavior
+
+- The form, command line and environment accept ports from 1 to 65535 and desktop dimensions from 1 to 8192 per side. Flags override `RDP_HOST`, `RDP_PORT`, `RDP_WIDTH` and `RDP_HEIGHT`. Run `bloodrdp --help` for the other options.
+- The viewer enables TLS certificate checks and NLA by default. For a private CA, supply `--ca-file company-ca.pem` or set `RDP_CA_FILE`. The client uses only the supplied PEM anchors for that connection and retains native certificate distrust settings. The file limit is 4 MiB. The `--insecure` flag disables identity verification and conflicts with a CA file.
+- The client negotiates Fast-Path or Slow-Path input on each activation. The viewer forwards Unicode text and IME commits when the server supports them. It falls back to US keyboard scancodes for printable ASCII. Losing focus releases held keys and mouse buttons.
+- EGFX supports overlapping copies, a 4,096-slot bitmap cache limited to 16 MiB, and separate Progressive codec contexts. Offscreen surfaces share a 256 MiB budget. The viewer presents split frames on their matching end markers. It acknowledges completed EGFX frames immediately and combines screen updates into at most one full-desktop copy per 16 ms. The library demultiplexes AVC streams. The viewer does not decode H.264.
+- With `--no-graphics`, a desktop wider than 4,096 pixels requests 24-bit RGB. This preserves all three color channels and avoids color errors with [xrdp 0.10.7’s classic bitmap encoder](https://github.com/neutrinolabs/xrdp/blob/v0.10.7/libxrdp/xrdp_bitmap32_compress.c#L415-L430). Other viewer sessions request 32 bits per pixel.
+- A screenshot waits for pixels, then allows a 250 ms quiet interval for tiled updates. A continuously changing display gets up to two seconds to settle. The 1,024-event limit counts consecutive events without display progress. Decoded tiles and growing Fast-Path fragments reset that count. Use `--max-frames N` to wait for a specific frame count. A static desktop may never send a second frame.
+- The viewer limits handshake reads to 30 seconds. A capture gets a fresh 30-second read deadline. Interactive sessions have a 30-second limit on completing a packet once reading starts and no idle timeout. TCP dialing, DNS resolution and writes are separate.
 
 ## Examples
 
 ### Connect and stream events
 
 `rdp.Client` manages the handshake, TLS/NLA upgrade, licensing, capability exchange, and virtual channels behind a single event loop. See [`examples/connect/src/main.blood`](examples/connect/src/main.blood) for the complete CLI.
+
+Use `client.next_event()` to wait for an event. In a polling loop, check `client.has_buffered_data()` before waiting for socket readiness, then call `client.read_event_once()`. A control packet can return `.None`, letting the loop service local input. Reading a complete packet or reactivating a session can block.
+
+`rdp.TcpTransport` uses `std.sys.Net`, `std.sys.Poll` and `std.sys.Clock`, all supplied by `std.sys.Host`. The socket owner can call `conn.set_read_deadline(.Some(deadline_ns))` with an absolute monotonic timestamp. Pass `.None` to clear it. Use `conn.wait_readable_until(deadline_ns)` to check readiness without consuming data.
 
 ```rust
 let config = rdp.ClientConfig.new("127.0.0.1:3389", "alice", "secret", 1280, 720, 32)
@@ -84,6 +102,8 @@ provide { rdp.TcpTransport(move conn), wire.CertVerifier.RejectAll, std.Log.Null
 }
 ```
 
+For keyboard input, check `client.supports_unicode_input()` before calling `client.send_text(text)`. It batches UTF-8 text as paired UTF-16 key events and keeps each character in a single packet.
+
 ### Test a protocol exchange without sockets
 
 `provide` swaps `wire.Transport` for an in-memory pipe so protocol state machines and downgrade checks run deterministically in unit tests.
@@ -91,6 +111,9 @@ provide { rdp.TcpTransport(move conn), wire.CertVerifier.RejectAll, std.Log.Null
 ```rust
 test "connection initiation rejects plaintext downgrade" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.Log.Null, wire.CertVerifier.RejectAll } {
+        let plaintext_confirm_pdu: [u8] = [
+            3, 0, 0, 19, 0x0E, 0xD0, 0, 0, 0, 0, 0, 2, 0, 8, 0, 0, 0, 0, 0,
+        ]
         let pipe = Shared.new(Mutex.new(wire.MemPipe.from_rx(plaintext_confirm_pdu)))
         provide { wire.Transport.Memory(move pipe) } {
             let client = rdp.Client.new(rdp.ClientConfig.new("example.com", "alice", "pw", 800, 600, 32))
@@ -115,36 +138,51 @@ fn decode_frame(
     width: u64,
     height: u64,
 ) fails { codec_clear.Error } {
-    dec.decompress_into(mut rgba, stride, packet, width, height)
+    dec.decompress_into(mut rgba, stride, packet, width, height)?
 }
 ```
 
 ## Testing
 
-BloodRDP runs 272 tests across unit suites, exhaustive `verify.Model` state-machine proofs with fail-first `verify.breaks` mutation gates, `verify.compare` SIMD-vs-scalar differential checks, headless `pkg/ui` GPU frame tests, `@budget(max_heap_allocs: 0)` allocation budgets, and 9 coverage-guided `@tag("fuzz", "vm")` parser/decoder fuzz roots.
+The default suite includes 321 native tests and 9 VM fuzz targets. It covers state machines, SIMD comparisons with scalar implementations, headless UI and input, protocol exchanges over in-memory transports, and steady-state heap allocation budgets.
 
 ```sh
 # Default suite (dev native + VM fuzz roots) and lint gate
-blood test
-blood check && blood lint pkg/ examples/ apps/
+blood --frozen test
+blood --frozen check && blood --frozen lint pkg/ examples/ apps/ tear_hunt/
 
 # Native release (-O3), guard pages, and Clang sanitizers
 blood test --release --skip-tag vm
 blood test --guard=underflow --skip-tag vm
 blood test --release --ubsan --skip-tag vm
 blood test --release --asan --skip-tag vm
+blood test --release --tsan --skip-tag vm
 
 # Runtime memory scrubbing on crypto, TLS, and licensing suites
 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 BLOOD_NO_VERDICT_CACHE=1 blood test pkg/auth pkg/tls_rdp pkg/licensing
 
 # Coverage-guided VM fuzzing and multi-seed SIMD differential sweeps
-blood test --tag fuzz --engine vm --fuzz 50
-blood test -k 'verify.compare SIMD pixel' --seeds 0:16
+blood test --tag fuzz --engine vm --fuzz 500
+blood test -k 'verify.compare SIMD pixel' --seeds 0:128
 ```
+
+### Local interoperability check
+
+With an isolated xrdp 0.10.7 login screen on loopback, set `RDP_PORT` to its listening port and `RDP_CA_FILE` to the issuing CA's PEM file. Use a server certificate valid for `127.0.0.1` and leave `RDP_PASSWORD` unset. This test server uses TLS without NLA. Capture the same static screen through the graphics pipeline and classic bitmap updates.
+
+```sh
+./bloodrdp --host 127.0.0.1 --user test --no-nla --screenshot gfx.ppm
+./bloodrdp --host 127.0.0.1 --user test --no-nla --no-graphics --screenshot bitmap.ppm
+cmp gfx.ppm bitmap.ppm
+```
+
+To check the native window, replace `--screenshot gfx.ppm` with `--connect`. The server login screen should appear without moving the mouse. Resize the window and check that the toolbar stays visible and clicks still reach the selected field. Disconnect and reconnect to verify the next session starts with a fresh display.
+
+The [xrdp 0.9.24 licensing request](https://github.com/neutrinolabs/xrdp/blob/v0.9.24/libxrdp/xrdp_sec.c#L45-L163) fails the client's existing RSA key validation with `BadRsaKey`. The same test succeeded with xrdp 0.10.7.
 
 ## Benchmarks
 
-Measured on Apple M1 (`darwin/arm64`) using `blood bench --samples 3` (`-O3`, overflow checks enabled, portable `std.simd`) against the Go [`gordp`](https://github.com/orkuhh/gordp) implementation using hand-written `arm64` NEON assembly.
+The following historical results were measured on Apple M1 (`darwin/arm64`) before the Blood 0.0.24 upgrade, using `blood bench --samples 3` (`-O3`, overflow checks enabled, portable `std.simd`) against the Go [`gordp`](https://github.com/orkuhh/gordp) implementation using hand-written `arm64` NEON assembly.
 
 | Benchmark | Go (`arm64` NEON `.s`) | Blood (`std.simd`) | Blood throughput | Speedup |
 |---|---:|---:|---:|---:|
@@ -175,10 +213,11 @@ Measured on Apple M1 (`darwin/arm64`) using `blood bench --samples 3` (`-O3`, ov
 | RFX Inverse DWT (64×64) | 638.7 ns | 773.1 ns | 10.6 GB/s | 0.83× |
 | RFX YCbCr -> RGBA (64×64) | 1,450 ns | 1,800 ns | 9.10 GB/s | 0.81× |
 
-Run the 55-benchmark suite locally:
+Run the 56 benchmarks locally. The viewer benchmark measures a scrolling region on a 1080p surface, including the copy to the displayed framebuffer.
 
 ```sh
-blood bench pkg/codec pkg/codec_clear pkg/codec_rfx pkg/codec_progressive pkg/codec_zgfx pkg/mppc pkg/rdp
+blood bench pkg/codec pkg/codec_clear pkg/codec_rfx pkg/codec_progressive pkg/codec_zgfx pkg/mppc pkg/rdp apps/viewer
+blood bench apps/viewer --samples 9
 ```
 
 ## Packages
@@ -199,6 +238,7 @@ blood bench pkg/codec pkg/codec_clear pkg/codec_rfx pkg/codec_progressive pkg/co
 | [`apps/viewer/`](apps/viewer/) | Single-binary native GPU RDP desktop viewer (`bloodrdp`) |
 | [`pkg/`](pkg/) | 22 Blood packages covering the RDP protocol stack |
 | [`examples/connect/`](examples/connect/) | Minimal headless RDP CLI client (`bloodrdp-connect`) |
+| [`tear_hunt/`](tear_hunt/) | Tear v4 state-machine test host. The viewer exposes additional models through `--tear-host`. |
 | [`workspace.blood`](workspace.blood) | Workspace manifest |
 | [`package.lock`](package.lock) | Locked Blood toolchain dependencies |
 

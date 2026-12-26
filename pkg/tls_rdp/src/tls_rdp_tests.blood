@@ -65,6 +65,37 @@ priv fn make_test_store(ca_der: [u8]) -> tls.TrustStore {
     store
 }
 
+test "private CA bundle accepts a PEM anchor and retains native certificate distrust" {
+    let (ca, leaf) = make_test_certs("rdp.test", TEST_CA_KEY, TEST_LEAF_KEY)?
+    let encoded = std.Vec.zeroed_u8(std.enc.base64_encoded_len(ca.len(), .Standard))
+    let n = std.enc.base64_encode_into(ca.view_of(), .Standard, mut encoded.slice_mut(0, encoded.len()))
+    let pem = std.bytes.Bytes.new()
+    pem.push_str("-----BEGIN CERTIFICATE-----\r\n")
+    pem.push_bytes(encoded.view_of()[0..n])
+    pem.push_str("\r\n-----END CERTIFICATE-----\r\n")
+    let roots = parse_ca_bundle(pem.view_of())?
+    assert roots.len() == 1 && !roots.is_denied(leaf.view_of())
+    let source = std.sys.RootSource.Der { certs: [], ca_only: true, denied: [leaf.clone()] }
+    apply_native_distrust(mut roots, source)
+    assert roots.len() == 1 && roots.is_denied(leaf.view_of())
+    assert !roots.is_denied(ca.view_of())
+}
+
+test "invalid CA options fail before dialing and never disable verification" {
+    provide { std.sys.Fs.Empty, std.sys.TlsRoots.Empty } {
+        assert VerifyMode.from_options(false, "")? is .SystemCa
+        assert VerifyMode.from_options(true, "")? is .InsecureSkipVerify
+        assert (try VerifyMode.from_options(true, "private.pem")) is .Err(.ConfigInvalid { .. })
+        assert (try VerifyMode.from_options(false, "missing.pem")) is .Err(.ConfigInvalid { .. })
+    }
+    assert (try parse_ca_bundle([])) is .Err(.ConfigInvalid { .. })
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n")
+    assert (try parse_ca_bundle(bad.view_of())) is .Err(.ConfigInvalid { .. })
+    bad.push_str("-----BEGIN CERTIFICATE-----\n")
+    assert (try parse_ca_bundle(bad.view_of())) is .Err(.ConfigInvalid { .. })
+}
+
 priv fn make_pattern_bytes(len: u64) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(len)
     for i in 0..len {

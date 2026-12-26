@@ -1,5 +1,20 @@
 namespace fastpath
 
+test "Unicode presses preserve UTF-16 surrogate pairs and fail before writing invalid input" {
+    let dst: [u8; 12] = [0; 12]
+    assert encode_unicode_press_into(0x1F642, mut dst)? == 4
+    assert dst == [0x80, 0x3D, 0xD8, 0x80, 0x42, 0xDE, 0x81, 0x3D, 0xD8, 0x81, 0x42, 0xDE]
+    let before = dst
+    assert (try encode_unicode_press_into(0xD800, mut dst)) is .Err(.Malformed { .. })
+    assert (try encode_unicode_press_into(0xDFFF, mut dst)) is .Err(.Malformed { .. })
+    assert (try encode_unicode_press_into(0x110000, mut dst)) is .Err(.Malformed { .. })
+    assert (try encode_unicode_press_into(0x10000, mut dst[0..11])) is .Err(.Truncated { need: 12, got: 11 })
+    assert (try encode_unicode_press_into(65, mut dst[0..5])) is .Err(.Truncated { need: 6, got: 5 })
+    assert dst == before
+    assert encode_unicode_press_into(0x10FFFF, mut dst)? == 4
+    assert dst[1] == 255 && dst[2] == 0xDB && dst[4] == 255 && dst[5] == 0xDF
+}
+
 priv fn assert_bytes_eq(got: [u8], want: [u8]) needs { std.test.Asserts } {
     assert got.len() == want.len()
     for i in 0..want.len() {
@@ -192,6 +207,14 @@ test "parse_bitmap_update and zero-copy spans" {
     assert spans.len() == 2
     assert spans[0].data_start == 22 && spans[0].data_end == 26
     assert_bytes_eq(raw[spans[0].data_start..spans[0].data_end], data1)
+    let reusable: Vec<BitmapRectSpan> = []
+    parse_bitmap_update_spans_into(raw, mut reusable)?
+    assert reusable == spans
+    let cap = reusable.cap()
+    assert (try parse_bitmap_update_spans_into(raw[0..(raw.len() - 1)], mut reusable)).is_err()
+    assert reusable.is_empty()
+    parse_bitmap_update_spans_into(raw, mut reusable)?
+    assert reusable == spans && reusable.cap() == cap
 
     let rects = parse_bitmap_update(raw)?
     assert rects.len() == 2

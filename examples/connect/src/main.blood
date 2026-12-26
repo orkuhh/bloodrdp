@@ -1,16 +1,9 @@
 namespace connect
 
-priv fn parse_u64_or(s: Option<str>, default_val: u64) -> u64 {
-    if s is .Some(raw) {
-        let trimmed = raw.trim()
-        if !trimmed.is_empty() {
-            let parsed: Option<u64> = try std.num.parse_u64(trimmed)
-            if parsed is .Some(v) {
-                return v
-            }
-        }
-    }
-    default_val
+priv fn numeric_setting(s: Option<str>, default_val: u64) -> Option<u64> {
+    let .Some(raw) = s else { return .Some(default_val) }
+    let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+    parsed
 }
 
 priv fn parse_bool_env(s: Option<str>, default_val: bool) -> bool {
@@ -28,18 +21,23 @@ priv fn parse_bool_env(s: Option<str>, default_val: bool) -> bool {
 
 priv fn write_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: RDP_HOST=<host> RDP_USER=<user> RDP_PASSWORD=<password> bloodrdp-connect")
-    std.sys.Stdio.eprintln("optional: RDP_PORT=3389 RDP_WIDTH=1280 RDP_HEIGHT=720 RDP_NLA=1 RDP_RFX=1 RDP_COMPRESSION=1 RDP_INSECURE=0 RDP_MAX_EVENTS=64")
+    std.sys.Stdio.eprintln("optional: RDP_PORT=3389 RDP_WIDTH=1280 RDP_HEIGHT=720 RDP_NLA=1 RDP_RFX=1 RDP_COMPRESSION=1 RDP_INSECURE=0 RDP_CA_FILE=<ca.pem> RDP_MAX_EVENTS=64")
 }
 
 priv fn run_session(
     move config: rdp.ClientConfig,
+    conn: rdp.TcpConn,
     max_events: u64,
-) needs { wire.Transport, wire.CertVerifier, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.Log }
+) needs { wire.Transport, wire.CertVerifier, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.Log }
     fails { rdp.Error } {
     let client = rdp.Client.new(move config)
     defer rdp.Client.close(move client)
 
+    if (try conn.set_read_deadline(.Some(std.sys.Clock.now() + 30_000_000_000))) is .Err(err) {
+        fail .Transport(err)
+    }
     client.connect()?
+    if (try conn.set_read_deadline(.None)) is .Err(err) { fail .Transport(err) }
     let (w, h) = client.desktop_size()
     std.Log.info("Connected to remote desktop ${w}x${h}")
     if (try std.sys.Stdio.write_out("connected: ${w}x${h}\n")) is .Err(err) {
@@ -166,19 +164,40 @@ pub fn main() -> u8 {
         }
 
         let addr = format_connect_addr(host, std.sys.Env.var("RDP_PORT"))
-        let width = parse_u64_or(std.sys.Env.var("RDP_WIDTH"), 1280)
-        let height = parse_u64_or(std.sys.Env.var("RDP_HEIGHT"), 720)
+        let .Some(width) = numeric_setting(std.sys.Env.var("RDP_WIDTH"), 1280) else {
+            std.sys.Stdio.eprintln("Invalid RDP_WIDTH")
+            return 1u8
+        }
+        let .Some(height) = numeric_setting(std.sys.Env.var("RDP_HEIGHT"), 720) else {
+            std.sys.Stdio.eprintln("Invalid RDP_HEIGHT")
+            return 1u8
+        }
+        if (try wire.validate_framebuffer_dimensions(width, height)) is .Err(err) {
+            std.sys.Stdio.eprintln(err.msg)
+            return 1u8
+        }
         let use_nla = parse_bool_env(std.sys.Env.var("RDP_NLA"), true)
         let enable_rfx = parse_bool_env(std.sys.Env.var("RDP_RFX"), true)
         let enable_compression = parse_bool_env(std.sys.Env.var("RDP_COMPRESSION"), true)
         let insecure = parse_bool_env(std.sys.Env.var("RDP_INSECURE"), false)
-        let max_events = parse_u64_or(std.sys.Env.var("RDP_MAX_EVENTS"), 64)
+        let .Some(max_events) = numeric_setting(std.sys.Env.var("RDP_MAX_EVENTS"), 64) else {
+            std.sys.Stdio.eprintln("Invalid RDP_MAX_EVENTS")
+            return 1u8
+        }
 
+        let ca_file = std.sys.Env.var("RDP_CA_FILE") ?? ""
+        let mode = match (try tls_rdp.VerifyMode.from_options(insecure, ca_file)) {
+            .Ok(m) => move m
+            .Err(err) => {
+                std.sys.Stdio.eprintln("TLS settings: ${std.text.show(err)}")
+                return 1u8
+            }
+        }
         let config = rdp.ClientConfig.new(addr, user, password, width, height, 32)
             .with_use_nla(use_nla)
             .with_enable_rfx(enable_rfx)
             .with_bulk_compression(enable_compression)
-            .with_tls_config(insecure, "")
+            .with_tls_verify_mode(move mode)
             .with_display_control(true)
             .with_graphics(true)
             .with_audio(true)
@@ -193,14 +212,10 @@ pub fn main() -> u8 {
             }
         }
 
-        let res: Result<(), rdp.Error> = if insecure {
-            provide { rdp.TcpTransport(move conn), wire.CertVerifier.AllowAll, StderrLog } {
-                try run_session(move config, max_events)
-            }
-        } else {
-            provide { rdp.TcpTransport(move conn), wire.CertVerifier.RejectAll, StderrLog } {
-                try run_session(move config, max_events)
-            }
+        let timer = conn.share()
+        defer rdp.TcpConn.release(move timer)
+        let res: Result<(), rdp.Error> = provide { rdp.TcpTransport(move conn), wire.CertVerifier.RejectAll, StderrLog } {
+            try run_session(move config, timer, max_events)
         }
         match res {
             .Ok(_) => 0u8

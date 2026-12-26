@@ -213,7 +213,7 @@ priv fn vfb_egfx_act(mut st: VFbEgfxState, op: str) {
             let b = std.bytes.Bytes.new()
             vtear_push_reset(mut b, st.fb.width.to_u32(), st.fb.height.to_u32())
             let _ = st.fb.apply_graphics_pdus(b.view_of())
-            if st.fb.surfaces.len() != 0 || st.fb.output_surface_id.is_some() || st.fb.prog_dec.surface_count() != 0 {
+            if st.fb.surfaces.len() != 0 || st.fb.output_surface_id.is_some() || !st.fb.progressive.is_empty() {
                 st.last_fail_name = "viewer-fb-reset-stale"
                 st.last_fail_msg = "CMD_RESET_GRAPHICS left stale surface state"
             }
@@ -222,22 +222,30 @@ priv fn vfb_egfx_act(mut st: VFbEgfxState, op: str) {
             let b = std.bytes.Bytes.new()
             vtear_push_reset(mut b, nw, nw)
             let _ = st.fb.apply_graphics_pdus(b.view_of())
-            if st.fb.surfaces.len() != 0 || st.fb.output_surface_id.is_some() || st.fb.prog_dec.surface_count() != 0 {
+            if st.fb.surfaces.len() != 0 || st.fb.output_surface_id.is_some() || !st.fb.progressive.is_empty() {
                 st.last_fail_name = "viewer-fb-reset-stale"
                 st.last_fail_msg = "CMD_RESET_GRAPHICS resize left stale surface state"
             }
         } else if op == "resize_diff" {
             let nw: u64 = if st.fb.width == 16 { 24 } else { 16 }
             st.fb.resize(nw, nw)
-            if st.fb.surfaces.len() != 0 || st.fb.output_surface_id.is_some() || st.fb.prog_dec.surface_count() != 0 || st.fb.fp_frag_active {
+            if st.fb.surfaces.len() != 0 || st.fb.output_surface_id.is_some() || !st.fb.progressive.is_empty() || st.fb.fp_frag_active {
                 st.last_fail_name = "viewer-fb-resize-stale"
                 st.last_fail_msg = "Framebuffer.resize left stale EGFX or fragment state"
             }
         }
     }
-    if st.fb.surfaces.len() != st.fb.prog_dec.surface_count() {
-        st.last_fail_name = "viewer-fb-surfaces-prog-mismatch"
-        st.last_fail_msg = "fb.surfaces=${st.fb.surfaces.len()} != prog_dec.surface_count=${st.fb.prog_dec.surface_count()}"
+    for ctx in st.fb.progressive {
+        let .Some(idx) = find_surface_idx(st.fb.surfaces.view_of(), ctx.surface_id) else {
+            st.last_fail_name = "viewer-fb-orphan-progressive"
+            st.last_fail_msg = "Progressive context has no live output surface"
+            break
+        }
+        let decoded = ctx.decoder.surface_view(ctx.surface_id)
+        if !(decoded is .Some(surface) && surface.width == st.fb.surfaces[idx].width && surface.height == st.fb.surfaces[idx].height) {
+            st.last_fail_name = "viewer-fb-surfaces-prog-mismatch"
+            st.last_fail_msg = "Progressive tile grid does not match the live surface"
+        }
     }
     if st.fb.surfaces.len() > MAX_EGFX_SURFACES {
         st.last_fail_name = "viewer-fb-surface-cap-exceeded"
@@ -394,18 +402,13 @@ priv fn vinput_choices() -> str {
 
 priv fn vinput_make_app() -> AppState {
     AppState {
-        host: "127.0.0.1",
-        port: "3389",
         user: "alice",
-        password: "pw",
-        width_str: "1280",
-        height_str: "720",
+        password: password_field("pw"),
         use_nla: true,
         insecure: false,
         enable_rfx: true,
         enable_compression: true,
         enable_graphics: true,
-        auto_connect: false,
         connecting: false,
         connected: true,
         display_control_ready: false,
@@ -413,7 +416,6 @@ priv fn vinput_make_app() -> AppState {
         desk_h: 720,
         frames_decoded: 0,
         codec_label: "idle",
-        status: "Ready",
         error_msg: "",
         win_w: 1280.0,
         win_h: 762.0,

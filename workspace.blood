@@ -26,4 +26,5 @@ Workspace {
         "apps/viewer",
         "tear_hunt",
     ]
+    toolchain: "0.0.24"
 }

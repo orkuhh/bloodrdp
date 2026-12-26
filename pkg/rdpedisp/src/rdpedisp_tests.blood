@@ -80,6 +80,19 @@ test "monitor layout clamping and parse pdu type" {
     assert short_err is .Some(.TooShort { .. })
 }
 
+test "monitor count must account for the entire declared layout payload" {
+    let m = MonitorLayoutPdu.single(1024, 768).encode()
+    // The PDU includes one complete 40-byte definition but claims none.
+    m[12] = 0
+    assert (try parse_monitor_layout(m.view_of())) is .Err(.InvalidLength { length: 56 })
+    m[12] = 1
+    // A following PDU is outside the declared length and does not belong to this layout.
+    m.push(2)
+    assert parse_monitor_layout(m.view_of())?.monitors.len() == 1
+    m[4] = 57
+    assert (try parse_monitor_layout(m.view_of())) is .Err(.InvalidLength { length: 57 })
+}
+
 test "multi monitor layout encodes negative coords and validates bounds" {
     let m1 = MonitorDef {
         flags: MONITOR_FLAG_PRIMARY,

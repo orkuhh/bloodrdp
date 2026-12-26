@@ -2,6 +2,13 @@ namespace rdp
 
 priv struct TcpState {
     priv fd: Option<std.os.Fd>
+    priv deadline: Option<ReadDeadline> = .None
+}
+
+priv struct ReadDeadline {
+    priv until_ns: u64
+    priv poller: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent> = []
 }
 
 /// Owned handle to a live TCP socket backed by `std.sys.Net`.
@@ -167,9 +174,95 @@ pub fn TcpConn.deregister_poll(
     }
 }
 
-/// Idempotently closes the underlying socket descriptor without consuming `conn`.
-pub fn TcpConn.close(conn: TcpConn) needs { std.sys.Net } {
+priv fn clear_deadline(mut st: TcpState) needs { std.sys.Poll } {
+    let active = std.mem.replace(mut st.deadline, .None)
+    if move active is .Some(d) {
+        let _ = (try std.sys.Poll.close(mut d.poller)).is_ok()
+    }
+}
+
+priv fn open_read_deadline(st: TcpState, end: u64) -> ReadDeadline
+    needs { std.sys.Poll } fails { wire.TransportError } {
+    let .Some(fd) = st.fd else { fail wire.TransportError.closed() }
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => fail io_err_to_transport(err)
+    }
+    let token = std.sys.Token { raw: 1 }
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Readable))) is .Err(err) {
+        let _ = (try std.sys.Poll.close(mut poller)).is_ok()
+        fail io_err_to_transport(err)
+    }
+    ReadDeadline { until_ns: end, poller: move poller }
+}
+
+/// Bound subsequent reads by an absolute `std.sys.Clock.now()` timestamp.
+/// The deadline covers every fragment until reset or disabled with `.None`.
+/// Set it on the socket owner thread before entering a blocking operation.
+pub fn TcpConn.set_read_deadline(conn: TcpConn, until_ns: Option<u64>)
+    needs { std.sys.Poll } fails { wire.TransportError } {
     Shared.with_mutex(conn.state) { mut st =>
+        if until_ns is .Some(end) {
+            let active = std.mem.replace(mut st.deadline, .None)
+            if move active is .Some(d) {
+                d.until_ns = end
+                st.deadline = .Some(move d)
+            } else {
+                st.deadline = .Some(open_read_deadline(st, end)?)
+            }
+        } else {
+            clear_deadline(mut st)
+        }
+    }
+}
+
+priv fn poll_readable(mut d: ReadDeadline, until_ns: u64) -> bool
+    needs { std.sys.Clock, std.sys.Poll } fails { wire.TransportError } {
+    let end = std.num.min(d.until_ns, until_ns)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end { return false }
+        let n = try {
+            std.sys.Poll.wait(mut d.poller, mut d.events, .Some(end - now))?
+        } catch {
+            err => fail io_err_to_transport(err)
+        }
+        if n > 0 { return true }
+        if !d.poller.was_interrupted() { return false }
+    }
+}
+
+/// Wait for socket readiness without consuming data or changing the read deadline.
+/// Returns false at the earlier of `until_ns` and the current deadline. A hangup
+/// also wakes the poller, so perform a read to distinguish data from an EOF.
+pub fn TcpConn.wait_readable_until(conn: TcpConn, until_ns: u64) -> bool
+    needs { std.sys.Clock, std.sys.Poll } fails { wire.TransportError } {
+    Shared.with_mutex(conn.state) { mut st =>
+        let active = std.mem.replace(mut st.deadline, .None)
+        if move active is .Some(d) {
+            let result = try poll_readable(mut d, until_ns)
+            st.deadline = .Some(move d)
+            result?
+        } else {
+            let d = open_read_deadline(st, until_ns)?
+            defer { let _ = (try std.sys.Poll.close(mut d.poller)).is_ok() }
+            poll_readable(mut d, until_ns)?
+        }
+    }
+}
+
+priv fn wait_for_read(mut d: ReadDeadline) needs { std.sys.Clock, std.sys.Poll } fails { wire.TransportError } {
+    let end = d.until_ns
+    if !poll_readable(mut d, end)? {
+        fail wire.TransportError.timeout("TCP read deadline expired")
+    }
+}
+
+/// Idempotently closes the underlying socket descriptor without consuming `conn`.
+pub fn TcpConn.close(conn: TcpConn) needs { std.sys.Net, std.sys.Poll } {
+    Shared.with_mutex(conn.state) { mut st =>
+        clear_deadline(mut st)
         let opt = std.mem.replace(mut st.fd, .None)
         if move opt is .Some(fd) {
             std.sys.Net.close_quiet(move fd)
@@ -178,10 +271,11 @@ pub fn TcpConn.close(conn: TcpConn) needs { std.sys.Net } {
 }
 
 /// Consumes `conn` and closes the underlying socket descriptor on the last reference.
-pub fn TcpConn.release(move conn: TcpConn) needs { std.sys.Net } {
+pub fn TcpConn.release(move conn: TcpConn) needs { std.sys.Net, std.sys.Poll } {
     let TcpConn { state } = conn
     Shared.release_mutex_with(move state) { move st =>
-        let TcpState { fd } = st
+        clear_deadline(mut st)
+        let TcpState { fd, .. } = st
         if move fd is .Some(raw_fd) {
             std.sys.Net.close_quiet(move raw_fd)
         }
@@ -192,12 +286,20 @@ pub fn TcpConn.release(move conn: TcpConn) needs { std.sys.Net } {
 /// Single-owner invariant: `recv_upto`, `send_all`, and `close` serialize on `conn.state`
 /// because `std.os.Fd` is linear; pair with `std.sys.Poll` on the same owner thread so
 /// shutdown `deregister_poll`/`close`/`release` execute deterministically without deadlock.
-pub layer TcpTransport(move conn: TcpConn): wire.Transport needs { std.sys.Net } {
+pub layer TcpTransport(move conn: TcpConn): wire.Transport needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     defer TcpConn.release(move conn)
 
     fn recv_upto(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { wire.TransportError } {
         if max_bytes == 0 { return 0 }
         Shared.with_mutex(conn.state) { mut st =>
+            if st.deadline.is_some() {
+                let active = std.mem.replace(mut st.deadline, .None)
+                if move active is .Some(d) {
+                    let result = try wait_for_read(mut d)
+                    st.deadline = .Some(move d)
+                    result?
+                }
+            }
             let .Some(fd) = st.fd else {
                 fail wire.TransportError.closed()
             }

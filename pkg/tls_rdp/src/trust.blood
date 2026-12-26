@@ -1,0 +1,51 @@
+namespace tls_rdp
+
+priv const MAX_CA_BUNDLE_BYTES: u64 = 4 * 1024 * 1024
+
+priv fn parse_ca_bundle(pem: [u8]) -> tls.TrustStore fails { Error } {
+    let roots = try {
+        tls.TrustStore.from_pem(pem)?
+    } catch {
+        _ => fail .ConfigInvalid { msg: "invalid PEM in CA file" }
+    }
+    if roots.len() == 0 || roots.skipped() != 0 {
+        fail .ConfigInvalid { msg: "CA file is empty or contains an unusable certificate" }
+    }
+    roots
+}
+
+// Keep native distrust decisions even when the caller supplies the only trust
+// anchors. Blood 0.0.24 also matches reissued signatures over the same TBS data.
+priv fn apply_native_distrust(mut roots: tls.TrustStore, source: std.sys.RootSource) {
+    if source is .Der { denied, .. } {
+        for cert in denied { roots.insert_denied_der(cert.view_of()) }
+    }
+}
+
+/// Selects system verification by default, or verifies against a private PEM
+/// bundle for this connection only. A configured bundle never falls back to
+/// system anchors or to the insecure mode on errors.
+pub fn VerifyMode.from_options(insecure: bool, ca_file: str) -> VerifyMode
+    needs { std.sys.Fs, std.sys.TlsRoots } fails { Error } {
+    if ca_file.is_empty() {
+        return if insecure { .InsecureSkipVerify } else { .SystemCa }
+    }
+    if insecure {
+        fail .ConfigInvalid { msg: "a CA file cannot be combined with disabled certificate verification" }
+    }
+    let pem = try {
+        std.sys.Fs.read_regular_bounded(ca_file, MAX_CA_BUNDLE_BYTES)?
+    } catch {
+        err => fail .ConfigInvalid { msg: "cannot read CA file '$ca_file' (4 MiB limit): ${std.text.show(err.kind)}" }
+    }
+    let roots = parse_ca_bundle(pem.view_of())?
+    if std.os.target() is .Windows || std.os.target() is .MacOs {
+        let native = try {
+            std.sys.TlsRoots.system_roots()?
+        } catch {
+            _ => fail .CertVerifyFailed { msg: "could not load native certificate distrust settings" }
+        }
+        apply_native_distrust(mut roots, native)
+    }
+    .CustomRoots(move roots)
+}

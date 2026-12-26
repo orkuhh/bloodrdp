@@ -1,5 +1,20 @@
 namespace pdu
 
+test "input capability preserves the keyboard and IME fields and rejects a short payload" {
+    let input = InputCapabilitySet {
+        input_flags: INPUT_FLAG_SCANCODES | INPUT_FLAG_UNICODE | INPUT_FLAG_MOUSE_HWHEEL,
+        keyboard_layout: 0x0415, keyboard_type: 4, keyboard_sub_type: 5, keyboard_function_key: 12,
+    }
+    input.ime_file_name[0] = 65
+    input.ime_file_name[63] = 121
+    let cap = CapabilitySet.Input(input)
+    let bytes = cap.serialize()?
+    let (decoded, used) = CapabilitySet.deserialize(bytes.view_of())?
+    assert used == 88 && decoded == cap
+    bytes[2] = 87
+    assert (try CapabilitySet.deserialize(bytes.view_of())) is .Err(.Truncated { need: 84, got: 83, .. })
+}
+
 priv fn assert_bytes_eq(got: [u8], want: [u8]) needs { std.test.Asserts } {
     assert got.len() == want.len()
     for i in 0..want.len() {

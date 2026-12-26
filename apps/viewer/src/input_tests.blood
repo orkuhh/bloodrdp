@@ -1,0 +1,181 @@
+namespace viewer
+
+priv fn input_event(kind: u32, a: i32, b: i32, mods: u32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, a, b, mods, t_ns: 0 }
+}
+
+test "connection password stays masked through typing, IME, selection and deletion" {
+    let app = make_test_app_state()
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(256, 1280.0, 762.0)
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(app, mut sh, text, draw_app)
+    let id = ui.key("form").child("root").child("card").child("cred-row").child("pass-col").child("password")
+    assert app.password.mask.value == "**"
+    scene.input_with(mut app, .Focus { id }, draw_app, on_msg)
+    assert scene.focused() == id
+    scene.input_with(mut app, .Key { key: .Char { ch: '!' } }, draw_app, on_msg)
+    scene.input_with(mut app, .Commit { text: "Ł🙂", composed: true }, draw_app, on_msg)
+    assert app.password.mask.value == "*****"
+    assert app.password.value == "pw!Ł🙂"
+    scene.input_with(mut app, .Key { key: .Backspace }, draw_app, on_msg)
+    assert app.password.value == "pw!Ł" && app.password.mask.value == "****"
+    let range = ui.FieldSelection { anchor: 4, caret: 2 }
+    edit_password(mut app.password, ui.FieldChange { operation: .Select, selection: range })
+    assert app.password.mask.selected() == "**"
+    edit_password(mut app.password, ui.FieldChange { operation: .Paste, selection: range, text: "á*" })
+    assert app.password.value == "pwá*" && app.password.mask.value == "****"
+    edit_password(mut app.password, ui.FieldChange { operation: .Backspace, selection: app.password.mask.selection })
+    edit_password(mut app.password, ui.FieldChange { operation: .Backspace, selection: app.password.mask.selection })
+    assert app.password.value == "pw" && app.password.mask.value == "**"
+    edit_password(mut app.password, ui.FieldChange { operation: .Undo, selection: ui.FieldSelection {} })
+    let .Ok(params) = make_connect_params(app) else { assert false; return }
+    assert params.password == "pw"
+}
+
+test "desktop text accepts ordinary letters and supplementary Unicode scalars" {
+    let app = make_test_app_state()
+    let cmds = std.sync.Channel.new<InputCmd>(8)
+    defer std.sync.Channel.release(move cmds)
+    let wake = false
+    provide { std.Log.Null } {
+        assert handle_desktop_event(input_event(ui.engine.EV_TEXT, 97, 97, 0), mut app, cmds, mut wake)
+        assert wake && cmds.try_recv() is .Ok(.Text { scalar: 97 })
+        assert handle_desktop_event(input_event(ui.engine.EV_TEXT, 0, 0x1F642, 0), mut app, cmds, mut wake)
+        assert cmds.try_recv() is .Ok(.Text { scalar: 0x1F642 })
+        assert handle_desktop_event(input_event(ui.engine.EV_TEXT, 0, 0xD800, 0), mut app, cmds, mut wake)
+        assert handle_desktop_event(input_event(ui.engine.EV_TEXT, 0, 0x110000, 0), mut app, cmds, mut wake)
+        assert cmds.try_recv() is .Err(.Empty)
+    }
+}
+
+test "desktop drag ending over the toolbar releases the captured button" {
+    let app = make_test_app_state()
+    let cmds = std.sync.Channel.new<InputCmd>(8)
+    defer std.sync.Channel.release(move cmds)
+    let wake = false
+    provide { std.Log.Null } {
+        let right = 1u32 << ui.engine.BUTTON_SHIFT
+        let down = input_event(ui.engine.EV_DOWN, 200 * 16, 300 * 16, right)
+        let up = input_event(ui.engine.EV_UP, 220 * 16, 20 * 16, right)
+        assert handle_desktop_event(down, mut app, cmds, mut wake)
+        assert handle_desktop_event(up, mut app, cmds, mut wake)
+        assert cmds.try_recv() is .Ok(.MouseButton { button: 1u8, down: true, .. })
+        assert cmds.try_recv() is .Ok(.MouseButton { button: 1u8, down: false, .. })
+        assert !handle_desktop_event(up, mut app, cmds, mut wake)
+        assert cmds.try_recv() is .Err(.Empty)
+    }
+}
+
+test "desktop modifiers preserve physical Control and Super across Blood desktop hosts" {
+    let app = make_test_app_state()
+    let cmds = std.sync.Channel.new<InputCmd>(8)
+    defer std.sync.Channel.release(move cmds)
+    let wake = false
+    provide { std.Log.Null } {
+        let ctrl = if std.os.macos() { 8u32 } else { 1u32 }
+        let win = if std.os.macos() { 1u32 } else { 8u32 }
+        assert handle_desktop_event(input_event(ui.engine.EV_MODS, 0, 0, ctrl), mut app, cmds, mut wake)
+        assert cmds.try_recv() is .Ok(.ModSync { ctrl: true, win: false, .. })
+        assert handle_desktop_event(input_event(ui.engine.EV_MODS, 0, 0, win), mut app, cmds, mut wake)
+        assert cmds.try_recv() is .Ok(.ModSync { ctrl: false, win: true, .. })
+    }
+}
+
+test "focus loss retries one reset when the input queue is full" {
+    let app = make_test_app_state()
+    let cmds = std.sync.Channel.new<InputCmd>(1)
+    defer std.sync.Channel.release(move cmds)
+    let wake = false
+    provide { std.Log.Null } {
+        app.mod_ctrl = true
+        app.held_buttons = 1
+        app.has_cursor = true
+        assert cmds.try_send(.Text { scalar: 97 }).is_ok()
+        assert !handle_desktop_event(input_event(ui.engine.EV_BLUR, 0, 0, 0), mut app, cmds, mut wake)
+        assert wake && app.release_pending
+        assert handle_desktop_event(input_event(ui.engine.EV_TEXT, 98, 98, 0), mut app, cmds, mut wake)
+        assert cmds.try_recv() is .Ok(.Text { scalar: 97 })
+        assert flush_input_reset(mut app, cmds, mut wake)
+        assert !app.release_pending && !app.mod_ctrl && app.held_buttons == 0 && !app.has_cursor
+        assert cmds.try_recv() is .Ok(.ReleaseAll)
+        assert flush_input_reset(mut app, cmds, mut wake)
+        assert cmds.try_recv() is .Err(.Empty)
+    }
+}
+
+priv fn expect_input(pipe: Shared<Mutex<wire.MemPipe>>, expected: [u8]) {
+    let tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+    assert tx.len() == expected.len()
+    for i in 0..tx.len() { assert tx[i] == expected[i] }
+}
+
+test "worker sends text once, batches IME commits and falls back to shifted ASCII" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()), std.Log.Null } {
+        let client = rdp.Client.new(rdp.ClientConfig.new("test", "u", "p", 8, 8, 32))
+        defer rdp.Client.close(move client)
+        let state = RemoteInput {}
+        client.server_capability_sets = [.Input(pdu.InputCapabilitySet.default_client())]
+        assert apply_input_cmd(mut client, mut state, .Text { scalar: 97 })?
+        assert apply_input_cmd(mut client, mut state, .Key { scancode: 0x1E, extended: false, down: false })?
+        expect_input(pipe, [8, 8, 0x80, 97, 0, 0x81, 97, 0])
+        assert apply_input_cmd(mut client, mut state, .Commit("A🙂"))?
+        expect_input(pipe, [24, 20, 0x80, 65, 0, 0x81, 65, 0, 0x80, 0x3D, 0xD8, 0x80, 0x42, 0xDE, 0x81, 0x3D, 0xD8, 0x81, 0x42, 0xDE])
+        client.server_capability_sets.clear()
+        assert apply_input_cmd(mut client, mut state, .Text { scalar: 97 })?
+        expect_input(pipe, [8, 6, 0, 30, 1, 30])
+        assert apply_input_cmd(mut client, mut state, .Commit("A! "))?
+        expect_input(pipe, [
+            16, 10, 0, 42, 0, 30, 1, 30, 1, 42,
+            16, 10, 0, 42, 0, 2, 1, 2, 1, 42,
+            8, 6, 0, 57, 1, 57,
+        ])
+        // A private-use scalar must never become a host function key.
+        assert apply_input_cmd(mut client, mut state, .Text { scalar: 0xF700 })?
+        expect_input(pipe, [])
+    }
+}
+
+test "horizontal wheel requires server support and preserves negative rotation on the wire" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()), std.Log.Null } {
+        let client = rdp.Client.new(rdp.ClientConfig.new("test", "u", "p", 8, 8, 32))
+        defer rdp.Client.close(move client)
+        let state = RemoteInput {}
+        let wheel = InputCmd.MouseWheel { x: 5, y: 7, delta: -120, horizontal: true }
+        client.server_capability_sets = [.Input(pdu.InputCapabilitySet { input_flags: pdu.INPUT_FLAG_SCANCODES })]
+        assert apply_input_cmd(mut client, mut state, wheel)?
+        expect_input(pipe, [])
+        assert apply_input_cmd(mut client, mut state, .MouseWheel { x: 5, y: 7, delta: 120, horizontal: false })?
+        expect_input(pipe, [4, 9, 0x20, 0x78, 0x02, 5, 0, 7, 0])
+        client.server_capability_sets = [.Input(pdu.InputCapabilitySet.default_client())]
+        assert apply_input_cmd(mut client, mut state, wheel)?
+        expect_input(pipe, [4, 9, 0x20, 0x88, 0x05, 5, 0, 7, 0])
+    }
+}
+
+test "worker releases held keys and buttons once and sends Ctrl Alt Del as one PDU" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()), std.Log.Null } {
+        let client = rdp.Client.new(rdp.ClientConfig.new("test", "u", "p", 8, 8, 32))
+        defer rdp.Client.close(move client)
+        let state = RemoteInput { keys: [Scancode { code: 0x48, extended: true }], ctrl: true }
+        assert apply_input_cmd(mut client, mut state, .MouseButton { x: 5, y: 7, button: 0, down: true })?
+        assert apply_input_cmd(mut client, mut state, .ReleaseAll)?
+        assert apply_input_cmd(mut client, mut state, .ReleaseAll)?
+        assert !state.ctrl && state.buttons == 0 && state.keys.is_empty()
+        expect_input(pipe, [
+            4, 9, 0x20, 0, 0x90, 5, 0, 7, 0,
+            4, 4, 3, 0x48,
+            4, 9, 0x20, 0, 0x10, 5, 0, 7, 0,
+            4, 4, 1, 29,
+        ])
+        assert apply_input_cmd(mut client, mut state, .CtrlAltDel)?
+        expect_input(pipe, [24, 14, 0, 29, 0, 56, 2, 83, 3, 83, 1, 56, 1, 29])
+        assert !apply_input_cmd(mut client, mut state, .Disconnect)?
+    }
+}

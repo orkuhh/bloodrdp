@@ -200,15 +200,28 @@ priv fn parse_bitmap_rect_span(payload: [u8], off: u64, idx: u64) -> BitmapRectS
 
 /// Zero-copy parser for `TS_UPDATE_BITMAP_DATA` returning byte ranges into `payload`.
 pub fn parse_bitmap_update_spans(payload: [u8]) -> Vec<BitmapRectSpan> fails { Error } {
+    let spans: Vec<BitmapRectSpan> = []
+    parse_bitmap_update_spans_into(payload, mut spans)?
+    spans
+}
+
+/// Reuses rectangle storage between updates. On failure no partial ranges remain.
+pub fn parse_bitmap_update_spans_into(payload: [u8], mut spans: Vec<BitmapRectSpan>) fails { Error } {
+    spans.clear()
     let count = validate_bitmap_update_header(payload)?
     let off: u64 = 4
-    let spans: Vec<BitmapRectSpan> = Vec.with_capacity(count)
+    spans.reserve(count)
     for i in 0..count {
-        let span = parse_bitmap_rect_span(payload, off, i)?
+        let span = match (try parse_bitmap_rect_span(payload, off, i)) {
+            .Ok(s) => s
+            .Err(e) => {
+                spans.clear()
+                fail e
+            }
+        }
         off = span.data_end
         spans.push(span)
     }
-    spans
 }
 
 /// Parses a `TS_UPDATE_BITMAP_DATA` payload into owned `BitmapRect` entries without an intermediate span `Vec`.

@@ -238,7 +238,8 @@ priv struct DeepProgState {
 
 pub fn DeepProgState.new(bug: Option<str>) -> DeepProgState {
     let d = codec_progressive.Decoder.new()
-    let _ = try d.create_surface(1, 128, 64)
+    let setup = try d.create_surface(1, 128, 64)
+    assert setup.is_ok()
     DeepProgState {
         dec: d,
         rgba: std.Vec.zeroed_u8(128 * 64 * 4),
@@ -271,7 +272,8 @@ priv fn deep_prog_act(mut st: DeepProgState, op: str) {
         }
     } else if op == "reset_and_recreate" {
         st.dec.reset()
-        let _ = try st.dec.create_surface(1, 128, 64)
+        let ok = (try st.dec.create_surface(1, 128, 64)).is_ok()
+        expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
     }
     if st.bug_planted && op == "reset_and_recreate" {
         st.last_fail_name = "planted-deep-prog-bug"
@@ -299,6 +301,7 @@ pub fn DeepRdpState.new(mode: str, bug: Option<str>) -> DeepRdpState {
     c.user_id = 1001
     c.channel_id_map.insert("global", 1003)
     c.channel_id_map.insert("ch1", 1005)
+    c.init_display_control(1006)
     c.rebuild_static_by_id()
     DeepRdpState {
         client: .Some(c),
@@ -342,17 +345,18 @@ priv fn deep_rdp_act(mut st: DeepRdpState, op: str) {
     provide { wire.Transport.Memory(pipe.share()), std.sys.Clock.Test, std.Log.Null } {
         if op == "bw_elapsed_u32_wrap" {
             std.sys.Clock.Test.reset()
-            let _ = try c.handle_autodetect(make_ad_req(pdu.AUTODETECT_BW_START, b"").view_of())
+            let start = try c.handle_autodetect(make_ad_req(pdu.AUTODETECT_BW_START, b"").view_of())
             // Advance by 2^32 ms = 4_294_967_296 ms (wraps to 0 in u32!).
             std.sys.Clock.Test.advance(std.time.millis(4_294_967_296))
-            let _ = try c.handle_autodetect(make_ad_req(pdu.AUTODETECT_BW_STOP, b"").view_of())
+            let stop = try c.handle_autodetect(make_ad_req(pdu.AUTODETECT_BW_STOP, b"").view_of())
             let tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
             // Last 8 bytes of BW_RESULTS_CONTINUOUS are time_ms(u32 LE) + bytes(u32 LE).
+            expect_step(mut st.last_fail_name, mut st.last_fail_msg, start.is_ok() && stop.is_ok() && tx.len() >= 8, op)
             if tx.len() >= 8 {
                 let reported_ms = std.bytes.load_u32_le(tx.view_of(), tx.len() - 8)
-                if reported_ms == 0 {
+                if reported_ms != std.u32.MAX {
                     st.last_fail_name = "autodetect-elapsed-ms-u32-wrap"
-                    st.last_fail_msg = "BW_STOP wrapped elapsed_ms (2^32 ms) to u32 0 instead of saturating to u32::MAX"
+                    st.last_fail_msg = "BW_STOP reported $reported_ms instead of saturating to u32::MAX"
                 }
             }
         } else if op == "demand_active_65535" {
@@ -424,10 +428,13 @@ priv fn deep_rdp_act(mut st: DeepRdpState, op: str) {
                 st.last_fail_msg = "RDPSND PDU on rdpsnd_ch during capabilities_exchange was not dispatched to handle_rdpsnd and failed receive_io_into/DemandActive"
             }
         } else if op == "gfx_data_first_overwrite" {
-            let _ = try c.handle_drdynvc(build_dynvc_create(7, rdpegfx.CHANNEL_NAME).view_of())
+            let opened = try c.handle_drdynvc(build_dynvc_create(7, rdpegfx.CHANNEL_NAME).view_of())
             let h1 = drdynvc.Header { cb_ch_id: 0, sp: 0, cmd: drdynvc.CMD_DATA_FIRST }.encode()
-            let _ = try c.handle_drdynvc([h1, 7u8, 10, 0xE0, 0x04, 'a', 'b'])
-            let _ = try c.handle_drdynvc([h1, 7u8, 0, 0xDE, 0xAD])
+            let first = try c.handle_drdynvc([h1, 7u8, 10, 0xE0, 0x04, 'a', 'b'])
+            let started = opened.is_ok() && first.is_ok() && c.display_control.gfx_channel_id == 7 && c.display_control.gfx_active
+            expect_step(mut st.last_fail_name, mut st.last_fail_msg, started, "begin fragmented graphics message")
+            let replacement = try c.handle_drdynvc([h1, 7u8, 0, 0xDE, 0xAD])
+            expect_step(mut st.last_fail_name, mut st.last_fail_msg, replacement is .Err(.Zgfx(_)), op)
             if c.display_control.gfx_active {
                 st.last_fail_name = "gfx-data-first-total0-kept-active"
                 st.last_fail_msg = "DATA_FIRST with total=0 left gfx_active=true"
@@ -496,7 +503,8 @@ priv fn deep_edid_act(mut st: DeepEdidState, op: str) {
         buf.push_u32_le(40)
         buf.push_u32_le(0)
         for _ in 0..40 { buf.push_byte(0) }
-        let _ = try rdpedisp.parse_monitor_layout(buf.view_of())
+        let rejected = (try rdpedisp.parse_monitor_layout(buf.view_of())) is .Err(.InvalidLength { .. })
+        expect_step(mut st.last_fail_name, mut st.last_fail_msg, rejected, op)
     }
     if st.bug_planted && op == "layout_length_mismatch" {
         st.last_fail_name = "planted-deep-disp-pdu-bug"
@@ -699,7 +707,8 @@ priv fn deep_mppc_act(mut st: DeepMppcState, op: str) {
         }
         bw_flush(mut enc1, mut acc1, mut nb1)
         let o1 = std.bytes.Bytes.new()
-        let _ = try dec.decompress_into(enc1.view_of(), mppc.PACKET_COMPRESSED | mppc.PACKET_FLUSHED | mppc.PACKET_COMPR_TYPE_8K, mut o1)
+        let seed = try dec.decompress_into(enc1.view_of(), mppc.PACKET_COMPRESSED | mppc.PACKET_FLUSHED | mppc.PACKET_COMPR_TYPE_8K, mut o1)
+        expect_step(mut st.last_fail_name, mut st.last_fail_msg, seed is .Ok(32), "seed MPPC history")
         let enc2 = std.bytes.Bytes.new()
         let acc2: u64 = 0
         let nb2: u64 = 0

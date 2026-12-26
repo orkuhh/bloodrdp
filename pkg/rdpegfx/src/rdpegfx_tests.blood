@@ -207,6 +207,18 @@ test "surface, window, and frame pdus" {
     assert ef.frame_id == 5678
 }
 
+test "reusable graphics parsers leave prior output intact on truncation and clear it on empty lists" {
+    let rs: Vec<Rect> = [Rect { left: 1, top: 2, right: 3, bottom: 4 }]
+    let pts: Vec<Point> = [Point { x: 7, y: 8 }]
+    assert (try parse_solid_fill_into([1, 0, 0, 0, 0, 0, 255, 255], mut rs)) is .Err(.ExcessiveCount { .. })
+    assert (try parse_surface_to_surface_into([1, 0, 2, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1], mut pts)) is .Err(.ExcessiveCount { .. })
+    assert (try parse_cache_to_surface_into([1, 0, 2, 0, 1, 0, 0], mut pts)) is .Err(.ExcessiveCount { .. })
+    assert rs.len() == 1 && rs[0].left == 1 && pts.len() == 1 && pts[0].x == 7
+    let _ = parse_solid_fill_into([1, 0, 0, 0, 0, 0, 0, 0], mut rs)?
+    let _ = parse_cache_to_surface_into([1, 0, 2, 0, 0, 0], mut pts)?
+    assert rs.is_empty() && pts.is_empty()
+}
+
 test "blit, cache, and wire-to-surface pdus" {
     let sf_raw = build_solid_fill(
         3,

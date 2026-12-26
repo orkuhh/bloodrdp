@@ -260,40 +260,31 @@ pub fn Client.process_fastpath_payload(mut c: Client, data: [u8]) -> Update fail
     Update { data: decompressed, reactivated: false }
 }
 
-priv fn Client.read_update_with_buf(mut c: Client, mut rx: std.bytes.Bytes) -> Update
+// Decode one transport frame. Both public receive APIs share this path, including
+// the reactivation handshake and scratch-buffer recovery on early returns.
+priv fn Client.read_one_update(mut c: Client) -> Option<Update>
     needs { wire.Transport, std.sys.Clock, std.Log }
     fails { Error } {
-    loop {
-        if c.closed {
-            fail Error.Closed
-        }
-        let proto = c.receive_protocol()?
-        c.pdus_read += 1
-
-        if proto.is_x224() {
-            rx.clear()
-            let ch_id = c.receive_mcs_into(mut rx)?
-            match (try c.process_x224_payload(ch_id, rx.view_of())) {
-                .Ok(.Some(u)) => {
-                    return u
-                }
-                .Ok(.None) => continue
-                .Err(Error.Pdu(pdu.Error.DeactivateAll)) => {
-                    c.reactivate()?
-                    push_event(mut c, .Reactivated {
-                        width: c.desktop_width,
-                        height: c.desktop_height,
-                    })
-                    return Update { data: [], reactivated: true }
-                }
-                .Err(err) => fail err
+    if c.closed { fail Error.Closed }
+    let proto = c.receive_protocol()?
+    c.pdus_read += 1
+    let rx = std.mem.replace(mut c.rx_buf, std.bytes.Bytes.new())
+    defer { restore_reusable_buf(mut c.rx_buf, move rx, MAX_DECOMPRESS_BUF_RETAIN) }
+    rx.clear()
+    if proto.is_x224() {
+        let ch_id = c.receive_mcs_into(mut rx)?
+        return try {
+            c.process_x224_payload(ch_id, rx.view_of())?
+        } catch {
+            Error.Pdu(pdu.Error.DeactivateAll) => {
+                c.reactivate()?
+                .Some(Update { data: [], reactivated: true })
             }
+            err => fail err
         }
-
-        rx.clear()
-        c.receive_fastpath_into(mut rx)?
-        return c.process_fastpath_payload(rx.view_of())?
     }
+    c.receive_fastpath_into(mut rx)?
+    .Some(c.process_fastpath_payload(rx.view_of())?)
 }
 
 /// Reads the next screen update from the server, transparently handling virtual channels,
@@ -301,49 +292,28 @@ priv fn Client.read_update_with_buf(mut c: Client, mut rx: std.bytes.Bytes) -> U
 pub fn Client.read_update(mut c: Client) -> Update
     needs { wire.Transport, std.sys.Clock, std.Log }
     fails { Error } {
-    let rx = std.mem.replace(mut c.rx_buf, std.bytes.Bytes.new())
-    let res = try c.read_update_with_buf(mut rx)
-    restore_reusable_buf(mut c.rx_buf, move rx, MAX_DECOMPRESS_BUF_RETAIN)
-    res?
+    loop {
+        if c.read_one_update()? is .Some(u) {
+            if u.reactivated {
+                push_event(mut c, .Reactivated { width: c.desktop_width, height: c.desktop_height })
+            }
+            return u
+        }
+    }
 }
 
-priv fn Client.next_event_with_buf(mut c: Client, mut rx: std.bytes.Bytes) -> Event
+/// Pops a queued event or processes one incoming PDU. Returns `.None` if a
+/// control packet produced no event, allowing a poll loop to service other input.
+/// Reading a complete PDU and any reactivation handshake can still block.
+pub fn Client.read_event_once(mut c: Client) -> Option<Event>
     needs { wire.Transport, std.sys.Clock, std.Log }
     fails { Error } {
-    loop {
-        if c.pop_event() is .Some(ev) {
-            return ev
-        }
-        if c.closed {
-            fail Error.Closed
-        }
-        let proto = c.receive_protocol()?
-        c.pdus_read += 1
-
-        if proto.is_x224() {
-            rx.clear()
-            let ch_id = c.receive_mcs_into(mut rx)?
-            match (try c.process_x224_payload(ch_id, rx.view_of())) {
-                .Ok(.Some(u)) => {
-                    return .DisplayUpdate(u.data)
-                }
-                .Ok(.None) => continue
-                .Err(Error.Pdu(pdu.Error.DeactivateAll)) => {
-                    c.reactivate()?
-                    return .Reactivated {
-                        width: c.desktop_width,
-                        height: c.desktop_height,
-                    }
-                }
-                .Err(err) => fail err
-            }
-        }
-
-        rx.clear()
-        c.receive_fastpath_into(mut rx)?
-        let u = c.process_fastpath_payload(rx.view_of())?
-        return .DisplayUpdate(u.data)
+    if c.pop_event() is .Some(ev) { return .Some(ev) }
+    let .Some(u) = c.read_one_update()? else { return c.pop_event() }
+    if u.reactivated {
+        return .Some(.Reactivated { width: c.desktop_width, height: c.desktop_height })
     }
+    .Some(.DisplayUpdate(u.data))
 }
 
 /// Returns the next typed `Event` in FIFO order, reading frames from the server
@@ -352,8 +322,7 @@ priv fn Client.next_event_with_buf(mut c: Client, mut rx: std.bytes.Bytes) -> Ev
 pub fn Client.next_event(mut c: Client) -> Event
     needs { wire.Transport, std.sys.Clock, std.Log }
     fails { Error } {
-    let rx = std.mem.replace(mut c.rx_buf, std.bytes.Bytes.new())
-    let res = try c.next_event_with_buf(mut rx)
-    restore_reusable_buf(mut c.rx_buf, move rx, MAX_DECOMPRESS_BUF_RETAIN)
-    res?
+    loop {
+        if c.read_event_once()? is .Some(ev) { return ev }
+    }
 }

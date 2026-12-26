@@ -1,14 +1,19 @@
 namespace rdp
 
-// Fast-Path Input sending (zero steady-state heap allocations).
+// The API accepts compact events in Fast-Path form. Re-encode only for a
+// server that did not advertise Fast-Path input during the last activation.
 
-/// Sends `count` pre-encoded Fast-Path input events in a single PDU, reusing `c.tx_buf`.
+/// Sends a batch of `count` compact input events in the negotiated wire format.
 pub fn Client.send_input_events(mut c: Client, count: u8, events: [u8])
     needs { wire.Transport }
     fails { Error } {
     if count == 0 { return }
     if c.closed {
         fail Error.Closed
+    }
+    if c.slow_input {
+        send_slow_input(mut c, count, events)?
+        return
     }
     c.tx_buf.clear()
     if (try fastpath.encode_input_pdu_into(count, events, mut c.tx_buf)) is .Err(err) {
@@ -17,44 +22,105 @@ pub fn Client.send_input_events(mut c: Client, count: u8, events: [u8])
     c.write_all_plain(c.tx_buf.view_of())?
 }
 
-/// Sends a single Fast-Path keyboard scancode event with zero heap allocations.
+priv fn Client.send_single_input(mut c: Client, frame: [u8]) needs { wire.Transport } fails { Error } {
+    if c.slow_input {
+        // The fixed single-event encoders below always use a two-byte header.
+        send_slow_input(mut c, 1, frame[2..frame.len()])?
+    } else {
+        c.write_all_plain(frame)?
+    }
+}
+
+/// Sends a single keyboard scancode event with zero steady-state heap allocations.
 pub fn Client.send_scancode(mut c: Client, scancode: u8, flags: u8)
     needs { wire.Transport }
     fails { Error } {
     let frame = fastpath.encode_single_input_pdu_scancode(flags, scancode)
-    c.write_all_plain(frame)?
+    c.send_single_input(frame)?
 }
 
-/// Sends a single Fast-Path Unicode keyboard event with zero heap allocations.
+/// Sends one UTF-16 code unit. Use `send_text` to send complete characters.
 pub fn Client.send_unicode(mut c: Client, code_point: u16, release: bool)
     needs { wire.Transport }
     fails { Error } {
     let frame = fastpath.encode_single_input_pdu_unicode(code_point, release)
-    c.write_all_plain(frame)?
+    c.send_single_input(frame)?
 }
 
-/// Sends a single Fast-Path pointer event with zero heap allocations.
+/// TS_INPUT_CAPABILITYSET flags from the most recent activation, or zero if absent.
+pub fn Client.server_input_flags(c: Client) -> u16 {
+    for cap in c.server_capability_sets {
+        if cap is .Input(input) { return input.input_flags }
+    }
+    0
+}
+
+/// Whether the server advertised either generation of Fast-Path input.
+pub fn Client.supports_fastpath_input(c: Client) -> bool {
+    (c.server_input_flags() & (pdu.INPUT_FLAG_FASTPATH_INPUT | pdu.INPUT_FLAG_FASTPATH_INPUT2)) != 0
+}
+
+/// Whether the server advertised Unicode input during activation.
+pub fn Client.supports_unicode_input(c: Client) -> bool {
+    (c.server_input_flags() & pdu.INPUT_FLAG_UNICODE) != 0
+}
+
+/// Sends one Unicode scalar as a complete press and release in one input PDU.
+pub fn Client.send_unicode_scalar(mut c: Client, scalar: u32)
+    needs { wire.Transport }
+    fails { Error } {
+    let events: [u8; 12] = [0; 12]
+    let count = match (try fastpath.encode_unicode_press_into(scalar, mut events)) {
+        .Ok(n) => n
+        .Err(err) => fail Error.FastPath(err)
+    }
+    c.send_input_events(count, events[0..(count.to_u64() * 3)])?
+}
+
+/// Sends UTF-8 as paired Unicode events without splitting a scalar across PDUs.
+/// Fast-Path batches fit the client's initial 256-byte transmit buffer.
+pub fn Client.send_text(mut c: Client, text: str)
+    needs { wire.Transport }
+    fails { Error } {
+    let events: [u8; 252] = [0; 252]
+    let count: u8 = 0
+    for scalar in text.chars() {
+        let needed: u8 = if scalar <= 0xFFFF { 2 } else { 4 }
+        if count + needed > 84 {
+            c.send_input_events(count, events[0..(count.to_u64() * 3)])?
+            count = 0
+        }
+        let offset = count.to_u64() * 3
+        match (try fastpath.encode_unicode_press_into(scalar, mut events[offset..252])) {
+            .Ok(n) => count += n
+            .Err(err) => fail Error.FastPath(err)
+        }
+    }
+    if count > 0 { c.send_input_events(count, events[0..(count.to_u64() * 3)])? }
+}
+
+/// Sends a single pointer event with zero steady-state heap allocations.
 pub fn Client.send_mouse(mut c: Client, flags: u16, x: u16, y: u16)
     needs { wire.Transport }
     fails { Error } {
     let frame = fastpath.encode_single_input_pdu_mouse(flags, x, y)
-    c.write_all_plain(frame)?
+    c.send_single_input(frame)?
 }
 
-/// Sends a single Fast-Path extended pointer event with zero heap allocations.
+/// Sends a single extended pointer event with zero steady-state heap allocations.
 pub fn Client.send_extended_mouse(mut c: Client, flags: u16, x: u16, y: u16)
     needs { wire.Transport }
     fails { Error } {
     let frame = fastpath.encode_single_input_pdu_extended_mouse(flags, x, y)
-    c.write_all_plain(frame)?
+    c.send_single_input(frame)?
 }
 
-/// Sends a single Fast-Path lock-key synchronize event with zero heap allocations.
+/// Sends a single lock-key synchronize event with zero steady-state heap allocations.
 pub fn Client.send_sync(mut c: Client, flags: u8)
     needs { wire.Transport }
     fails { Error } {
     let frame = fastpath.encode_single_input_pdu_sync(flags)
-    c.write_all_plain(frame)?
+    c.send_single_input(frame)?
 }
 
 // Refresh Rect & Suppress Output (MS-RDPBCGR 2.2.11.2 / 2.2.11.3).

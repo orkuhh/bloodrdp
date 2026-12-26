@@ -127,6 +127,31 @@ pub fn encode_unicode_event(code_point: u16, release: bool) -> [u8; 3] {
     [hdr, (code_point & 0xFF).to_u8(), (code_point >> 8).to_u8()]
 }
 
+/// Encodes one complete Unicode key press, returning the number of 3-byte events.
+/// A supplementary character requires both UTF-16 units on key-down and key-up.
+/// Reject invalid scalars or short buffers before writing any part of the press.
+pub fn encode_unicode_press_into(scalar: u32, mut dst: [u8]) -> u8 fails { Error } {
+    if scalar > 0x10FFFF || (scalar >= 0xD800 && scalar <= 0xDFFF) {
+        fail .Malformed { msg: "invalid Unicode scalar" }
+    }
+    let need: u64 = if scalar <= 0xFFFF { 6 } else { 12 }
+    if dst.len() < need { fail .Truncated { need, got: dst.len() } }
+    if scalar <= 0xFFFF {
+        let unit = scalar.to_u16()
+        let _ = std.slice.copy_bytes(mut dst[0..3], encode_unicode_event(unit, false))
+        let _ = std.slice.copy_bytes(mut dst[3..6], encode_unicode_event(unit, true))
+        return 2
+    }
+    let v = scalar - 0x10000
+    let high = (0xD800 + (v >> 10)).to_u16()
+    let low = (0xDC00 + (v & 0x3FF)).to_u16()
+    let _ = std.slice.copy_bytes(mut dst[0..3], encode_unicode_event(high, false))
+    let _ = std.slice.copy_bytes(mut dst[3..6], encode_unicode_event(low, false))
+    let _ = std.slice.copy_bytes(mut dst[6..9], encode_unicode_event(high, true))
+    let _ = std.slice.copy_bytes(mut dst[9..12], encode_unicode_event(low, true))
+    4
+}
+
 /// Stack-allocated 7-byte `TS_FP_POINTER_EVENT`.
 pub fn encode_mouse_event(flags: u16, x: u16, y: u16) -> [u8; 7] {
     [

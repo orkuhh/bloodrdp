@@ -19,6 +19,7 @@ priv struct SurfaceBuf {
     priv width: u64
     priv height: u64
     priv rgba: Vec<u8>
+    priv has_pixels: bool = false
     priv dirty: bool
     priv dirty_left: u64
     priv dirty_top: u64
@@ -33,20 +34,29 @@ pub struct Framebuffer {
     pub rgba: Vec<u8>
     pub frames_decoded: u64
     pub last_codec: str
+    // Surface creation, desktop resets and empty frame acknowledgements can all
+    // precede the first actual pixels. Do not treat them as a usable screenshot.
+    priv has_pixels: bool = false
     priv palette: codec.Palette
     priv bitmap_scratch: codec.BitmapScratch
+    priv bitmap_spans: Vec<fastpath.BitmapRectSpan> = []
     priv planar_scratch: codec.PlanarScratch
     priv nscodec_scratch: codec.NSCodecScratch
     priv rfx_ctx: codec_rfx.Context
     priv rfx_frame: codec_rfx.Frame
     priv clear_dec: codec_clear.Decoder
-    priv prog_dec: codec_progressive.Decoder
+    priv progressive: Vec<ProgressiveContext> = []
     priv tile_tmp: Vec<u8>
     priv surfaces: Vec<SurfaceBuf>
+    priv bitmap_cache: BitmapCache = BitmapCache {}
+    priv fill_rects: Vec<rdpegfx.Rect> = []
+    priv dest_pts: Vec<rdpegfx.Point> = []
+    priv active_frame: Option<u32> = .None
     priv output_surface_id: Option<u16>
     priv output_x: u64
     priv output_y: u64
     priv output_full_dirty: bool
+    priv clear_on_present: bool = false
     priv fp_frag_buf: std.bytes.Bytes
     priv fp_frag_code: fastpath.UpdateCode
     priv fp_frag_active: bool
@@ -90,10 +100,15 @@ priv fn make_dark_rgba(width: u64, height: u64) -> Vec<u8> {
     v
 }
 
+priv fn bounded_screen_size(width: u64, height: u64) -> (u64, u64) {
+    let w = if width == 0 { 1280 } else { std.num.min(width, wire.MAX_FRAMEBUFFER_WIDTH) }
+    let h = if height == 0 { 720 } else { std.num.min(height, wire.MAX_FRAMEBUFFER_HEIGHT) }
+    (w, h)
+}
+
 /// Creates a new `Framebuffer` initialized to opaque dark slate.
 pub fn Framebuffer.new(width: u64, height: u64) -> Framebuffer {
-    let w = if width == 0 { 1280 } else if width > 8192 { 8192 } else { width }
-    let h = if height == 0 { 720 } else if height > 8192 { 8192 } else { height }
+    let (w, h) = bounded_screen_size(width, height)
     Framebuffer {
         width: w,
         height: h,
@@ -107,7 +122,6 @@ pub fn Framebuffer.new(width: u64, height: u64) -> Framebuffer {
         rfx_ctx: codec_rfx.Context.new(),
         rfx_frame: codec_rfx.Frame.new(),
         clear_dec: codec_clear.Decoder.new(),
-        prog_dec: codec_progressive.Decoder.new(),
         tile_tmp: [],
         surfaces: [],
         output_surface_id: .None,
@@ -122,7 +136,7 @@ pub fn Framebuffer.new(width: u64, height: u64) -> Framebuffer {
 
 /// Resizes the primary framebuffer and clears stale EGFX surfaces and fragment state.
 pub fn Framebuffer.resize(mut fb: Framebuffer, width: u64, height: u64) {
-    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+    if (try wire.validate_framebuffer_dimensions(width, height)).is_err() {
         return
     }
     if fb.width == width && fb.height == height {
@@ -133,35 +147,45 @@ pub fn Framebuffer.resize(mut fb: Framebuffer, width: u64, height: u64) {
     let need = width * height * 4
     std.Vec.resize_u8(mut fb.rgba, need, 0)
     fill_u32_rgba(mut fb.rgba.slice_mut(0, need), DARK_RGBA_PX)
-    fb.surfaces.clear()
-    fb.output_surface_id = .None
-    fb.output_x = 0
-    fb.output_y = 0
-    fb.output_full_dirty = false
-    fb.clear_dec.reset()
-    fb.prog_dec.reset()
+    clear_graphics_surfaces(mut fb)
+    fb.last_codec = "idle"
+    fb.has_pixels = false
     fb.fp_frag_buf.clear()
     fb.fp_frag_active = false
 }
 
-priv fn reset_dark_framebuffer(mut fb: Framebuffer, width: u64, height: u64) {
-    if width > 0 && height > 0 && width <= 8192 && height <= 8192 {
-        if fb.width != width || fb.height != height {
-            fb.resize(width, height)
-            return
-        }
-    }
-    let n = fb.rgba.len()
-    fill_u32_rgba(mut fb.rgba.slice_mut(0, n), DARK_RGBA_PX)
+priv fn clear_graphics_surfaces(mut fb: Framebuffer) {
+    fb.active_frame = .None
     fb.surfaces.clear()
     fb.output_surface_id = .None
     fb.output_x = 0
     fb.output_y = 0
     fb.output_full_dirty = false
+    fb.clear_on_present = false
+    fb.progressive.clear()
+}
+
+// Cached bitmaps and ClearCodec history belong to the graphics channel, not a desktop size.
+priv fn close_graphics_channel(mut fb: Framebuffer) {
+    clear_graphics_surfaces(mut fb)
     fb.clear_dec.reset()
-    fb.prog_dec.reset()
+    fb.bitmap_cache = BitmapCache {}
+}
+
+priv fn reset_dark_framebuffer(mut fb: Framebuffer, width: u64, height: u64) -> bool {
+    if (try wire.validate_framebuffer_dimensions(width, height)).is_err() { return false }
+    if fb.width != width || fb.height != height {
+        fb.resize(width, height)
+        return true
+    }
+    let n = fb.rgba.len()
+    fill_u32_rgba(mut fb.rgba.slice_mut(0, n), DARK_RGBA_PX)
+    clear_graphics_surfaces(mut fb)
+    fb.last_codec = "idle"
+    fb.has_pixels = false
     fb.fp_frag_buf.clear()
     fb.fp_frag_active = false
+    true
 }
 
 priv fn ensure_tmp(mut tmp: Vec<u8>, need: u64) {
@@ -311,21 +335,34 @@ priv fn fill_solid_rgba(
     }
 }
 
-priv fn apply_bitmap_update(mut fb: Framebuffer, payload: [u8]) -> bool {
-    let spans = match (try fastpath.parse_bitmap_update_spans(payload)) {
-        .Ok(s) => s
-        .Err(_) => return false
+// The standalone codec can pad partial raw buffers. Network updates must
+// contain complete pixels before the viewer allocates scratch space.
+priv fn valid_bitmap_size(len: u64, w: u64, h: u64, bpp: u64, compressed: bool) -> bool {
+    let bytes: u64 = match bpp {
+        8 => 1
+        15 | 16 => 2
+        24 => 3
+        32 => 4
+        _ => return false
     }
+    if compressed { len > 0 } else { len >= w * h * bytes }
+}
+
+priv fn apply_bitmap_update(mut fb: Framebuffer, payload: [u8]) -> bool {
+    if (try fastpath.parse_bitmap_update_spans_into(payload, mut fb.bitmap_spans)).is_err() { return false }
     let changed = false
-    for sp in spans {
+    for sp in fb.bitmap_spans {
         let w = sp.width.to_u64()
         let h = sp.height.to_u64()
-        if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        let is_comp = (sp.flags & fastpath.BITMAP_FLAG_COMPRESSED) != 0
+        if w == 0 || h == 0 || w > 8192 || h > 8192
+            || sp.dest_left.to_u64() >= fb.width || sp.dest_top.to_u64() >= fb.height
+            || sp.dest_right < sp.dest_left || sp.dest_bottom < sp.dest_top
+            || !valid_bitmap_size(sp.data_end - sp.data_start, w, h, sp.bits_per_pixel.to_u64(), is_comp) {
             continue
         }
         let need = w * h * 4
         ensure_tmp(mut fb.tile_tmp, need)
-        let is_comp = (sp.flags & fastpath.BITMAP_FLAG_COMPRESSED) != 0
         let no_hdr = (sp.flags & fastpath.BITMAP_FLAG_NO_COMPRESSION_HDR) != 0
         let enc: codec.BitmapEncoding = if !is_comp {
             .Raw
@@ -348,16 +385,8 @@ priv fn apply_bitmap_update(mut fb: Framebuffer, payload: [u8]) -> bool {
         if !ok {
             continue
         }
-        let clip_w: u64 = if sp.dest_right >= sp.dest_left {
-            (sp.dest_right - sp.dest_left).to_u64() + 1
-        } else {
-            w
-        }
-        let clip_h: u64 = if sp.dest_bottom >= sp.dest_top {
-            (sp.dest_bottom - sp.dest_top).to_u64() + 1
-        } else {
-            h
-        }
+        let clip_w = (sp.dest_right - sp.dest_left).to_u64() + 1
+        let clip_h = (sp.dest_bottom - sp.dest_top).to_u64() + 1
         let dst_len = fb.rgba.len()
         blit_rgba(
             mut fb.rgba.slice_mut(0, dst_len),
@@ -376,6 +405,7 @@ priv fn apply_bitmap_update(mut fb: Framebuffer, payload: [u8]) -> bool {
     }
     if changed {
         fb.frames_decoded += 1
+        fb.has_pixels = true
         fb.last_codec = "Bitmap"
     }
     changed
@@ -410,6 +440,7 @@ priv fn blit_rfx_frame(
     }
     let max_x = if clip_right > 0 && clip_right < dst_w { clip_right } else { dst_w }
     let max_y = if clip_bottom > 0 && clip_bottom < dst_h { clip_bottom } else { dst_h }
+    let changed = false
     for tile in frame.tiles {
         let tx = origin_x + tile.x.to_u64() * codec_rfx.TILE_SIZE
         let ty = origin_y + tile.y.to_u64() * codec_rfx.TILE_SIZE
@@ -433,8 +464,9 @@ priv fn blit_rfx_frame(
             tw,
             th,
         )
+        changed = true
     }
-    true
+    changed
 }
 
 priv fn apply_surface_commands(mut fb: Framebuffer, payload: [u8]) -> bool needs { std.Log } {
@@ -488,6 +520,9 @@ priv fn apply_surface_commands(mut fb: Framebuffer, payload: [u8]) -> bool needs
             continue
         }
 
+        // RemoteFX also carries persistent codec state. Parse those messages
+        // even when all of their output tiles are outside the desktop.
+        if codec_id != SURF_CODEC_RFX && (dest_left >= fb.width || dest_top >= fb.height) { continue }
         if codec_id == SURF_CODEC_NSCODEC {
             let need = width * height * 4
             ensure_tmp(mut fb.tile_tmp, need)
@@ -537,6 +572,7 @@ priv fn apply_surface_commands(mut fb: Framebuffer, payload: [u8]) -> bool needs
                 }
             }
         } else if codec_id == SURF_CODEC_RAW {
+            if !valid_bitmap_size(data_len, width, height, bpp, false) { continue }
             let need = width * height * 4
             ensure_tmp(mut fb.tile_tmp, need)
             let ok = codec.process_bitmap_into(
@@ -576,6 +612,7 @@ priv fn apply_surface_commands(mut fb: Framebuffer, payload: [u8]) -> bool needs
     }
     if changed {
         fb.frames_decoded += 1
+        fb.has_pixels = true
     }
     changed
 }
@@ -665,6 +702,53 @@ priv fn find_surface_idx(surfaces: [SurfaceBuf], id: u16) -> Option<u64> {
     .None
 }
 
+// Check the count and aggregate RGBA cost before allocating the new surface. Replacing
+// an existing ID releases its old allocation and is allowed even at the count limit.
+priv fn create_graphics_surface(mut fb: Framebuffer, cs: rdpegfx.CreateSurfacePdu) -> bool needs { std.Log } {
+    let w = cs.width.to_u64()
+    let h = cs.height.to_u64()
+    let .Ok(bytes) = try wire.validate_framebuffer_dimensions(w, h) else { return false }
+    let existing = find_surface_idx(fb.surfaces.view_of(), cs.surface_id)
+    if existing.is_none() && fb.surfaces.len() >= MAX_EGFX_SURFACES { return false }
+    let total = bytes
+    for i in 0..fb.surfaces.len() {
+        if fb.surfaces[i].id != cs.surface_id { total += fb.surfaces[i].rgba.len() }
+    }
+    if total > wire.MAX_FRAMEBUFFER_BYTES {
+        std.Log.debug("egfx: offscreen surface budget exceeded")
+        return false
+    }
+    let idx = fb.surfaces.len()
+    if existing is .Some(i) {
+        idx = i
+        discard_progressive(mut fb, cs.surface_id, .None)
+        if fb.output_surface_id is .Some(oid) && oid == cs.surface_id {
+            if fb.surfaces[i].width > w || fb.surfaces[i].height > h {
+                fb.clear_on_present = true
+            }
+            fb.output_full_dirty = true
+        }
+        // Release the old buffer before allocating a differently sized replacement.
+        if fb.surfaces[i].rgba.len() != bytes { fb.surfaces[i].rgba = [] }
+    } else {
+        fb.surfaces.push(SurfaceBuf {
+            id: cs.surface_id, width: w, height: h, rgba: [], dirty: false,
+            dirty_left: 0, dirty_top: 0, dirty_right: 0, dirty_bottom: 0,
+        })
+    }
+    fb.surfaces[idx].width = w
+    fb.surfaces[idx].height = h
+    std.Vec.resize_u8(mut fb.surfaces[idx].rgba, bytes, 0)
+    fill_u32_rgba(mut fb.surfaces[idx].rgba.slice_mut(0, bytes), DARK_RGBA_PX)
+    fb.surfaces[idx].has_pixels = false
+    fb.surfaces[idx].dirty = true
+    fb.surfaces[idx].dirty_left = 0
+    fb.surfaces[idx].dirty_top = 0
+    fb.surfaces[idx].dirty_right = w
+    fb.surfaces[idx].dirty_bottom = h
+    true
+}
+
 priv fn mark_surface_dirty(mut s: SurfaceBuf, left: u64, top: u64, right: u64, bottom: u64) {
     let cl = if left > s.width { s.width } else { left }
     let ct = if top > s.height { s.height } else { top }
@@ -673,6 +757,7 @@ priv fn mark_surface_dirty(mut s: SurfaceBuf, left: u64, top: u64, right: u64, b
     if cr <= cl || cb <= ct {
         return
     }
+    s.has_pixels = true
     if !s.dirty {
         s.dirty = true
         s.dirty_left = cl
@@ -725,47 +810,18 @@ priv fn present_mapped_surface(mut fb: Framebuffer) -> bool {
         return false
     }
 
-    // Fast contiguous copy when full width aligns with primary framebuffer at x=0.
-    if fb.output_x == 0 && dl == 0 && cw == sw && sw == fb.width {
-        let max_h = fb.height - dy
-        let rows = if ch < max_h { ch } else { max_h }
-        let row_bytes = sw * 4
-        let s_off = dt * row_bytes
-        let d_off = dy * row_bytes
-        let copy_len = rows * row_bytes
-        let _ = std.slice.copy_bytes(
-            mut fb.rgba.slice_mut(d_off, d_off + copy_len),
-            fb.surfaces[idx].rgba.view_of()[s_off..(s_off + copy_len)],
-        )
-        return true
+    // All offscreen codecs have already produced opaque RGBA.
+    if fb.clear_on_present {
+        fill_u32_rgba(mut fb.rgba.slice_mut(0, dst_len), DARK_RGBA_PX)
+        fb.clear_on_present = false
     }
-
-    let surf = std.mem.replace(mut fb.surfaces[idx], SurfaceBuf {
-        id: sid,
-        width: 0,
-        height: 0,
-        rgba: [],
-        dirty: false,
-        dirty_left: 0,
-        dirty_top: 0,
-        dirty_right: 0,
-        dirty_bottom: 0,
-    })
-    let s_off = (dt * surf.width + dl) * 4
-    blit_rgba(
-        mut fb.rgba.slice_mut(0, dst_len),
-        fb.width,
-        fb.height,
-        dx,
-        dy,
-        surf.rgba.view_of()[s_off..surf.rgba.len()],
-        surf.width * 4,
-        cw,
-        ch,
-        cw,
-        ch,
+    let src = fb.surfaces[idx].rgba.view_of()
+    let offset = (dt * sw + dl) * 4
+    copy_opaque_rows(
+        mut fb.rgba, fb.width, dx, dy, src[offset..src_len], sw,
+        std.num.min(cw, fb.width - dx), std.num.min(ch, fb.height - dy),
     )
-    fb.surfaces[idx] = move surf
+    fb.has_pixels = fb.surfaces[idx].has_pixels
     true
 }
 
@@ -884,6 +940,41 @@ priv fn apply_egfx_w2s1(mut fb: Framebuffer, payload: [u8]) -> bool needs { std.
     false
 }
 
+// A surface can have multiple independent Progressive tile histories. Allocate
+// them only on first use and limit their combined grid area as well as their count.
+priv struct ProgressiveContext {
+    priv surface_id: u16
+    priv context_id: u32
+    priv pixels: u64
+    priv decoder: codec_progressive.Decoder
+}
+
+priv fn discard_progressive(mut fb: Framebuffer, sid: u16, cid: Option<u32>) {
+    let i = fb.progressive.len()
+    while i > 0 {
+        i -= 1
+        if fb.progressive[i].surface_id != sid { continue }
+        if cid is .Some(id) && fb.progressive[i].context_id != id { continue }
+        let _ = (try fb.progressive.remove(i)).is_ok()
+    }
+}
+
+priv fn progressive_index(mut fb: Framebuffer, idx: u64, cid: u32) -> Option<u64> {
+    let sid = fb.surfaces[idx].id
+    let w = fb.surfaces[idx].width
+    let h = fb.surfaces[idx].height
+    let pixels = w * h
+    for i in 0..fb.progressive.len() {
+        if fb.progressive[i].surface_id == sid && fb.progressive[i].context_id == cid { return .Some(i) }
+        pixels += fb.progressive[i].pixels
+    }
+    if fb.progressive.len() >= MAX_EGFX_SURFACES || pixels > wire.MAX_FRAMEBUFFER_BYTES / 4 { return .None }
+    let decoder = codec_progressive.Decoder.new()
+    if (try decoder.create_surface(sid, w, h)).is_err() { return .None }
+    fb.progressive.push(ProgressiveContext { surface_id: sid, context_id: cid, pixels: w * h, decoder: move decoder })
+    .Some(fb.progressive.len() - 1)
+}
+
 priv fn apply_egfx_w2s2(mut fb: Framebuffer, payload: [u8]) -> bool needs { std.Log } {
     let hdr = match (try rdpegfx.parse_wire_to_surface_2_header(payload)) {
         .Ok(h) => h
@@ -899,15 +990,16 @@ priv fn apply_egfx_w2s2(mut fb: Framebuffer, payload: [u8]) -> bool needs { std.
     }
     let bm = payload[13..(13 + hdr.bitmap_len.to_u64())]
     let sw = fb.surfaces[idx].width
-    let sh = fb.surfaces[idx].height
     let slen = fb.surfaces[idx].rgba.len()
-    let ok = (try fb.prog_dec.decompress_into(
+    let old_count = fb.progressive.len()
+    let .Some(ci) = progressive_index(mut fb, idx, hdr.codec_context_id) else { return false }
+    let ok = (try fb.progressive[ci].decoder.decompress_into(
         hdr.surface_id,
         bm,
         mut fb.surfaces[idx].rgba.slice_mut(0, slen),
         sw * 4,
     )).is_ok()
-    let urects = fb.prog_dec.updated_rects()
+    let urects = fb.progressive[ci].decoder.updated_rects()
     if urects.len() > 0 {
         for ur in urects {
             let ux = ur.x.to_u64()
@@ -926,20 +1018,35 @@ priv fn apply_egfx_w2s2(mut fb: Framebuffer, payload: [u8]) -> bool needs { std.
         }
         return true
     }
-    if ok {
-        mark_surface_dirty(mut fb.surfaces[idx], 0, 0, sw, sh)
-        fb.last_codec = "EGFX/Prog"
-        return true
+    if !ok {
+        if ci == old_count { let _ = (try fb.progressive.pop()).is_ok() }
+        std.Log.debug("egfx w2s2: progressive decode failed for surface ${hdr.surface_id}")
     }
-    std.Log.debug("egfx w2s2: progressive decode failed for surface ${hdr.surface_id}")
     false
 }
 
 /// Applies an MS-RDPEGFX PDU batch to `fb`. Returns `(pixels_changed, end_frame_ids)`
 /// where each `end_frame_id` must be acknowledged via `rdpegfx.build_frame_acknowledge`.
 pub fn Framebuffer.apply_graphics_pdus(mut fb: Framebuffer, pdus: [u8]) -> (bool, Vec<u32>) needs { std.Log } {
-    let rem = pdus
     let acks: Vec<u32> = []
+    let presented = fb.apply_graphics_pdus_into(pdus, mut acks)
+    (presented, acks)
+}
+
+/// Reuses a caller-owned list of completed frame IDs, replacing its previous contents.
+pub fn Framebuffer.apply_graphics_pdus_into(mut fb: Framebuffer, pdus: [u8], mut acks: Vec<u32>) -> bool needs { std.Log } {
+    apply_graphics_batch(mut fb, pdus, mut acks) is .Presented
+}
+
+// Tiles received between StartFrame and EndFrame are useful progress, but
+// must not trigger a screen upload or a screenshot of a partial desktop.
+@derive(Copy)
+priv enum FrameChange { Unchanged, Staged, Presented }
+
+priv fn apply_graphics_batch(mut fb: Framebuffer, pdus: [u8], mut acks: Vec<u32>) -> FrameChange needs { std.Log } {
+    acks.clear()
+    let rem = pdus
+    let mapping_changed = false
     let surface_dirty = false
     let presented = false
 
@@ -954,50 +1061,13 @@ pub fn Framebuffer.apply_graphics_pdus(mut fb: Framebuffer, pdus: [u8]) -> (bool
         rem = tail
 
         if hdr.cmd_id == rdpegfx.CMD_RESET_GRAPHICS {
-            if (try rdpegfx.parse_reset_graphics(payload)) is .Ok(rg) {
-                reset_dark_framebuffer(mut fb, rg.width.to_u64(), rg.height.to_u64())
-                fb.surfaces.clear()
-                fb.output_surface_id = .None
-                fb.output_full_dirty = false
-                fb.clear_dec.reset()
-                fb.prog_dec.reset()
+            if (try rdpegfx.parse_reset_graphics(payload)) is .Ok(rg)
+                && reset_dark_framebuffer(mut fb, rg.width.to_u64(), rg.height.to_u64()) {
                 presented = true
             }
         } else if hdr.cmd_id == rdpegfx.CMD_CREATE_SURFACE {
             if (try rdpegfx.parse_create_surface(payload)) is .Ok(cs) {
-                let sw = cs.width.to_u64()
-                let sh = cs.height.to_u64()
-                if sw > 0 && sh > 0 && sw <= 8192 && sh <= 8192 {
-                    let sbuf = SurfaceBuf {
-                        id: cs.surface_id,
-                        width: sw,
-                        height: sh,
-                        rgba: make_dark_rgba(sw, sh),
-                        dirty: true,
-                        dirty_left: 0,
-                        dirty_top: 0,
-                        dirty_right: sw,
-                        dirty_bottom: sh,
-                    }
-                    if find_surface_idx(fb.surfaces.view_of(), cs.surface_id) is .Some(idx) {
-                        let old_w = fb.surfaces[idx].width
-                        let old_h = fb.surfaces[idx].height
-                        fb.surfaces[idx] = move sbuf
-                        if fb.output_surface_id is .Some(oid) && oid == cs.surface_id {
-                            if old_w > sw || old_h > sh {
-                                let n = fb.rgba.len()
-                                fill_u32_rgba(mut fb.rgba.slice_mut(0, n), DARK_RGBA_PX)
-                            }
-                            fb.output_full_dirty = true
-                        }
-                        let _ = (try fb.prog_dec.create_surface(cs.surface_id, sw, sh)).is_ok()
-                    } else if fb.surfaces.len() < MAX_EGFX_SURFACES {
-                        fb.surfaces.push(move sbuf)
-                        let _ = (try fb.prog_dec.create_surface(cs.surface_id, sw, sh)).is_ok()
-                    } else {
-                        std.Log.debug("egfx: dropping surface ${cs.surface_id}; limit $MAX_EGFX_SURFACES reached")
-                    }
-                }
+                if create_graphics_surface(mut fb, cs) { mapping_changed = true }
             }
         } else if hdr.cmd_id == rdpegfx.CMD_DELETE_SURFACE {
             if (try rdpegfx.parse_delete_surface(payload)) is .Ok(ds) {
@@ -1007,28 +1077,38 @@ pub fn Framebuffer.apply_graphics_pdus(mut fb: Framebuffer, pdus: [u8]) -> (bool
                 if fb.output_surface_id is .Some(oid) && oid == ds.surface_id {
                     fb.output_surface_id = .None
                     fb.output_full_dirty = false
+                    fb.clear_on_present = false
                 }
-                fb.prog_dec.delete_surface(ds.surface_id)
+                discard_progressive(mut fb, ds.surface_id, .None)
+            }
+        } else if hdr.cmd_id == rdpegfx.CMD_DELETE_ENCODING_CONTEXT {
+            if (try rdpegfx.parse_delete_encoding_context(payload)) is .Ok(dc) {
+                discard_progressive(mut fb, dc.surface_id, .Some(dc.codec_context_id))
             }
         } else if hdr.cmd_id == rdpegfx.CMD_MAP_SURFACE_TO_OUTPUT {
             if (try rdpegfx.parse_map_surface_to_output(payload)) is .Ok(m) {
+                if find_surface_idx(fb.surfaces.view_of(), m.surface_id).is_none()
+                    || m.output_origin_x.to_u64() >= fb.width || m.output_origin_y.to_u64() >= fb.height { continue }
                 fb.output_surface_id = .Some(m.surface_id)
                 fb.output_x = m.output_origin_x.to_u64()
                 fb.output_y = m.output_origin_y.to_u64()
                 fb.output_full_dirty = true
-                surface_dirty = true
+                mapping_changed = true
             }
         } else if hdr.cmd_id == rdpegfx.CMD_SOLID_FILL {
-            if (try rdpegfx.parse_solid_fill(payload)) is .Ok(sf) {
-                if find_surface_idx(fb.surfaces.view_of(), sf.surface_id) is .Some(idx) {
+            if (try rdpegfx.parse_solid_fill_into(payload, mut fb.fill_rects)) is .Ok((sid, pixel)) {
+                if find_surface_idx(fb.surfaces.view_of(), sid) is .Some(idx) {
                     let sw = fb.surfaces[idx].width
                     let sh = fb.surfaces[idx].height
+                    if !fills_fit(sw, sh, fb.fill_rects.view_of()) { continue }
                     let slen = fb.surfaces[idx].rgba.len()
-                    for r in sf.fill_rects {
+                    let filled = false
+                    for r in fb.fill_rects {
                         let rl = r.left.to_u64()
                         let rt = r.top.to_u64()
                         let rr = r.right.to_u64()
                         let rb = r.bottom.to_u64()
+                        if rl >= rr || rt >= rb || rl >= sw || rt >= sh { continue }
                         fill_solid_rgba(
                             mut fb.surfaces[idx].rgba.slice_mut(0, slen),
                             sw,
@@ -1037,72 +1117,34 @@ pub fn Framebuffer.apply_graphics_pdus(mut fb: Framebuffer, pdus: [u8]) -> (bool
                             rt,
                             rr,
                             rb,
-                            sf.fill_pixel.r,
-                            sf.fill_pixel.g,
-                            sf.fill_pixel.b,
+                            pixel.r,
+                            pixel.g,
+                            pixel.b,
                         )
                         mark_surface_dirty(mut fb.surfaces[idx], rl, rt, rr, rb)
+                        filled = true
                     }
-                    fb.last_codec = "EGFX/Fill"
-                    surface_dirty = true
-                }
-            }
-        } else if hdr.cmd_id == rdpegfx.CMD_SURFACE_TO_SURFACE {
-            if (try rdpegfx.parse_surface_to_surface(payload)) is .Ok(s2s) {
-                if find_surface_idx(fb.surfaces.view_of(), s2s.surface_id_src) is .Some(sidx)
-                    && find_surface_idx(fb.surfaces.view_of(), s2s.surface_id_dest) is .Some(didx)
-                {
-                    let rw = if s2s.rect_src.right > s2s.rect_src.left {
-                        (s2s.rect_src.right - s2s.rect_src.left).to_u64()
-                    } else {
-                        0
-                    }
-                    let rh = if s2s.rect_src.bottom > s2s.rect_src.top {
-                        (s2s.rect_src.bottom - s2s.rect_src.top).to_u64()
-                    } else {
-                        0
-                    }
-                    let sw = fb.surfaces[sidx].width
-                    let sh = fb.surfaces[sidx].height
-                    let sx = s2s.rect_src.left.to_u64()
-                    let sy = s2s.rect_src.top.to_u64()
-                    if rw > 0 && rh > 0 && sx + rw <= sw && sy + rh <= sh {
-                        let need = rw * rh * 4
-                        ensure_tmp(mut fb.tile_tmp, need)
-                        let sstride = sw * 4
-                        let rbytes = rw * 4
-                        for row in 0..rh {
-                            let soff = (sy + row) * sstride + sx * 4
-                            let toff = row * rbytes
-                            let _ = std.slice.copy_bytes(
-                                mut fb.tile_tmp.slice_mut(toff, toff + rbytes),
-                                fb.surfaces[sidx].rgba.view_of()[soff..(soff + rbytes)],
-                            )
-                        }
-                        let dw = fb.surfaces[didx].width
-                        let dh = fb.surfaces[didx].height
-                        let dlen = fb.surfaces[didx].rgba.len()
-                        for pt in s2s.dest_pts {
-                            let px = pt.x.to_u64()
-                            let py = pt.y.to_u64()
-                            blit_rgba(
-                                mut fb.surfaces[didx].rgba.slice_mut(0, dlen),
-                                dw,
-                                dh,
-                                px,
-                                py,
-                                fb.tile_tmp.view_of()[0..need],
-                                rbytes,
-                                rw,
-                                rh,
-                                rw,
-                                rh,
-                            )
-                            mark_surface_dirty(mut fb.surfaces[didx], px, py, px + rw, py + rh)
-                        }
+                    if filled {
+                        fb.last_codec = "EGFX/Fill"
                         surface_dirty = true
                     }
                 }
+            }
+        } else if hdr.cmd_id == rdpegfx.CMD_SURFACE_TO_SURFACE {
+            if apply_surface_copy(mut fb, payload) { surface_dirty = true }
+        } else if hdr.cmd_id == rdpegfx.CMD_SURFACE_TO_CACHE {
+            if (try rdpegfx.parse_surface_to_cache(payload)) is .Ok(pdu)
+                && find_surface_idx(fb.surfaces.view_of(), pdu.surface_id) is .Some(idx) {
+                store_bitmap(mut fb.bitmap_cache, fb.surfaces[idx], pdu)
+            }
+        } else if hdr.cmd_id == rdpegfx.CMD_CACHE_TO_SURFACE {
+            if apply_cache_copy(mut fb, payload) {
+                fb.last_codec = "EGFX/Cache"
+                surface_dirty = true
+            }
+        } else if hdr.cmd_id == rdpegfx.CMD_EVICT_CACHE_ENTRY {
+            if (try rdpegfx.parse_evict_cache_entry(payload)) is .Ok(evict) {
+                evict_bitmap(mut fb.bitmap_cache, evict.cache_slot.to_u64())
             }
         } else if hdr.cmd_id == rdpegfx.CMD_WIRE_TO_SURFACE_1 {
             if apply_egfx_w2s1(mut fb, payload) {
@@ -1112,29 +1154,35 @@ pub fn Framebuffer.apply_graphics_pdus(mut fb: Framebuffer, pdus: [u8]) -> (bool
             if apply_egfx_w2s2(mut fb, payload) {
                 surface_dirty = true
             }
+        } else if hdr.cmd_id == rdpegfx.CMD_START_FRAME {
+            if (try rdpegfx.parse_start_frame(payload)) is .Ok(start) {
+                fb.active_frame = .Some(start.frame_id)
+            }
         } else if hdr.cmd_id == rdpegfx.CMD_END_FRAME {
             if (try rdpegfx.parse_end_frame(payload)) is .Ok(ef) {
+                if fb.active_frame is .Some(fid) && fid != ef.frame_id { continue }
+                fb.active_frame = .None
                 acks.push(ef.frame_id)
                 fb.frames_decoded += 1
                 if present_mapped_surface(mut fb) {
                     presented = true
                 }
+                mapping_changed = false
                 surface_dirty = false
             }
-        } else if hdr.cmd_id == rdpegfx.CMD_START_FRAME
-            || hdr.cmd_id == rdpegfx.CMD_CAPS_CONFIRM
-            || hdr.cmd_id == rdpegfx.CMD_DELETE_ENCODING_CONTEXT
-        {
+        } else if hdr.cmd_id == rdpegfx.CMD_CAPS_CONFIRM {
             // Expected control/framing PDUs that require no pixel mutation.
         } else {
-            std.Log.debug("egfx: unhandled/cache PDU cmd_id=${hdr.cmd_id}")
+            std.Log.debug("egfx: unhandled PDU cmd_id=${hdr.cmd_id}")
         }
     }
 
-    if surface_dirty && present_mapped_surface(mut fb) {
+    if fb.active_frame.is_none() && (mapping_changed || surface_dirty) && present_mapped_surface(mut fb) {
         presented = true
     }
-    (presented, acks)
+    if presented { return .Presented }
+    if surface_dirty && fb.active_frame.is_some() { return .Staged }
+    .Unchanged
 }
 
 /// Writes the current RGBA framebuffer as a binary RGB PPM (`P6`) image file.

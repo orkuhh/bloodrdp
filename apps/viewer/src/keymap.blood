@@ -57,9 +57,16 @@ priv fn map_fn_key(n: u8) -> Option<Scancode> {
     }
 }
 
+priv fn ascii_needs_shift(ch: u32) -> bool {
+    (ch >= 'A' && ch <= 'Z') || (ch >= '!' && ch <= '&') || (ch >= '(' && ch <= '+')
+        || ch == ':' || ch == '<' || (ch >= '>' && ch <= '@') || ch == '^' || ch == '_'
+        || (ch >= '{' && ch <= '~')
+}
+
 priv fn map_ascii_to_scancode(ch: u32) -> Option<Scancode> {
     let lower: u32 = if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
     let code: u8 = match lower {
+        32u32 => 0x39 // Space
         // Number row & shifted symbols
         49u32 => 0x02 // '1'
         33u32 => 0x02 // '!'

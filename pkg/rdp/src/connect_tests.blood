@@ -123,7 +123,7 @@ priv fn build_channel_join_confirm_wire(user_id: u16, ch_id: u16) -> Vec<u8> {
     wrap_x224_data_frame(out.view_of())
 }
 
-priv fn build_demand_active_wire(share_id: u32, w: u16, h: u16, vc_chunk: u32, suppress: u8) -> Vec<u8> {
+priv fn build_demand_active_wire(share_id: u32, w: u16, h: u16, vc_chunk: u32, suppress: u8, input: Option<u16> = .None) -> Vec<u8> {
     let gen = pdu.GeneralCapabilitySet.default_client()
     gen.suppress_output_support = suppress
     let bmp = pdu.BitmapCapabilitySet.new(w, h)
@@ -132,6 +132,9 @@ priv fn build_demand_active_wire(share_id: u32, w: u16, h: u16, vc_chunk: u32, s
     let _ = try pdu.CapabilitySet.General(gen).serialize_into(mut caps_buf)
     let _ = try pdu.CapabilitySet.Bitmap(bmp).serialize_into(mut caps_buf)
     let _ = try pdu.CapabilitySet.VirtualChannel(vc).serialize_into(mut caps_buf)
+    if input is .Some(flags) {
+        let _ = try pdu.CapabilitySet.Input(pdu.InputCapabilitySet { input_flags: flags }).serialize_into(mut caps_buf)
+    }
     let src_desc = b"RDP\x00"
     let out = std.bytes.Bytes.new()
     pdu.ShareControlHeader {
@@ -143,7 +146,7 @@ priv fn build_demand_active_wire(share_id: u32, w: u16, h: u16, vc_chunk: u32, s
     out.push_u16_le(src_desc.len().to_u16())
     out.push_u16_le((4 + caps_buf.len()).to_u16())
     out.push_bytes(src_desc)
-    out.push_u16_le(3)
+    out.push_u16_le(if input.is_some() { 4 } else { 3 })
     out.push_u16_le(0)
     out.push_bytes(caps_buf.view_of())
     out.push_u32_le(0)
@@ -461,6 +464,38 @@ test "basic_settings_exchange parses MCS Connect Response and catches 0x30 TSReq
     }
 }
 
+test "Confirm Active advertises the same color depth requested in Client Core Data" {
+    for depth in [8u64, 15u64, 16u64, 24u64, 32u64] {
+        let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+        defer Shared.release_mutex(move pipe)
+        provide { wire.Transport.Memory(pipe.share()) } {
+            let c = Client.new(ClientConfig.new("test", "u", "", 800, 600, depth))
+            defer Client.close(move c)
+            c.user_id = 1007
+            c.channel_id_map.insert("global", 1003)
+            c.process_demand_active(build_demand_active_wire(0x000103EA, 800, 600, 1600, 1))?
+            let tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+            let frames = split_tpkt_frames(tx)
+            assert frames.len() == 1
+            let f = frames[0].view_of()
+            let off: u64 = if (f[13] & 0x80) != 0 { 15 } else { 14 }
+            let caps = off + 16 + std.bytes.load_u16_le(f, off + 12).to_u64()
+            let pos = caps + 4
+            let found = false
+            for _ in 0..std.bytes.load_u16_le(f, caps).to_u64() {
+                let (cap, used) = pdu.CapabilitySet.deserialize(f[pos..f.len()])?
+                if cap is .Bitmap(bitmap) {
+                    assert bitmap.preferred_bits_per_pixel.to_u64() == depth
+                    found = true
+                    break
+                }
+                pos += used
+            }
+            assert found
+        }
+    }
+}
+
 test "connection_finalization records ErrorInfo and ConfirmActive includes pointer and RFX caps" {
     provide { std.sys.Clock.Fixed, std.Log.Null } {
         // ErrorInfo during finalization stores last_error_info and fails.
@@ -764,6 +799,47 @@ test "missing or zero global channel fails with Error.ChannelNotOpen" {
             assert (try c.secure_settings_exchange()) is .Err(.ChannelNotOpen { name }) && name == "global"
             assert (try c.refresh_rect()) is .Err(.ChannelNotOpen { name }) && name == "global"
         }
+    }
+}
+
+test "TCP read deadline handles readiness, timeout and expiration without another wait" {
+    provide { std.sys.Poll.Test, std.sys.Clock.Fixed } {
+        let d = ReadDeadline { until_ns: std.sys.Clock.now() + 5000, poller: std.sys.Poll.open()? }
+        defer { let _ = (try std.sys.Poll.close(mut d.poller)).is_ok() }
+        std.sys.Poll.register(mut d.poller, 42, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        assert (try wait_for_read(mut d)) is .Err(wire.TransportError { kind: .Timeout, .. })
+        assert std.sys.test_poll_last_timeout(d.poller) == .Some(5000)
+        assert !poll_readable(mut d, std.sys.Clock.now() + 1500)?
+        assert std.sys.test_poll_last_timeout(d.poller) == .Some(1500)
+        assert !poll_readable(mut d, std.sys.Clock.now() + 6500)?
+        assert std.sys.test_poll_last_timeout(d.poller) == .Some(5000)
+        std.sys.test_poll_ready(mut d.poller, 42, std.sys.ReadySet.of(.Readable))?
+        wait_for_read(mut d)?
+        d.until_ns = std.sys.Clock.now()
+        assert (try wait_for_read(mut d)) is .Err(wire.TransportError { kind: .Timeout, .. })
+        assert std.sys.test_poll_waits(d.poller) == 4
+    }
+}
+
+test "read_event_once returns after one control PDU and preserves queued events and subsequent updates" {
+    let packets = std.bytes.Bytes.new()
+    let sync = pdu.new_synchronize_pdu(0x000103EA, 1002).serialize()?
+    packets.push_bytes(wrap_mcs_indication(1003, sync))
+    packets.push_bytes(wrap_mcs_indication(1003, sync))
+    packets.push_bytes(build_fastpath_frame([1, 2, 0, 'x', 'y']))
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.from_rx(packets.view_of())))
+    provide { wire.Transport.Memory(move pipe), std.sys.Clock.Fixed, std.Log.Null } {
+        let c = Client.new(ClientConfig.new("test", "u", "p", 8, 8, 32))
+        defer Client.close(move c)
+        c.channel_id_map.insert("global", 1003)
+        c.events.push(.GraphicsOpened)
+        assert c.has_buffered_data()
+        assert c.read_event_once()? is .Some(.GraphicsOpened)
+        assert c.pdus_read == 0
+        assert c.read_event_once()? is .None
+        assert c.pdus_read == 1
+        assert c.next_event()? == Event.DisplayUpdate([1, 2, 0, 'x', 'y'])
+        assert c.pdus_read == 3
     }
 }
 

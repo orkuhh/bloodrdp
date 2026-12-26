@@ -127,18 +127,13 @@ test "framebuffer applies MS-RDPEGFX CreateSurface, MapSurfaceToOutput, SolidFil
 
 priv fn make_test_app_state() -> AppState {
     AppState {
-        host: "127.0.0.1",
-        port: "3389",
         user: "alice",
-        password: "pw",
-        width_str: "1280",
-        height_str: "720",
+        password: password_field("pw"),
         use_nla: true,
         insecure: false,
         enable_rfx: true,
         enable_compression: true,
         enable_graphics: true,
-        auto_connect: false,
         connecting: false,
         connected: false,
         display_control_ready: false,
@@ -146,7 +141,6 @@ priv fn make_test_app_state() -> AppState {
         desk_h: 720,
         frames_decoded: 0,
         codec_label: "idle",
-        status: "Ready",
         error_msg: "",
         win_w: 1280.0,
         win_h: 762.0,
@@ -164,16 +158,57 @@ test "headless UI connect screen renders cleanly and handles Msg transitions" {
     let kind = scene.step_with(app, mut sh, ui.OutlineText { advance: 8.0 }) { a, mut v => draw_app(a, mut v) }
     assert !(kind is ui.engine.FrameKind.Idle)
     assert sh.core.gpu.error is .None
-    assert scene.rect_of(ui.key("root").child("card").child("connect-btn")) is .Some(_)
+    assert scene.rect_of(ui.key("form").child("root").child("card").child("connect-btn")) is .Some(_)
 
     let cmds = ui.dispatch_prepare(mut scene)
     cmds = on_msg(mut app, .SetHost("rdp.example.com"), move cmds)
     cmds = on_msg(mut app, .ToggleNla, move cmds)
     cmds = on_msg(mut app, .Connect, move cmds)
     ui.dispatch_commit(mut scene, move cmds)
-    assert app.host == "rdp.example.com"
+    assert app.target.host == "rdp.example.com"
     assert !app.use_nla
     assert app.want_connect
+}
+
+test "connection form scrolls to the action in a short window with an error" {
+    let app = make_test_app_state()
+    app.error_msg = "Connection failed"
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(256, 640.0, 480.0)
+    scene.prefer(.Instant)
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(app, mut sh, text, draw_app)
+    let form = ui.key("form")
+    let card = form.child("root").child("card")
+    let .Some(box) = scene.rect_of(card) else { assert false; return }
+    assert box.y >= 0.0 && box.x > 0.0
+    scene.input_with(mut app, .Wheel { x: 320.0, y: 200.0, dy: 1000.0 }, draw_app, on_msg)
+    let _ = scene.step_with(app, mut sh, text, draw_app)
+    assert scene.scroll_of(form) > 0.0
+    let .Some(btn) = scene.rect_of(card.child("connect-btn")) else { assert false; return }
+    assert btn.y >= 0.0 && btn.y + btn.h <= 480.0
+}
+
+test "viewer presents connection changes without a new input event" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(1280.0, 762.0, "viewer test", .Dark, .Headless {})
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(256, 1280.0, 762.0)
+        let app = make_test_app_state()
+        app.connecting = true
+        present_viewer(app, mut scene, mut sh)
+        let card = ui.key("form").child("root").child("card")
+        assert scene.rect_of(card) is .Some(_)
+        app.connecting = false
+        app.connected = true
+        scene.invalidate()
+        present_viewer(app, mut scene, mut sh)
+        assert scene.rect_of(card) is .None
+        assert scene.rect_of(ui.key("desk-root").child("toolbar").child("disc-btn")) is .Some(_)
+        // Stub hosts have no drawable and retain the submit for a later retry.
+        assert sh.has_pending_submit() == !sh.is_open()
+        assert sh.core.gpu.error is .None
+    }
 }
 
 test "headless UI desktop view gates unbound external slot and renders bound GPU texture cleanly" {
@@ -204,6 +239,15 @@ test "headless UI desktop view gates unbound external slot and renders bound GPU
     assert sh_live.core.fb.images[0u64].image == ui.ImageId.external(slot).raw
     let .Some(fence) = sh_live.core.begin_frame() else { assert false; return }
     assert sh_live.core.gpu.complete(fence)
+
+    // Resizing alone must rebuild the image even on a static remote desktop.
+    w_live.prefer(.Instant)
+    w_live.input_with(mut app, .Resize { width: 640.0, height: 480.0 }, draw_app, on_msg)
+    let _ = w_live.step_with(app, mut sh_live, ui.OutlineText { advance: 8.0 }, draw_app)
+    let id = ui.key("desk-root").child("viewport-wrap").child("rdp-fb")
+    let .Some(rect) = w_live.rect_of(id) else { assert false; return }
+    assert rect == ui.Rect { x: 0.0, y: 81.0, w: 640.0, h: 360.0 }
+    assert sh_live.core.gpu.error is .None
 }
 
 @tag("fuzz", "vm")
@@ -293,6 +337,35 @@ priv fn make_raw_bitmap_update(w: u16, h: u16, b: u8, g: u8, r: u8) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move pkt)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn apply_warm_bitmap(mut fb: Framebuffer, pkt: [u8]) -> bool needs { std.Log } {
+    fb.apply_display_update(pkt)
+}
+
+test "bitmap updates reject invisible and short rectangles and reuse storage on subsequent frames" {
+    let fb = Framebuffer.new(8, 8)
+    let packet = make_raw_bitmap_update(2, 2, 1, 2, 3)
+    provide { std.Log.Null } {
+        // The TS_BITMAP_DATA header starts after the three-byte Fast-Path
+        // header, two-byte update type and two-byte rectangle count.
+        let offscreen = packet.clone()
+        offscreen[7] = 8
+        offscreen[11] = 9
+        assert !fb.apply_display_update(offscreen.view_of())
+        let inverted = packet.clone()
+        inverted[9] = 2
+        assert !fb.apply_display_update(inverted.view_of())
+        let short = packet.clone()
+        short[15] = 128
+        assert !fb.apply_display_update(short.view_of())
+        assert fb.tile_tmp.is_empty() && fb.frames_decoded == 0 && !fb.has_pixels
+
+        assert fb.apply_display_update(packet.view_of())
+        assert apply_warm_bitmap(mut fb, packet.view_of())
+        assert fb.frames_decoded == 2 && fb.has_pixels && fb.rgba[0] == 3
+    }
+}
+
 test "parse_cli_args preserves defaults, env vars, all 17 flags, and rejects invalid flags or missing values" {
     provide { std.sys.Env.Empty } {
         let empty: [str] = []
@@ -308,7 +381,7 @@ test "parse_cli_args preserves defaults, env vars, all 17 flags, and rejects inv
         assert def.params.enable_graphics
         assert !def.auto_connect
         assert def.screenshot_path == ""
-        assert def.max_frames == 3
+        assert def.max_frames.is_none()
         assert !def.show_help
 
         let all_flags: [str] = [
@@ -344,7 +417,7 @@ test "parse_cli_args preserves defaults, env vars, all 17 flags, and rejects inv
         assert !cfg.params.enable_graphics
         assert cfg.auto_connect
         assert cfg.screenshot_path == "/tmp/out.ppm"
-        assert cfg.max_frames == 5
+        assert cfg.max_frames == .Some(5)
         assert cfg.show_help
 
         // Invalid flags, positional args, missing values, and bad numeric arguments must fail cleanly.
@@ -392,6 +465,51 @@ test "parse_cli_args preserves defaults, env vars, all 17 flags, and rejects inv
         assert !ecfg.params.enable_rfx
         assert !ecfg.params.enable_compression
         assert !ecfg.params.enable_graphics
+    }
+}
+
+test "viewer validates environment and GUI sizes before connecting or allocating pixels" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("RDP_WIDTH", "18446744073709551615")
+        std.sys.Env.Test.set("RDP_HEIGHT", "bad")
+        std.sys.Env.Test.set("RDP_PORT", "0")
+        assert parse_cli_args([]) is .Err(_)
+        assert parse_cli_args(["--help"]) is .Ok(CliConfig { show_help: true, .. })
+        assert parse_cli_args(["--port", "3389"]) is .Err(_)
+        assert parse_cli_args(["--port", "3389", "--height", "100"]) is .Err(_)
+        let .Ok(cfg) = parse_cli_args(["--width", "8192", "--height", "2", "--port", "65535"]) else {
+            assert false
+            return
+        }
+        assert cfg.params.port == 65535 && cfg.params.width == 8192 && cfg.params.height == 2
+    }
+    provide { std.sys.Env.Test } {
+        assert parse_cli_args(["--host", "  "]) is .Err(_)
+        assert parse_cli_args(["--screenshot", " "]) is .Err(_)
+    }
+    let app = make_test_app_state()
+    let reqs = std.sync.Channel.new<ConnectParams>(1)
+    defer std.sync.Channel.release(move reqs)
+    let screen = Shared.new_mutex(SharedScreen.new(0xFFFFFFFFFFFFFFFF, 1))
+    defer Shared.release_mutex_with(move screen) { move s => SharedScreen.cleanup(move s) }
+    Shared.with_mutex(screen) { s =>
+        assert s.width == wire.MAX_FRAMEBUFFER_WIDTH && s.rgba.is_empty()
+    }
+    provide { std.Log.Null } {
+        app.target.port = "65536"
+        request_connection(mut app, reqs, screen)
+        assert !app.connecting && !app.error_msg.is_empty() && reqs.try_recv() is .Err(.Empty)
+        app.target.port = "3389"
+        app.target.width = "bad"
+        assert make_connect_params(app) is .Err(_)
+        app.target.width = " 1024 "
+        app.target.height = "0"
+        assert make_connect_params(app) is .Err(_)
+        app.target.height = "768"
+        request_connection(mut app, reqs, screen)
+        assert app.connecting && app.error_msg.is_empty()
+        let .Ok(params) = reqs.try_recv() else { assert false; return }
+        assert params.width == 1024 && params.height == 768 && params.port == 3389
     }
 }
 
@@ -521,10 +639,7 @@ test "screenshot event loop tolerates > target*8 control events before target fr
         }
 
         let fb = Framebuffer.new(8, 8)
-        let screen = Shared.new_mutex(SharedScreen.new(8, 8))
-        defer Shared.release_mutex_with(move screen) { move s => SharedScreen.cleanup(move s) }
-
-        let res = pump_screenshot_frames(mut client, mut fb, screen, 3, 128, 10_000_000_000)
+        let res = pump_screenshot_frames(mut client, mut fb, .Some(3), 128, 10_000_000_000) { _ => .Ok(false) }
         assert res.is_ok()
         assert fb.frames_decoded == 3
 
@@ -535,8 +650,191 @@ test "screenshot event loop tolerates > target*8 control events before target fr
             client2.events.push(.DisplayControlReady)
         }
         let fb2 = Framebuffer.new(8, 8)
-        let res2 = pump_screenshot_frames(mut client2, mut fb2, screen, 3, 5, 10_000_000_000)
+        let res2 = pump_screenshot_frames(mut client2, mut fb2, .Some(3), 5, 10_000_000_000) { _ => .Ok(false) }
         assert res2 is .Err(_)
+    }
+}
+
+test "a tiled EGFX screenshot counts drawing progress but waits for EndFrame" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    provide { wire.Transport.Memory(move pipe), std.sys.Clock.Fixed, std.Log.Null } {
+        let client = rdp.Client.new(rdp.ClientConfig.new("test", "u", "", 64, 32, 32).with_graphics(true))
+        defer rdp.Client.close(move client)
+        client.user_id = 1001
+        client.channel_id_map.insert("drdynvc", 1005)
+        client.init_display_control(1005)
+        client.display_control.gfx_channel_id = 5
+        let fb = Framebuffer.new(64, 32)
+        let begin = std.bytes.Bytes.new()
+        push_egfx_create_and_map(mut begin, 1, 64, 32)
+        push_egfx_start_frame(mut begin, 42)
+        client.events.push(.GraphicsData(std.bytes.Bytes.into_vec(move begin)))
+        // A 4K xrdp desktop sends over 2,000 graphics messages for one frame.
+        // Use one pixel per tile to exercise the same sequencing in a small test.
+        for i in 0..2048 {
+            let x = (i % 64).to_u16()
+            let y = (i / 64).to_u16()
+            let tile = std.bytes.Bytes.new()
+            push_egfx_w2s1(mut tile, 1, rdpegfx.CODEC_UNCOMPRESSED, x, y, x + 1, y + 1,
+                [1, y.to_u8(), x.to_u8(), 0])
+            client.events.push(.GraphicsData(std.bytes.Bytes.into_vec(move tile)))
+            if i % 64 == 0 { client.events.push(.DisplayControlReady) }
+        }
+        let end = std.bytes.Bytes.new()
+        push_egfx_end_frame(mut end, 42)
+        client.events.push(.GraphicsData(std.bytes.Bytes.into_vec(move end)))
+        let result = pump_screenshot_frames(mut client, mut fb, .None, 8, 10_000_000_000) { _ => .Ok(false) }
+        assert result.is_ok() && !client.has_buffered_data()
+        assert fb.frames_decoded == 1 && fb.has_pixels && fb.active_frame.is_none()
+        assert fb.rgba[0] == 0 && fb.rgba[8188] == 63 && fb.rgba[8189] == 31
+    }
+}
+
+test "screenshot rejects repeated frame markers without pixels" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    provide { wire.Transport.Memory(move pipe), std.sys.Clock.Fixed, std.Log.Null } {
+        let client = rdp.Client.new(rdp.ClientConfig.new("test", "u", "", 8, 8, 32))
+        defer rdp.Client.close(move client)
+        let fb = Framebuffer.new(8, 8)
+        for i in 1..8 {
+            let b = std.bytes.Bytes.new()
+            push_egfx_start_frame(mut b, i.to_u32())
+            client.events.push(.GraphicsData(std.bytes.Bytes.into_vec(move b)))
+        }
+        let result = pump_screenshot_frames(mut client, mut fb, .None, 4, 10_000_000_000) { _ => .Ok(false) }
+        assert result is .Err(msg) && msg.contains("no display progress")
+        assert client.has_buffered_data() && !fb.has_pixels
+    }
+}
+
+test "screenshot accepts growing Fast-Path fragments without counting them as idle events" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    provide { wire.Transport.Memory(move pipe), std.sys.Clock.Fixed, std.Log.Null } {
+        let client = rdp.Client.new(rdp.ClientConfig.new("test", "u", "", 8, 8, 32))
+        defer rdp.Client.close(move client)
+        let fb = Framebuffer.new(8, 8)
+        let pkt = make_raw_bitmap_update(2, 2, 1, 2, 3)
+        for i in 3..pkt.len() {
+            let frag = if i == 3 { fastpath.FRAGMENT_FIRST }
+                else if i + 1 == pkt.len() { fastpath.FRAGMENT_LAST }
+                else { fastpath.FRAGMENT_NEXT }
+            let bytes: Vec<u8> = [fastpath.UpdateCode.Bitmap.to_u8() | (frag << 4), 1, 0, pkt[i]]
+            client.events.push(.DisplayUpdate(move bytes))
+        }
+        let result = pump_screenshot_frames(mut client, mut fb, .Some(1), 2, 10_000_000_000) { _ => .Ok(false) }
+        assert result.is_ok() && fb.frames_decoded == 1 && fb.rgba[0] == 3
+    }
+}
+
+test "wide legacy desktops request RGB without changing EGFX or ordinary bitmap sessions" {
+    provide { std.sys.Host } {
+        let p = ConnectParams { host: "localhost", user: "test", password: "", width: 5120, height: 2880 }
+        let gfx = build_client_config(p)?
+        assert gfx.color_depth == 32
+        p.enable_graphics = false
+        let wide = build_client_config(p)?
+        assert wide.color_depth == 24
+        p.width = 4096
+        let normal = build_client_config(p)?
+        assert normal.color_depth == 32
+    }
+}
+
+test "viewer accepts a private CA by flag or environment and rejects insecure combinations" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("RDP_CA_FILE", "from-env.pem")
+        let .Ok(env) = parse_cli_args([]) else { assert false; return }
+        assert env.params.ca_file == "from-env.pem" && !env.params.insecure
+        let .Ok(cli) = parse_cli_args(["--ca-file", "from-cli.pem"]) else { assert false; return }
+        assert cli.params.ca_file == "from-cli.pem"
+        assert parse_cli_args(["--ca-file"]) is .Err(_)
+        assert parse_cli_args(["--ca-file", " "]) is .Err(_)
+        assert parse_cli_args(["--insecure"]) is .Err(_)
+        std.sys.Env.Test.set("RDP_INSECURE", "true")
+        assert parse_cli_args(["--ca-file", "custom.pem"]) is .Err(_)
+    }
+}
+
+test "automatic screenshot waits for pixels and drains both static and tiled desktops before polling" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    provide { wire.Transport.Memory(move pipe), std.sys.Clock.Fixed, std.Log.Null } {
+        let client = rdp.Client.new(rdp.ClientConfig.new("localhost", "u", "", 8, 8, 32))
+        defer rdp.Client.close(move client)
+        let now = std.sys.Clock.now()
+        for count in [1u64, 18u64] {
+            let fb = Framebuffer.new(8, 8)
+            for i in 0..count {
+                client.events.push(.DisplayUpdate(make_raw_bitmap_update(2, 2, 1, 2, (i + 1).to_u8())))
+                client.events.push(.DisplayControlReady)
+            }
+            let result = pump_screenshot_frames(mut client, mut fb, .None, 128, now + 10_000_000_000) { end =>
+                assert end == now + CAPTURE_QUIET_NS
+                .Ok(false)
+            }
+            assert result.is_ok()
+            assert !client.has_buffered_data()
+            assert fb.frames_decoded == count && fb.rgba[0] == count.to_u8()
+        }
+    }
+}
+
+test "automatic screenshot refuses an empty desktop after resize and reports poll failures" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    provide { wire.Transport.Memory(move pipe), std.sys.Clock.Fixed, std.Log.Null } {
+        let client = rdp.Client.new(rdp.ClientConfig.new("localhost", "u", "", 8, 8, 32))
+        defer rdp.Client.close(move client)
+        let fb = Framebuffer.new(8, 8)
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        client.events.push(.DisplayUpdate(make_raw_bitmap_update(2, 2, 1, 2, 3)))
+        client.events.push(.Reactivated { width: 20, height: 20 })
+        let resized = pump_screenshot_frames(mut client, mut fb, .None, 32, deadline) { _ => .Ok(false) }
+        assert resized.is_err()
+        assert fb.width == 20 && fb.height == 20
+        client.events.push(.DisplayUpdate(make_raw_bitmap_update(2, 2, 1, 2, 3)))
+        let failed = pump_screenshot_frames(mut client, mut fb, .None, 32, deadline) { _ =>
+            .Err(wire.TransportError.io_failed("mock poll failure"))
+        }
+        assert failed is .Err(msg) && msg.contains("mock poll failure")
+    }
+}
+
+test "interactive frame publication coalesces tiles and flushes the last update on idle" {
+    let screen = Shared.new_mutex(SharedScreen.new(4, 4))
+    defer Shared.release_mutex_with(move screen) { move s => SharedScreen.cleanup(move s) }
+    let fb = Framebuffer.new(4, 4)
+    let publisher = FramePublisher {}
+    let start = 100_000_000u64
+    assert flush_frame_if_due(mut publisher, screen, fb, start) == POLL_TIMEOUT_NS
+    fb.rgba[0] = 1
+    publisher.pending = true
+    assert flush_frame_if_due(mut publisher, screen, fb, start) == POLL_TIMEOUT_NS
+    assert !publisher.pending
+
+    for i in 2u64..87u64 {
+        fb.rgba[0] = i.to_u8()
+        fb.frames_decoded = i
+        publisher.pending = true
+        let timeout = flush_frame_if_due(mut publisher, screen, fb, start + i)
+        assert timeout == VIEWER_REFRESH_NS - i
+    }
+    Shared.with_mutex(screen) { s =>
+        assert s.frame_rev == 1 && s.rgba[0] == 1
+    }
+    assert flush_frame_if_due(mut publisher, screen, fb, start + VIEWER_REFRESH_NS) == POLL_TIMEOUT_NS
+    assert flush_frame_if_due(mut publisher, screen, fb, start + 2 * VIEWER_REFRESH_NS) == POLL_TIMEOUT_NS
+    Shared.with_mutex(screen) { s =>
+        assert s.frame_rev == 2 && s.rgba[0] == 86 && s.frames_decoded == 86
+    }
+}
+
+test "failed external upload clears the slot before trying managed images" {
+    provide { ui.WindowHost, std.Log.Null } {
+        let sh = ui.Window.headless(.Dark)
+        let slot = ui.ExternalSlot.new(1u32)
+        let .Some(s) = slot else { assert false; return }
+        let image = upload_desktop(mut sh, mut slot, ui.ImageId.external(s), b"\x00\x00\x00\xff", 1, 1)
+        assert slot is .None && image.is_none()
+        assert sh.core.gpu.error is .None
     }
 }
 

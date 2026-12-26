@@ -373,15 +373,116 @@ priv layer NoopTransport: wire.Transport {
 priv fn send_all_input_zero_alloc(mut c: Client) needs { wire.Transport } fails { Error } {
     c.send_scancode(0x1E, 0)?
     c.send_unicode(65, false)?
+    c.send_unicode_scalar(0x1F642)?
+    c.send_text("abcć🙂")?
     c.send_mouse(fastpath.PTRFLAGS_MOVE, 10, 20)?
     c.send_extended_mouse(fastpath.PTRXFLAGS_DOWN | fastpath.PTRXFLAGS_BUTTON2, 10, 20)?
     c.send_sync(fastpath.SYNCFLAGS_NUM_LOCK)?
 }
 
-test "fastpath input helpers run with zero heap allocations" {
+test "Fast-Path and Slow-Path input helpers run with zero steady-state heap allocations" {
     provide { NoopTransport } {
         let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
         defer Client.close(move c)
         send_all_input_zero_alloc(mut c)?
+        c.user_id = 1002
+        c.channel_id_map.insert("global", 1003)
+        c.process_demand_active(build_demand_active_wire(0x100, 800, 600, 1600, 1))?
+        assert !c.supports_fastpath_input()
+        send_all_input_zero_alloc(mut c)?
+    }
+}
+
+test "Slow-Path input packs mixed events and reactivation selects both Fast-Path flag variants" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()) } {
+        let c = Client.new(ClientConfig.new("test", "u", "p", 800, 600, 32))
+        defer Client.close(move c)
+        c.user_id = 1002
+        c.channel_id_map.insert("global", 1003)
+        let flags = pdu.INPUT_FLAG_SCANCODES | pdu.INPUT_FLAG_UNICODE | pdu.INPUT_FLAG_MOUSEX
+        c.process_demand_active(build_demand_active_wire(0x103EA, 800, 600, 1600, 1, .Some(flags)))?
+        let _ = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        assert !c.supports_fastpath_input() && c.supports_unicode_input()
+        let compact: [u8] = [3, 0x53, 0x80, 0x41, 1, 0x20, 0, 8, 11, 0, 22, 0, 0x40, 2, 128, 33, 0, 44, 0, 0x66]
+        c.send_input_events(5, compact)?
+        let tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        assert tx.len() == 96
+        assert std.bytes.eq(tx.view_of()[0..14], [3, 0, 0, 96, 2, 0xF0, 0x80, 0x64, 0, 1, 3, 0xEB, 0x70, 82])
+        let (hdr, _) = pdu.ShareDataHeader.deserialize(tx.view_of()[14..96])?
+        assert hdr.pdu_type2 == .Input && hdr.share_id == 0x103EA
+        assert hdr.share_control_header.pdu_source == 1002 && hdr.share_control_header.total_length == 82
+        assert hdr.uncompressed_length == 68
+        assert std.bytes.eq(tx.view_of()[32..96], [
+            5, 0, 0, 0,
+            0, 0, 0, 0, 4, 0, 0, 0x81, 0x53, 0, 0, 0,
+            0, 0, 0, 0, 5, 0, 0, 0, 0x41, 1, 0, 0,
+            0, 0, 0, 0, 1, 128, 0, 8, 11, 0, 22, 0,
+            0, 0, 0, 0, 2, 128, 2, 128, 33, 0, 44, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0,
+        ])
+        for flag in [pdu.INPUT_FLAG_FASTPATH_INPUT, pdu.INPUT_FLAG_FASTPATH_INPUT2] {
+            c.process_demand_active(build_demand_active_wire(0x103EA, 800, 600, 1600, 1, .Some(flags | flag)))?
+            let _ = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+            assert c.supports_fastpath_input()
+            c.send_scancode(0x1E, 0)?
+            let fast = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+            assert fast == [4, 4, 0, 0x1E]
+        }
+        c.process_demand_active(build_demand_active_wire(0x103EA, 800, 600, 1600, 1))?
+        let _ = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        c.send_scancode(0x1D, fastpath.KBDFLAGS_EXTENDED1)?
+        let slow = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        assert slow.len() == 48 && slow[0] == 3 && slow[43] == 2 && slow[44] == 0x1D
+    }
+}
+
+test "malformed Slow-Path batches fail without sending a partial input PDU" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()) } {
+        let c = Client.new(ClientConfig.new("test", "u", "p", 8, 8, 32))
+        defer Client.close(move c)
+        c.user_id = 1002
+        c.channel_id_map.insert("global", 1003)
+        c.process_demand_active(build_demand_active_wire(0x100, 8, 8, 1600, 1))?
+        let _ = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        assert (try c.send_input_events(2, [0x60])) is .Err(.InvalidInput { .. })
+        assert (try c.send_input_events(1, [0x81, 65])) is .Err(.InvalidInput { .. })
+        assert (try c.send_input_events(1, [0x40, 1])) is .Err(.InvalidInput { .. })
+        assert (try c.send_input_events(1, [0xE0])) is .Err(.InvalidInput { .. })
+        assert (try c.send_input_events(1, [0x60, 0x60])) is .Err(.InvalidInput { .. })
+        assert Shared.with_mutex(pipe) { p => p.tx.len() } == 0
+    }
+}
+
+test "text input batches UTF-16 presses without splitting pairs across Fast-Path PDUs" {
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()) } {
+        let c = Client.new(ClientConfig.new("test", "u", "p", 8, 8, 32))
+        defer Client.close(move c)
+        assert !c.supports_unicode_input()
+        c.server_capability_sets = [.Input(pdu.InputCapabilitySet.default_client())]
+        assert c.supports_unicode_input()
+        c.send_text("")?
+        assert (try c.send_unicode_scalar(0xDFFF)) is .Err(.FastPath(.Malformed { .. }))
+        assert Shared.with_mutex(pipe) { p => p.tx.len() } == 0
+        let sample = ""
+        for _ in 0..41 { sample.push("a") }
+        sample.push("🙂Ł")
+        c.send_text(sample)?
+        let tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        // 82 events, extended count and length followed by six compact events.
+        assert tx.len() == 250 + 20
+        assert tx[0] == 0 && tx[1] == 0x80 && tx[2] == 250 && tx[3] == 82
+        for i in 0..41 {
+            let off = 4 + i * 6
+            assert tx[off] == 0x80 && tx[off + 1] == 97 && tx[off + 2] == 0
+            assert tx[off + 3] == 0x81 && tx[off + 4] == 97 && tx[off + 5] == 0
+        }
+        let expected: [u8] = [24, 20, 0x80, 0x3D, 0xD8, 0x80, 0x42, 0xDE, 0x81, 0x3D, 0xD8, 0x81, 0x42, 0xDE, 0x80, 0x41, 1, 0x81, 0x41, 1]
+        for i in 0..expected.len() { assert tx[250 + i] == expected[i] }
     }
 }

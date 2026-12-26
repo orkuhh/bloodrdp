@@ -228,6 +228,19 @@ test "drdynvc caps version negotiation and display control resize queueing" {
 
         // Area above server max_monitor_area_size rejected.
         assert (try c.request_resize(2560, 1440)).is_err()
+        // Odd widths are rounded down on the wire. The normalized request fits exactly.
+        c.request_resize(1921, 1080)?
+        let normalized = Shared.with_mutex(pipe) { mut p => p.take_tx() }
+        assert normalized.len() >= 56
+        let m = rdpedisp.parse_monitor_layout(normalized.view_of()[(normalized.len() - 56)..normalized.len()])?
+        assert m.monitors[0].width == 1920 && m.monitors[0].height == 1080
+        // A tiny request expands to 200x200 and must still fit the negotiated area.
+        c.display_control.caps = .Some(rdpedisp.CapsPdu {
+            max_num_monitors: 1, max_monitor_area_factor_a: 100,
+            max_monitor_area_factor_b: 100, max_monitor_area_size: 10000,
+        })
+        assert (try c.request_resize(1, 1)) is .Err(.DisplayControl { .. })
+        assert Shared.with_mutex(pipe) { p => p.tx.is_empty() }
     }
 }
 

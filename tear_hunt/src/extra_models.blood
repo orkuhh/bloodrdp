@@ -54,13 +54,17 @@ priv fn table_act(mut st: DynvcTableState, op: str) {
     } else if op == "open_2_b" {
         let _ = st.table.open(2, "b")
     } else if op == "first_1" {
-        let _ = try st.table.receive_data(1, true, 0, [4u8, 1, 2])
+        let ok = (try st.table.receive_data(1, true, 0, [4u8, 1, 2])).is_ok()
+        expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
     } else if op == "data_1" {
-        let _ = try st.table.receive_data(1, false, 0, [3u8, 4])
+        let ok = (try st.table.receive_data(1, false, 0, [3u8, 4])).is_ok()
+        expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
     } else if op == "first_2" {
-        let _ = try st.table.receive_data(2, true, 0, [4u8, 5, 6])
+        let ok = (try st.table.receive_data(2, true, 0, [4u8, 5, 6])).is_ok()
+        expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
     } else if op == "data_2" {
-        let _ = try st.table.receive_data(2, false, 0, [7u8, 8])
+        let ok = (try st.table.receive_data(2, false, 0, [7u8, 8])).is_ok()
+        expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
     } else if op == "close_1" {
         let _ = st.table.close(1)
     } else if op == "close_2" {
@@ -503,24 +507,21 @@ priv fn events_act(mut st: EventsStreamState, op: str) {
     let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
     defer Shared.release_mutex(move pipe)
     provide { wire.Transport.Memory(pipe.share()), std.Log.Null } {
-        if op == "push_1" {
-            let b: [u8; 4] = [
-                st.next_push.to_u8(),
-                (st.next_push >> 8).to_u8(),
-                (st.next_push >> 16).to_u8(),
-                (st.next_push >> 24).to_u8(),
-            ]
-            let _ = try c.handle_static_channel_data(1005, svc_pkt(4, rdp.CHANNEL_FLAG_FIRST | rdp.CHANNEL_FLAG_LAST, b).view_of())
-            st.next_push += 1
-        } else if op == "push_20" {
-            for _ in 0..20 {
+        if op == "push_1" || op == "push_20" {
+            let count: u64 = if op == "push_1" { 1 } else { 20 }
+            for _ in 0..count {
                 let b: [u8; 4] = [
                     st.next_push.to_u8(),
                     (st.next_push >> 8).to_u8(),
                     (st.next_push >> 16).to_u8(),
                     (st.next_push >> 24).to_u8(),
                 ]
-                let _ = try c.handle_static_channel_data(1005, svc_pkt(4, rdp.CHANNEL_FLAG_FIRST | rdp.CHANNEL_FLAG_LAST, b).view_of())
+                let pkt = svc_pkt(4, rdp.CHANNEL_FLAG_FIRST | rdp.CHANNEL_FLAG_LAST, b)
+                if !((try c.handle_static_channel_data(1005, pkt.view_of())) is .Ok(true)) {
+                    st.last_fail_name = "events-push-failed"
+                    st.last_fail_msg = "Static channel did not accept event ${st.next_push}"
+                    break
+                }
                 st.next_push += 1
             }
         } else if op == "pop_1" {

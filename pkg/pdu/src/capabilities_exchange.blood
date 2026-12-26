@@ -192,6 +192,7 @@ pub fn CapabilitySet.deserialize(data: [u8]) -> (CapabilitySet, u64) fails { Err
     let set = match CapabilitySetType.from_u16(raw_type) {
         .General => CapabilitySet.General(GeneralCapabilitySet.deserialize(payload)?),
         .Bitmap => CapabilitySet.Bitmap(BitmapCapabilitySet.deserialize(payload)?),
+        .Input => CapabilitySet.Input(InputCapabilitySet.deserialize(payload)?),
         .VirtualChannel => CapabilitySet.VirtualChannel(VirtualChannelCapabilitySet.deserialize(payload)?),
         _ => CapabilitySet.Raw {
             cap_type: raw_type,

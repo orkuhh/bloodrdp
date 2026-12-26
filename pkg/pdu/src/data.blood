@@ -196,27 +196,21 @@ pub fn ShareDataHeader.deserialize(data: [u8]) -> (ShareDataHeader, u64) fails {
     (h, off + 12)
 }
 
-/// Checked helper matching `rdp/refresh_rect.go`'s `buildShareDataHeaderChecked` + `buildShareControlHeaderChecked`.
+/// Builds the header of an uncompressed Data PDU for a known body size.
+pub fn ShareDataHeader.for_payload(share_id: u32, pdu_source: u16, pdu_type2: Type2, size: u64) -> ShareDataHeader fails { Error } {
+    if size > std.u16.MAX.to_u64() - 18 {
+        fail Error.Overflow { msg: "share data PDU too large: $size bytes" }
+    }
+    let hdr = ShareDataHeader.new(share_id, pdu_source, .Data, pdu_type2)
+    hdr.share_control_header.total_length = (18 + size).to_u16()
+    hdr.uncompressed_length = (4 + size).to_u16()
+    hdr
+}
+
+/// Wraps an uncompressed payload with Share Control and Share Data headers.
 pub fn wrap_share_data_pdu(share_id: u32, pdu_source: u16, pdu_type2: Type2, body: [u8]) -> Vec<u8> fails { Error } {
-    let uncompressed = 4 + body.len()
-    let total = 18 + body.len()
-    if uncompressed > std.u16.MAX.to_u64() || total > std.u16.MAX.to_u64() {
-        fail Error.Overflow { msg: "share data PDU too large: ${body.len()} bytes" }
-    }
-    let hdr = ShareDataHeader {
-        share_control_header: ShareControlHeader {
-            total_length: total.to_u16(),
-            pdu_type: .Data,
-            pdu_source,
-        },
-        share_id,
-        stream_id: 0x01,
-        uncompressed_length: uncompressed.to_u16(),
-        pdu_type2,
-        compressed_type: 0,
-        compressed_length: 0,
-    }
-    let out = std.bytes.Bytes.with_capacity(total)
+    let hdr = ShareDataHeader.for_payload(share_id, pdu_source, pdu_type2, body.len())?
+    let out = std.bytes.Bytes.with_capacity(hdr.share_control_header.total_length.to_u64())
     hdr.serialize_into(mut out)
     out.push_bytes(body)
     std.bytes.Bytes.into_vec(move out)

@@ -544,6 +544,13 @@ pub struct SolidFillPdu {
 
 /// Parses an `RDPGFX_SOLIDFILL_PDU` payload.
 pub fn parse_solid_fill(payload: [u8]) -> SolidFillPdu fails { GfxError } {
+    let fill_rects: Vec<Rect> = []
+    let (surface_id, fill_pixel) = parse_solid_fill_into(payload, mut fill_rects)?
+    SolidFillPdu { surface_id, fill_pixel, fill_rects }
+}
+
+/// Replaces the caller's rectangles after validating the complete array.
+pub fn parse_solid_fill_into(payload: [u8], mut fill_rects: Vec<Rect>) -> (u16, Color32) fails { GfxError } {
     if payload.len() < 8 {
         fail .ShortPayload { need: 8, got: payload.len() }
     }
@@ -554,11 +561,12 @@ pub fn parse_solid_fill(payload: [u8]) -> SolidFillPdu fails { GfxError } {
     if count > rem.len() / 8 {
         fail .ExcessiveCount { count, remaining: rem.len() }
     }
-    let fill_rects: Vec<Rect> = Vec.with_capacity(count)
+    fill_rects.clear()
+    fill_rects.reserve(count)
     for i in 0..count {
         fill_rects.push(read_rect(rem, i * 8))
     }
-    SolidFillPdu { surface_id, fill_pixel, fill_rects }
+    (surface_id, fill_pixel)
 }
 
 /// `RDPGFX_SURFACE_TO_SURFACE_PDU` (MS-RDPEGFX 2.2.2.5).
@@ -572,24 +580,33 @@ pub struct SurfaceToSurfacePdu {
 
 /// Parses an `RDPGFX_SURFACE_TO_SURFACE_PDU` payload.
 pub fn parse_surface_to_surface(payload: [u8]) -> SurfaceToSurfacePdu fails { GfxError } {
+    let dest_pts: Vec<Point> = []
+    let (surface_id_src, surface_id_dest, rect_src) = parse_surface_to_surface_into(payload, mut dest_pts)?
+    SurfaceToSurfacePdu { surface_id_src, surface_id_dest, rect_src, dest_pts }
+}
+
+priv fn parse_destinations(rem: [u8], count: u64, mut dest_pts: Vec<Point>) fails { GfxError } {
+    if count > rem.len() / 4 {
+        fail .ExcessiveCount { count, remaining: rem.len() }
+    }
+    dest_pts.clear()
+    dest_pts.reserve(count)
+    for i in 0..count {
+        dest_pts.push(read_point(rem, i * 4))
+    }
+}
+
+/// Returns the source ID, destination ID and source bounds, reusing the destination list.
+pub fn parse_surface_to_surface_into(
+    payload: [u8],
+    mut dest_pts: Vec<Point>,
+) -> (u16, u16, Rect) fails { GfxError } {
     if payload.len() < 14 {
         fail .ShortPayload { need: 14, got: payload.len() }
     }
     let count = std.bytes.load_u16_le(payload, 12).to_u64()
-    let rem = payload[14..payload.len()]
-    if count > rem.len() / 4 {
-        fail .ExcessiveCount { count, remaining: rem.len() }
-    }
-    let dest_pts: Vec<Point> = Vec.with_capacity(count)
-    for i in 0..count {
-        dest_pts.push(read_point(rem, i * 4))
-    }
-    SurfaceToSurfacePdu {
-        surface_id_src: std.bytes.load_u16_le(payload, 0),
-        surface_id_dest: std.bytes.load_u16_le(payload, 2),
-        rect_src: read_rect(payload, 4),
-        dest_pts,
-    }
+    parse_destinations(payload[14..payload.len()], count, mut dest_pts)?
+    (std.bytes.load_u16_le(payload, 0), std.bytes.load_u16_le(payload, 2), read_rect(payload, 4))
 }
 
 /// `RDPGFX_SURFACE_TO_CACHE_PDU` (MS-RDPEGFX 2.2.2.6).
@@ -624,23 +641,19 @@ pub struct CacheToSurfacePdu {
 
 /// Parses an `RDPGFX_CACHE_TO_SURFACE_PDU` payload.
 pub fn parse_cache_to_surface(payload: [u8]) -> CacheToSurfacePdu fails { GfxError } {
+    let dest_pts: Vec<Point> = []
+    let (cache_slot, surface_id) = parse_cache_to_surface_into(payload, mut dest_pts)?
+    CacheToSurfacePdu { cache_slot, surface_id, dest_pts }
+}
+
+/// Returns the cache slot and destination surface ID, reusing the destination list.
+pub fn parse_cache_to_surface_into(payload: [u8], mut dest_pts: Vec<Point>) -> (u16, u16) fails { GfxError } {
     if payload.len() < 6 {
         fail .ShortPayload { need: 6, got: payload.len() }
     }
     let count = std.bytes.load_u16_le(payload, 4).to_u64()
-    let rem = payload[6..payload.len()]
-    if count > rem.len() / 4 {
-        fail .ExcessiveCount { count, remaining: rem.len() }
-    }
-    let dest_pts: Vec<Point> = Vec.with_capacity(count)
-    for i in 0..count {
-        dest_pts.push(read_point(rem, i * 4))
-    }
-    CacheToSurfacePdu {
-        cache_slot: std.bytes.load_u16_le(payload, 0),
-        surface_id: std.bytes.load_u16_le(payload, 2),
-        dest_pts,
-    }
+    parse_destinations(payload[6..payload.len()], count, mut dest_pts)?
+    (std.bytes.load_u16_le(payload, 0), std.bytes.load_u16_le(payload, 2))
 }
 
 /// `RDPGFX_CACHE_ENTRY_METADATA` (MS-RDPEGFX 2.2.2.16.1).

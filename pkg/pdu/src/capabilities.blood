@@ -239,7 +239,9 @@ pub const INPUT_FLAG_MOUSEX: u16 = 0x0004
 pub const INPUT_FLAG_FASTPATH_INPUT: u16 = 0x0008
 pub const INPUT_FLAG_UNICODE: u16 = 0x0010
 pub const INPUT_FLAG_FASTPATH_INPUT2: u16 = 0x0020
-priv const DEFAULT_INPUT_FLAGS: u16 = 0x0035
+pub const INPUT_FLAG_MOUSE_HWHEEL: u16 = 0x0100
+priv const DEFAULT_INPUT_FLAGS: u16 = INPUT_FLAG_SCANCODES | INPUT_FLAG_MOUSEX | INPUT_FLAG_UNICODE
+    | INPUT_FLAG_FASTPATH_INPUT2 | INPUT_FLAG_MOUSE_HWHEEL
 
 /// Input Capability Set (MS-RDPBCGR 2.2.7.1.6).
 /// Larger than 64 bytes so intentionally not `Copy`.
@@ -255,6 +257,21 @@ pub struct InputCapabilitySet {
 
 pub fn InputCapabilitySet.default_client() -> InputCapabilitySet {
     InputCapabilitySet {}
+}
+
+/// Reads the fixed 84-byte TS_INPUT_CAPABILITYSET payload, excluding the common header.
+pub fn InputCapabilitySet.deserialize(data: [u8]) -> InputCapabilitySet fails { Error } {
+    check_remaining(data, 0, 84, "InputCapabilitySet")?
+    let ime: [u8; 64] = [0; 64]
+    let _ = std.slice.copy_bytes(mut ime, data[20..84])
+    InputCapabilitySet {
+        input_flags: std.bytes.load_u16_le(data, 0),
+        keyboard_layout: std.bytes.load_u32_le(data, 4),
+        keyboard_type: std.bytes.load_u32_le(data, 8),
+        keyboard_sub_type: std.bytes.load_u32_le(data, 12),
+        keyboard_function_key: std.bytes.load_u32_le(data, 16),
+        ime_file_name: ime,
+    }
 }
 
 pub fn InputCapabilitySet.serialize_into(s: InputCapabilitySet, mut out: std.bytes.Bytes) {

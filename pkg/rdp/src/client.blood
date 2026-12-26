@@ -97,6 +97,8 @@ pub struct Client {
     pub selected_protocol: pdu.NegotiationProtocol = pdu.NegotiationProtocol.ssl()
     pub server_negotiation_flags: pdu.NegotiationResponseFlag = pdu.NegotiationResponseFlag { bits: 0 }
     pub server_capability_sets: Vec<pdu.CapabilitySet> = []
+    // Keep the low-level Fast-Path API available until the first Demand Active.
+    priv slow_input: bool = false
     pub channels: Vec<str> = []
     pub channel_id_map: Map<str, u16>
     pub skip_channel_join: bool = false

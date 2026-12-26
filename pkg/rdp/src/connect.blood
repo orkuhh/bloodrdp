@@ -223,6 +223,15 @@ priv fn early_graphics_flag(c: Client) -> u16 {
     0
 }
 
+// The Bitmap capability must agree with the requested Core Data color depth.
+// ClientCoreData.new falls back to 16 bpp for an unrecognized value.
+priv fn requested_color_depth(depth: u64) -> u16 {
+    match depth {
+        8 | 15 | 24 | 32 => depth.to_u16()
+        _ => 16
+    }
+}
+
 /// Sends MCS Connect Initial and parses MCS Connect Response.
 /// For NLA/CredSSP, peeks the first byte so a `0x30` DER `TSRequest` credential rejection
 /// is surfaced as `Error.NlaRefused`.
@@ -233,7 +242,7 @@ pub fn Client.basic_settings_exchange(mut c: Client)
         c.selected_protocol.bits,
         c.desktop_width,
         c.desktop_height,
-        c.color_depth.to_i64(),
+        requested_color_depth(c.color_depth).to_i64(),
         c.channels,
     )
     if ud.core is .Some(core) {
@@ -567,6 +576,7 @@ pub fn Client.process_demand_active(mut c: Client, data: [u8])
     c.desktop_width = next_w
     c.desktop_height = next_h
     c.server_capability_sets = demand.capability_sets
+    c.slow_input = !c.supports_fastpath_input()
 
     let confirm = pdu.ConfirmActivePDU.new(c.share_id, c.user_id, c.desktop_width, c.desktop_height)
     let layout = resolve_keyboard_layout(c.config.keyboard_layout)
@@ -575,6 +585,10 @@ pub fn Client.process_demand_active(mut c: Client, data: [u8])
             let next_in_cap = in_cap
             next_in_cap.keyboard_layout = layout
             cs = .Input(next_in_cap)
+        } else if cs is .Bitmap(bitmap) {
+            let next_bitmap = bitmap
+            next_bitmap.preferred_bits_per_pixel = requested_color_depth(c.color_depth)
+            cs = .Bitmap(next_bitmap)
         }
     }
     if c.config.enable_rfx {

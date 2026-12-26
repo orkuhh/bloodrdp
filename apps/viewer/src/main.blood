@@ -12,12 +12,11 @@ priv const TEXT_MAIN: u32 = 0xF2F4F8
 priv const TEXT_MUTED: u32 = 0x8F98A8
 priv const STATUS_GREEN: u32 = 0x2ECC71
 
-@derive(Eq)
 priv enum Msg {
     SetHost(str)
     SetPort(str)
     SetUser(str)
-    SetPassword(str)
+    EditPassword(ui.FieldChange)
     SetWidth(str)
     SetHeight(str)
     ToggleNla
@@ -30,19 +29,23 @@ priv enum Msg {
     CtrlAltDel
 }
 
+priv struct ConnectionFields {
+    priv host: str = "127.0.0.1"
+    priv port: str = "3389"
+    priv width: str = "1280"
+    priv height: str = "720"
+}
+
 priv struct AppState {
-    priv host: str
-    priv port: str
+    priv target: ConnectionFields = ConnectionFields {}
     priv user: str
-    priv password: str
-    priv width_str: str
-    priv height_str: str
+    priv password: PasswordField
     priv use_nla: bool
     priv insecure: bool
+    priv ca_file: str = ""
     priv enable_rfx: bool
     priv enable_compression: bool
     priv enable_graphics: bool
-    priv auto_connect: bool
     priv connecting: bool
     priv connected: bool
     priv display_control_ready: bool
@@ -50,7 +53,6 @@ priv struct AppState {
     priv desk_h: u64
     priv frames_decoded: u64
     priv codec_label: str
-    priv status: str
     priv error_msg: str
     priv win_w: f32
     priv win_h: f32
@@ -61,6 +63,8 @@ priv struct AppState {
     priv last_cursor_x: u16 = 0u16
     priv last_cursor_y: u16 = 0u16
     priv has_cursor: bool = false
+    priv held_buttons: u8 = 0
+    priv release_pending: bool = false
     priv mod_shift: bool = false
     priv mod_ctrl: bool = false
     priv mod_alt: bool = false
@@ -71,15 +75,27 @@ priv struct CliConfig {
     priv params: ConnectParams
     priv auto_connect: bool = false
     priv screenshot_path: str = ""
-    priv max_frames: u64 = 3
+    priv max_frames: Option<u64> = .None
     priv show_help: bool = false
 }
 
-priv fn parse_u64_or(raw: str, fallback: u64) -> u64 {
-    let t = raw.trim()
-    if t.is_empty() { return fallback }
-    let parsed: Option<u64> = try std.num.parse_u64(t)
-    parsed ?? fallback
+priv fn checked_connection(target: ConnectionFields) -> Result<(u64, u64, u64), str> {
+    if target.host.trim().is_empty() { return .Err("Host cannot be empty") }
+    let port = match parse_u64_flag("port", target.port) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if port == 0 || port > 65535 { return .Err("Port must be between 1 and 65535") }
+    let width = match parse_u64_flag("width", target.width) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let height = match parse_u64_flag("height", target.height) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if (try wire.validate_framebuffer_dimensions(width, height)) is .Err(err) { return .Err(err.msg) }
+    .Ok((port, width, height))
 }
 
 priv fn parse_u64_flag(flag: str, raw: str) -> Result<u64, str> {
@@ -104,20 +120,23 @@ priv fn parse_bool_env(opt: Option<str>, fallback: bool) -> bool {
 }
 
 priv fn parse_cli_args(args: [str]) -> Result<CliConfig, str> needs { std.sys.Env } {
-    let host = std.sys.Env.var("RDP_HOST") ?? "127.0.0.1"
-    let port = parse_u64_or(std.sys.Env.var("RDP_PORT") ?? "3389", 3389)
+    let target = ConnectionFields {
+        host: std.sys.Env.var("RDP_HOST") ?? "127.0.0.1",
+        port: std.sys.Env.var("RDP_PORT") ?? "3389",
+        width: std.sys.Env.var("RDP_WIDTH") ?? "1280",
+        height: std.sys.Env.var("RDP_HEIGHT") ?? "720",
+    }
     let user = std.sys.Env.var("RDP_USER") ?? ""
     let password = std.sys.Env.var("RDP_PASSWORD") ?? ""
-    let width = parse_u64_or(std.sys.Env.var("RDP_WIDTH") ?? "1280", 1280)
-    let height = parse_u64_or(std.sys.Env.var("RDP_HEIGHT") ?? "720", 720)
     let use_nla = parse_bool_env(std.sys.Env.var("RDP_NLA"), true)
     let insecure = parse_bool_env(std.sys.Env.var("RDP_INSECURE"), false)
+    let ca_file = std.sys.Env.var("RDP_CA_FILE") ?? ""
     let enable_rfx = parse_bool_env(std.sys.Env.var("RDP_RFX"), true)
     let enable_compression = parse_bool_env(std.sys.Env.var("RDP_COMPRESSION"), true)
     let enable_graphics = parse_bool_env(std.sys.Env.var("RDP_GRAPHICS"), true)
     let auto_connect = false
     let screenshot_path = ""
-    let max_frames: u64 = 3
+    let max_frames: Option<u64> = .None
     let show_help = false
 
     let i: u64 = 0
@@ -128,18 +147,11 @@ priv fn parse_cli_args(args: [str]) -> Result<CliConfig, str> needs { std.sys.En
         } else if a == "--host" {
             if i + 1 >= args.len() { return .Err("missing value for $a") }
             i += 1
-            host = args[i].clone()
+            target.host = args[i].clone()
         } else if a == "--port" {
             if i + 1 >= args.len() { return .Err("missing value for $a") }
             i += 1
-            let p = match parse_u64_flag(a, args[i]) {
-                .Ok(v) => v
-                .Err(e) => return .Err(e)
-            }
-            if p == 0 || p > 65535 {
-                return .Err("invalid port '${args[i]}': must be 1..65535")
-            }
-            port = p
+            target.port = args[i].clone()
         } else if a == "--user" {
             if i + 1 >= args.len() { return .Err("missing value for $a") }
             i += 1
@@ -151,29 +163,20 @@ priv fn parse_cli_args(args: [str]) -> Result<CliConfig, str> needs { std.sys.En
         } else if a == "--width" {
             if i + 1 >= args.len() { return .Err("missing value for $a") }
             i += 1
-            let w = match parse_u64_flag(a, args[i]) {
-                .Ok(v) => v
-                .Err(e) => return .Err(e)
-            }
-            if w == 0 || w > 8192 {
-                return .Err("invalid width '${args[i]}': must be 1..8192")
-            }
-            width = w
+            target.width = args[i].clone()
         } else if a == "--height" {
             if i + 1 >= args.len() { return .Err("missing value for $a") }
             i += 1
-            let h = match parse_u64_flag(a, args[i]) {
-                .Ok(v) => v
-                .Err(e) => return .Err(e)
-            }
-            if h == 0 || h > 8192 {
-                return .Err("invalid height '${args[i]}': must be 1..8192")
-            }
-            height = h
+            target.height = args[i].clone()
         } else if a == "--nla" {
             use_nla = true
         } else if a == "--no-nla" {
             use_nla = false
+        } else if a == "--ca-file" {
+            if i + 1 >= args.len() { return .Err("missing value for $a") }
+            i += 1
+            if args[i].trim().is_empty() { return .Err("empty CA file path") }
+            ca_file = args[i].clone()
         } else if a == "--insecure" {
             insecure = true
         } else if a == "--no-rfx" {
@@ -187,6 +190,7 @@ priv fn parse_cli_args(args: [str]) -> Result<CliConfig, str> needs { std.sys.En
         } else if a == "--screenshot" {
             if i + 1 >= args.len() { return .Err("missing value for $a") }
             i += 1
+            if args[i].trim().is_empty() { return .Err("empty screenshot path") }
             screenshot_path = args[i].clone()
         } else if a == "--max-frames" {
             if i + 1 >= args.len() { return .Err("missing value for $a") }
@@ -198,7 +202,7 @@ priv fn parse_cli_args(args: [str]) -> Result<CliConfig, str> needs { std.sys.En
             if mf == 0 {
                 return .Err("invalid max-frames '${args[i]}': must be >= 1")
             }
-            max_frames = mf
+            max_frames = .Some(mf)
         } else if a.starts_with("-") {
             return .Err("unknown flag '$a'")
         } else {
@@ -207,9 +211,20 @@ priv fn parse_cli_args(args: [str]) -> Result<CliConfig, str> needs { std.sys.En
         i += 1
     }
 
+    if !show_help && !ca_file.is_empty() && insecure {
+        return .Err("a CA file cannot be combined with --insecure or RDP_INSECURE")
+    }
+    // Validate after applying overrides so a flag can fix a malformed environment setting.
+    let (port, width, height) = match checked_connection(target) {
+        .Ok(values) => values
+        .Err(msg) => {
+            if !show_help { return .Err(msg) }
+            (3389u64, 1280u64, 720u64)
+        }
+    }
     .Ok(CliConfig {
         params: ConnectParams {
-            host,
+            host: target.host.trim(),
             port,
             user,
             password,
@@ -217,6 +232,7 @@ priv fn parse_cli_args(args: [str]) -> Result<CliConfig, str> needs { std.sys.En
             height,
             use_nla,
             insecure,
+            ca_file,
             enable_rfx,
             enable_compression,
             enable_graphics,
@@ -239,17 +255,18 @@ priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  --host <host>           RDP host (env: RDP_HOST)")
     std.sys.Stdio.eprintln("  --port <port>           TCP port, default 3389 (env: RDP_PORT)")
     std.sys.Stdio.eprintln("  --user <user>           Username or DOMAIN\\\\user (env: RDP_USER)")
-    std.sys.Stdio.eprintln("  --password <pw>         Password (env: RDP_PASSWORD)")
-    std.sys.Stdio.eprintln("  --width <px>            Desktop width, default 1280")
-    std.sys.Stdio.eprintln("  --height <px>           Desktop height, default 720")
+    std.sys.Stdio.eprintln("  --password <pw>         Password (prefer the GUI or RDP_PASSWORD)")
+    std.sys.Stdio.eprintln("  --width <px>            Desktop width 1..8192, default 1280 (env: RDP_WIDTH)")
+    std.sys.Stdio.eprintln("  --height <px>           Desktop height 1..8192, default 720 (env: RDP_HEIGHT)")
     std.sys.Stdio.eprintln("  --nla / --no-nla        Enable or disable NLA/CredSSP (default: on)")
-    std.sys.Stdio.eprintln("  --insecure              Skip TLS certificate verification (self-signed)")
+    std.sys.Stdio.eprintln("  --ca-file <path>        Verify with a private PEM CA bundle (env: RDP_CA_FILE)")
+    std.sys.Stdio.eprintln("  --insecure              Disable server identity verification (unsafe)")
     std.sys.Stdio.eprintln("  --no-rfx                Disable RemoteFX/NSCodec capability")
     std.sys.Stdio.eprintln("  --no-compression        Disable MPPC bulk compression")
     std.sys.Stdio.eprintln("  --no-graphics           Disable MS-RDPEGFX pipeline")
     std.sys.Stdio.eprintln("  --connect               Auto-connect immediately on launch")
     std.sys.Stdio.eprintln("  --screenshot <out.ppm>  Headless connect, decode frames, save PPM, exit")
-    std.sys.Stdio.eprintln("  --max-frames <n>        Frames to decode before --screenshot (default: 3)")
+    std.sys.Stdio.eprintln("  --max-frames <n>        Capture after N frames (default: wait for a quiet display)")
 }
 
 priv layer StderrLog: std.Log needs { std.sys.Stdio } {
@@ -286,6 +303,15 @@ priv fn draw_field_row(
 
 priv fn draw_connect_view(s: AppState, mut v: ui.View<Msg>) {
     let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BG_DARK, 1.0)) })
+    // Keep every field and the action reachable on short windows, including
+    // when an error message adds another row to the connection form.
+    let height = v.height()
+    v.scroll("form", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        draw_connect_content(s, height, mut v)
+    }
+}
+
+priv fn draw_connect_content(s: AppState, height: f32, mut v: ui.View<Msg>) {
     let card_st = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(BG_CARD, 1.0))
         border: .Some(ui.Color.from_rgb(BORDER_SUBTLE, 1.0))
@@ -324,7 +350,7 @@ priv fn draw_connect_view(s: AppState, mut v: ui.View<Msg>) {
         font: ui.Font.sized(12.5, ui.FACE_REGULAR)
     })
 
-    v.col("root", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: root_st }) { mut v =>
+    v.col("root", ui.Box { w: .Fill, min_h: height, align: .Center, justify: .SpaceAround }) { mut v =>
         v.col("card", ui.Box { w: .Fixed { pt: 460.0 }, gap: 14.0, style: card_st }) { mut v =>
             v.col("hdr", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
                 v.text("brand", "BLOODRDP", title_st)
@@ -337,10 +363,10 @@ priv fn draw_connect_view(s: AppState, mut v: ui.View<Msg>) {
 
             v.row("host-row", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
                 v.col("host-col", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                    draw_field_row(mut v, "host", "Host", s.host, lbl_st, field_st) { move t => Msg.SetHost(move t) }
+                    draw_field_row(mut v, "host", "Host", s.target.host, lbl_st, field_st) { move t => Msg.SetHost(move t) }
                 }
                 v.col("port-col", ui.Box { w: .Fixed { pt: 92.0 }, gap: 4.0 }) { mut v =>
-                    draw_field_row(mut v, "port", "Port", s.port, lbl_st, field_st) { move t => Msg.SetPort(move t) }
+                    draw_field_row(mut v, "port", "Port", s.target.port, lbl_st, field_st) { move t => Msg.SetPort(move t) }
                 }
             }
 
@@ -349,22 +375,29 @@ priv fn draw_connect_view(s: AppState, mut v: ui.View<Msg>) {
                     draw_field_row(mut v, "user", "Username", s.user, lbl_st, field_st) { move t => Msg.SetUser(move t) }
                 }
                 v.col("pass-col", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                    draw_field_row(mut v, "password", "Password", s.password, lbl_st, field_st) { move t => Msg.SetPassword(move t) }
+                    v.text("password-lbl", "Password", lbl_st)
+                    v.text_field("password", "Password", s.password.mask, ui.FieldSpec { style: field_st }) { move change =>
+                        Msg.EditPassword(move change)
+                    }
                 }
             }
 
             v.row("res-row", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
                 v.col("w-col", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                    draw_field_row(mut v, "width", "Width", s.width_str, lbl_st, field_st) { move t => Msg.SetWidth(move t) }
+                    draw_field_row(mut v, "width", "Width", s.target.width, lbl_st, field_st) { move t => Msg.SetWidth(move t) }
                 }
                 v.col("h-col", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                    draw_field_row(mut v, "height", "Height", s.height_str, lbl_st, field_st) { move t => Msg.SetHeight(move t) }
+                    draw_field_row(mut v, "height", "Height", s.target.height, lbl_st, field_st) { move t => Msg.SetHeight(move t) }
                 }
             }
 
             v.col("opts", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
                 ui.kit.switch_compact(mut v, "sw-nla", "NLA / CredSSP", s.use_nla, .ToggleNla, .Dark)
-                ui.kit.switch_compact(mut v, "sw-insec", "Skip TLS certificate validation", s.insecure, .ToggleInsecure, .Dark)
+                if s.ca_file.is_empty() {
+                    ui.kit.switch_compact(mut v, "sw-insec", "Skip TLS certificate validation", s.insecure, .ToggleInsecure, .Dark)
+                } else {
+                    v.text("custom-ca", "TLS verification with a private CA bundle", lbl_st)
+                }
                 ui.kit.switch_compact(mut v, "sw-rfx", "RemoteFX / NSCodec", s.enable_rfx, .ToggleRfx, .Dark)
                 ui.kit.switch_compact(mut v, "sw-comp", "MPPC bulk compression", s.enable_compression, .ToggleCompression, .Dark)
                 ui.kit.switch_compact(mut v, "sw-gfx", "MS-RDPEGFX pipeline", s.enable_graphics, .ToggleGraphics, .Dark)
@@ -375,12 +408,16 @@ priv fn draw_connect_view(s: AppState, mut v: ui.View<Msg>) {
                 kind: .Primary
                 size: .Lg
                 fill: true
-                disabled: s.connecting || s.host.trim().is_empty()
+                disabled: s.connecting || s.target.host.trim().is_empty()
             }
             ui.kit.button(mut v, "connect-btn", btn_label, btn_spec, .Dark, .Connect)
             v.key(.Enter, ui.Mods {}, .Connect)
         }
     }
+}
+
+priv fn desktop_viewport(width: f32, height: f32, desk_w: u64, desk_h: u64) -> ViewportRect {
+    compute_viewport(0.0, TOOLBAR_H, width, height - TOOLBAR_H, desk_w, desk_h)
 }
 
 priv fn draw_desktop_view(s: AppState, mut v: ui.View<Msg>) {
@@ -404,14 +441,18 @@ priv fn draw_desktop_view(s: AppState, mut v: ui.View<Msg>) {
         color: .Some(ui.Color.from_rgb(TEXT_MUTED, 1.0))
     })
 
-    let avail_h = if s.win_h > TOOLBAR_H { s.win_h - TOOLBAR_H } else { 1.0 }
-    let vp = compute_viewport(0.0, TOOLBAR_H, s.win_w, avail_h, s.desk_w, s.desk_h)
+    // Reading the scene's viewport schedules a rebuild on resize. A plain
+    // relayout would keep the previous image size and cover the toolbar.
+    let width = v.width()
+    let height = v.height()
+    let vp = desktop_viewport(width, height, s.desk_w, s.desk_h)
+    let unit = if s.frames_decoded == 1 { "frame" } else { "frames" }
 
     v.col("desk-root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         v.row("toolbar", ui.Box { w: .Fill, h: .Fixed { pt: TOOLBAR_H }, gap: 10.0, align: .Center, style: bar_st }) { mut v =>
             v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
-            v.text("target", "${s.host}:${s.port}", host_st)
-            v.text("meta", "${s.desk_w}x${s.desk_h}  ·  ${s.codec_label}  ·  ${s.frames_decoded} frames", meta_st)
+            v.text("target", "${s.target.host}:${s.target.port}", host_st)
+            v.text("meta", "${s.desk_w}x${s.desk_h}  ·  ${s.codec_label}  ·  ${s.frames_decoded} ${unit}", meta_st)
             v.row("spacer", ui.Box { w: .Fill }) { mut _v => () }
             ui.kit.button(mut v, "cad-btn", "Ctrl+Alt+Del", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .CtrlAltDel)
             ui.kit.button(mut v, "disc-btn", "Disconnect", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, .Disconnect)
@@ -419,6 +460,8 @@ priv fn draw_desktop_view(s: AppState, mut v: ui.View<Msg>) {
         v.col("viewport-wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             if vp.w > 0.0 && vp.h > 0.0 && !s.fb_image.is_none() {
                 v.image("rdp-fb", ui.Size { w: vp.w, h: vp.h }, s.fb_image)
+            } else if !s.error_msg.is_empty() {
+                v.text("display-error", s.error_msg, meta_st)
             } else {
                 v.text("wait", "Waiting for remote desktop frame...", meta_st)
             }
@@ -436,19 +479,19 @@ priv fn draw_app(s: AppState, mut v: ui.View<Msg>) {
 
 priv fn on_msg(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match move msg {
-        .SetHost(t) => s.host = move t
-        .SetPort(t) => s.port = move t
+        .SetHost(t) => s.target.host = move t
+        .SetPort(t) => s.target.port = move t
         .SetUser(t) => s.user = move t
-        .SetPassword(t) => s.password = move t
-        .SetWidth(t) => s.width_str = move t
-        .SetHeight(t) => s.height_str = move t
+        .EditPassword(change) => edit_password(mut s.password, move change)
+        .SetWidth(t) => s.target.width = move t
+        .SetHeight(t) => s.target.height = move t
         .ToggleNla => s.use_nla = !s.use_nla
         .ToggleInsecure => s.insecure = !s.insecure
         .ToggleRfx => s.enable_rfx = !s.enable_rfx
         .ToggleCompression => s.enable_compression = !s.enable_compression
         .ToggleGraphics => s.enable_graphics = !s.enable_graphics
         .Connect => {
-            if !s.connecting && !s.connected && !s.host.trim().is_empty() {
+            if !s.connecting && !s.connected && !s.target.host.trim().is_empty() {
                 s.error_msg = ""
                 s.want_connect = true
             }
@@ -495,10 +538,10 @@ priv fn route_ui_event(
 
 priv fn queue_input_cmd(
     cmd_ch: std.sync.Channel<InputCmd>,
-    cmd: InputCmd,
+    move cmd: InputCmd,
     mut need_wake: bool,
 ) -> bool needs { std.Log } {
-    match cmd_ch.try_send(cmd) {
+    match cmd_ch.try_send(move cmd) {
         .Ok(_) => {
             need_wake = true
             true
@@ -527,47 +570,99 @@ priv fn resolve_scroll_coords(app: AppState) -> (u16, u16) {
     (rx.to_u16(), ry.to_u16())
 }
 
+priv fn reset_local_input(mut app: AppState) {
+    app.has_cursor = false
+    app.held_buttons = 0
+    app.release_pending = false
+    app.mod_shift = false
+    app.mod_ctrl = false
+    app.mod_alt = false
+    app.mod_win = false
+}
+
+// If the queue is saturated, retry the reset before forwarding more presses.
+priv fn flush_input_reset(mut app: AppState, cmds: std.sync.Channel<InputCmd>, mut wake: bool) -> bool {
+    if !app.release_pending { return true }
+    wake = true
+    if cmds.try_send(.ReleaseAll).is_err() { return false }
+    reset_local_input(mut app)
+    true
+}
+
+priv fn queue_modifiers(bits: u32, mut app: AppState, cmds: std.sync.Channel<InputCmd>, mut wake: bool) -> bool needs { std.Log } {
+    let m = ui.engine.mac_mods(bits)
+    // Blood maps the primary shortcut modifier to Cmd on every desktop host.
+    let ctrl = if std.os.macos() { m.ctrl } else { m.cmd }
+    let win = if std.os.macos() { m.cmd } else { m.ctrl }
+    if m.shift == app.mod_shift && ctrl == app.mod_ctrl && m.opt == app.mod_alt && win == app.mod_win {
+        return true
+    }
+    if !queue_input_cmd(cmds, .ModSync { shift: m.shift, ctrl, alt: m.opt, win }, mut wake) {
+        app.release_pending = true
+        return false
+    }
+    app.mod_shift = m.shift
+    app.mod_ctrl = ctrl
+    app.mod_alt = m.opt
+    app.mod_win = win
+    true
+}
+
 priv fn handle_desktop_event(
     ev: ui.engine.HostEvent,
     mut app: AppState,
     cmd_ch: std.sync.Channel<InputCmd>,
     mut need_wake: bool,
 ) -> bool needs { std.Log } {
-    let avail_h = if app.win_h > TOOLBAR_H { app.win_h - TOOLBAR_H } else { 1.0 }
-    let vp = compute_viewport(0.0, TOOLBAR_H, app.win_w, avail_h, app.desk_w, app.desk_h)
-
-    if ev.kind == ui.engine.EV_MOVE {
-        let px = ev.a.to_f32() / 16.0
-        let py = ev.b.to_f32() / 16.0
-        if py < TOOLBAR_H { return false }
-        if map_pointer_to_desktop(px, py, vp, app.desk_w, app.desk_h) is .Some((rx, ry)) {
-            app.last_cursor_x = rx
-            app.last_cursor_y = ry
-            app.has_cursor = true
-            let _ = queue_input_cmd(cmd_ch, .MouseMove { x: rx, y: ry }, mut need_wake)
-            return true
-        }
+    if ev.kind == ui.engine.EV_BLUR {
+        app.release_pending = true
+        let _ = flush_input_reset(mut app, cmd_ch, mut need_wake)
+        // The local UI must also cancel any active gestures.
         return false
     }
+    if !flush_input_reset(mut app, cmd_ch, mut need_wake) {
+        return ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_KEY_UP || ev.kind == ui.engine.EV_TEXT
+            || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP || ev.kind == ui.engine.EV_MODS
+    }
 
-    if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+    if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+        let vp = desktop_viewport(app.win_w, app.win_h, app.desk_w, app.desk_h)
         let px = ev.a.to_f32() / 16.0
         let py = ev.b.to_f32() / 16.0
-        if py < TOOLBAR_H { return false }
-        if map_pointer_to_desktop(px, py, vp, app.desk_w, app.desk_h) is .Some((rx, ry)) {
-            app.last_cursor_x = rx
-            app.last_cursor_y = ry
-            app.has_cursor = true
-            let btn: u8 = match ui.engine.button_from_mods(ev.mods) {
-                .Right => 1u8
-                .Middle => 2u8
-                _ => 0u8
-            }
-            let down = ev.kind == ui.engine.EV_DOWN
-            let _ = queue_input_cmd(cmd_ch, .MouseButton { x: rx, y: ry, button: btn, down }, mut need_wake)
-            return true
+        let button: u8 = match ui.engine.button_from_mods(ev.mods) {
+            .Right => 1u8
+            .Middle => 2u8
+            _ => 0u8
         }
-        return false
+        let bit = 1u8 << button
+        if ev.kind == ui.engine.EV_UP && (app.held_buttons & bit) == 0 { return false }
+        let captured = app.held_buttons != 0 && ev.kind != ui.engine.EV_DOWN
+        if captured {
+            px = std.num.clamp(px, vp.x, vp.x + vp.w)
+            py = std.num.clamp(py, vp.y, vp.y + vp.h)
+        }
+        let (rx, ry) = match map_pointer_to_desktop(px, py, vp, app.desk_w, app.desk_h) {
+            .Some(pos) => pos
+            .None => {
+                if !captured { return false }
+                resolve_scroll_coords(app)
+            }
+        }
+        app.last_cursor_x = rx
+        app.last_cursor_y = ry
+        app.has_cursor = true
+        if ev.kind == ui.engine.EV_MOVE {
+            let _ = queue_input_cmd(cmd_ch, .MouseMove { x: rx, y: ry }, mut need_wake)
+        } else {
+            let down = ev.kind == ui.engine.EV_DOWN
+            if !queue_modifiers(ev.mods, mut app, cmd_ch, mut need_wake) { return true }
+            if queue_input_cmd(cmd_ch, .MouseButton { x: rx, y: ry, button, down }, mut need_wake) {
+                app.held_buttons = if down { app.held_buttons | bit } else { app.held_buttons & ~bit }
+            } else if !down {
+                app.release_pending = true
+            }
+        }
+        return true
     }
 
     if ev.kind == ui.engine.EV_SCROLL {
@@ -586,79 +681,146 @@ priv fn handle_desktop_event(
     }
 
     if ev.kind == ui.engine.EV_MODS {
-        let m = ui.engine.mac_mods(ev.mods)
-        if m.shift != app.mod_shift || m.ctrl != app.mod_ctrl || m.opt != app.mod_alt || m.cmd != app.mod_win {
-            if queue_input_cmd(cmd_ch, .ModSync { shift: m.shift, ctrl: m.ctrl, alt: m.opt, win: m.cmd }, mut need_wake) {
-                app.mod_shift = m.shift
-                app.mod_ctrl = m.ctrl
-                app.mod_alt = m.opt
-                app.mod_win = m.cmd
-            }
-        }
+        let _ = queue_modifiers(ev.mods, mut app, cmd_ch, mut need_wake)
         return true
     }
 
     if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_KEY_UP {
-        let m = ui.engine.mac_mods(ev.mods)
+        if ev.a <= 0 { return true }
         let key = ui.engine.mac_key(ev.a)
         let down = ev.kind == ui.engine.EV_KEY
-        // Allow Cmd+Q to close the native app cleanly.
-        if m.cmd && (key is .Char { ch: 113u32 } || key is .Char { ch: 81u32 }) {
+        if std.os.macos() && ui.engine.mac_mods(ev.mods).cmd && (ev.a == 113 || ev.a == 81) {
             return false
         }
-        if m.shift != app.mod_shift || m.ctrl != app.mod_ctrl || m.opt != app.mod_alt || m.cmd != app.mod_win {
-            if queue_input_cmd(cmd_ch, .ModSync { shift: m.shift, ctrl: m.ctrl, alt: m.opt, win: m.cmd }, mut need_wake) {
-                app.mod_shift = m.shift
-                app.mod_ctrl = m.ctrl
-                app.mod_alt = m.opt
-                app.mod_win = m.cmd
+        if !queue_modifiers(ev.mods, mut app, cmd_ch, mut need_wake) { return true }
+        if map_key_to_scancode(key) is .Some(sc) {
+            if !queue_input_cmd(cmd_ch, .Key { scancode: sc.code, extended: sc.extended, down }, mut need_wake) && !down {
+                app.release_pending = true
             }
-        }
-        match map_key_to_scancode(key) {
-            .Some(sc) => {
-                let _ = queue_input_cmd(cmd_ch, .Key { scancode: sc.code, extended: sc.extended, down }, mut need_wake)
-            }
-            .None => {
-                if key is .Char { ch } && ch > 0u32 && ch <= 0xFFFFu32 {
-                    let _ = queue_input_cmd(cmd_ch, .Unicode { code_point: ch.to_u16(), down }, mut need_wake)
-                }
-            }
+        } else if down && key is .Char { ch } && valid_text_scalar(ch) {
+            let _ = queue_input_cmd(cmd_ch, .Text { scalar: ch }, mut need_wake)
         }
         return true
     }
 
     if ev.kind == ui.engine.EV_TEXT {
-        let scalar = if ev.b > 0 { ev.b.to_u32() } else { 0u32 }
-        // Only send non-ASCII via EV_TEXT; ASCII was already sent via EV_KEY scancodes.
-        if scalar >= 128u32 && scalar <= 0xFFFFu32 {
-            let cp = scalar.to_u16()
-            let _ = queue_input_cmd(cmd_ch, .Unicode { code_point: cp, down: true }, mut need_wake)
-            let _ = queue_input_cmd(cmd_ch, .Unicode { code_point: cp, down: false }, mut need_wake)
+        // Plain printable keys arrive here without a matching EV_KEY on native hosts.
+        if ev.b > 0 && valid_text_scalar(ev.b.to_u32()) && queue_modifiers(ev.mods, mut app, cmd_ch, mut need_wake) {
+            let _ = queue_input_cmd(cmd_ch, .Text { scalar: ev.b.to_u32() }, mut need_wake)
         }
         return true
     }
-
     false
 }
 
-priv fn make_connect_params(s: AppState) -> ConnectParams {
-    ConnectParams {
-        host: s.host.trim(),
-        port: parse_u64_or(s.port, 3389),
+priv fn valid_text_scalar(scalar: u32) -> bool {
+    scalar >= 32 && scalar != 127 && scalar <= 0x10FFFF && (scalar < 0xD800 || scalar > 0xDFFF)
+}
+
+priv fn make_connect_params(s: AppState) -> Result<ConnectParams, str> {
+    let (port, width, height) = match checked_connection(s.target) {
+        .Ok(values) => values
+        .Err(msg) => return .Err(msg)
+    }
+    .Ok(ConnectParams {
+        host: s.target.host.trim(),
+        port,
         user: s.user.clone(),
-        password: s.password.clone(),
-        width: parse_u64_or(s.width_str, 1280),
-        height: parse_u64_or(s.height_str, 720),
+        password: s.password.value.clone(),
+        width,
+        height,
         use_nla: s.use_nla,
         insecure: s.insecure,
+        ca_file: s.ca_file.clone(),
         enable_rfx: s.enable_rfx,
         enable_compression: s.enable_compression,
         enable_graphics: s.enable_graphics,
+    })
+}
+
+priv fn request_connection(mut app: AppState, req_ch: std.sync.Channel<ConnectParams>, screen: Shared<Mutex<SharedScreen>>) needs { std.Log } {
+    let params = match make_connect_params(app) {
+        .Ok(p) => move p
+        .Err(msg) => {
+            app.error_msg = move msg
+            return
+        }
+    }
+    reset_local_input(mut app)
+    // Set this before publishing the request. A quick failure from the worker
+    // must not be overwritten by a later "Connecting" update from the UI.
+    Shared.with_mutex(screen) { mut s =>
+        s.error = .None
+        s.status = "Connecting..."
+        s.connected = false
+        s.finished = false
+        s.display_control_ready = false
+        s.rtt_ms = 0
+        s.frames_decoded = 0
+        s.codec_label = "idle"
+    }
+    match req_ch.try_send(move params) {
+        .Ok(_) => {
+            app.connecting = true
+            app.connected = false
+            app.error_msg = ""
+            app.frames_decoded = 0
+            app.codec_label = "idle"
+        }
+        .Err(.Full { .. }) => {
+            std.Log.warn("connect request channel full")
+            app.error_msg = "Connection request queue is busy. Please try again."
+            Shared.with_mutex(screen) { mut s =>
+                s.status = "Ready"
+                s.error = .Some(app.error_msg.clone())
+            }
+        }
+        .Err(.Closed { .. }) => {
+            std.Log.error("connect request channel closed")
+            app.error_msg = "Background RDP worker stopped"
+            Shared.with_mutex(screen) { mut s =>
+                s.status = "Error"
+                s.error = .Some(app.error_msg.clone())
+            }
+        }
     }
 }
 
+priv fn upload_desktop(
+    mut sh: ui.Window,
+    mut slot_opt: Option<ui.ExternalSlot>,
+    previous: ui.ImageId,
+    pixels: [u8],
+    width: u64,
+    height: u64,
+) -> ui.ImageId needs { ui.WindowHost, std.Log } {
+    if slot_opt is .Some(slot) {
+        if sh.upload_external(slot, pixels, width, height, .Rgba8) {
+            return ui.ImageId.external(slot)
+        }
+        // A host can advertise external textures but reject this size or
+        // format. Fall back immediately, even for an otherwise idle desktop.
+        std.Log.warn("External texture upload failed for ${width}x${height}, using a managed image")
+        sh.clear_external(slot)
+        slot_opt = .None
+        return sh.upload_image(pixels, width, height)
+    }
+    let image = sh.replace_image(previous, pixels, width, height)
+    if image.is_none() { sh.release_image(previous) }
+    image
+}
+
+// The manual host loop owns both halves of a frame. step_host_with encodes
+// the scene, then present submits it even when no native input event arrives.
+priv fn present_viewer(app: AppState, mut scene: ui.Scene<Msg>, mut sh: ui.Window)
+    needs { ui.WindowHost } {
+    let kind = scene.step_host_with(app, mut sh) { a, mut v => draw_app(a, mut v) }
+    let active = scene.wants_frame()
+    let _ = sh.present(mut scene, kind, active)
+}
+
 priv fn run_gui(move cli: CliConfig) -> u8
-    needs { ui.WindowHost, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, std.tasks.Tasks, std.Log } {
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, std.tasks.Tasks, std.Log } {
     let init_w: f32 = 1280.0
     let init_h: f32 = 762.0
     let sh = ui.Window.open(
@@ -686,18 +848,20 @@ priv fn run_gui(move cli: CliConfig) -> u8
     }
 
     let app = AppState {
-        host: cli.params.host,
-        port: "${cli.params.port}",
+        target: ConnectionFields {
+            host: cli.params.host,
+            port: "${cli.params.port}",
+            width: "${cli.params.width}",
+            height: "${cli.params.height}",
+        },
         user: cli.params.user,
-        password: cli.params.password,
-        width_str: "${cli.params.width}",
-        height_str: "${cli.params.height}",
+        password: password_field(cli.params.password),
         use_nla: cli.params.use_nla,
         insecure: cli.params.insecure,
+        ca_file: cli.params.ca_file,
         enable_rfx: cli.params.enable_rfx,
         enable_compression: cli.params.enable_compression,
         enable_graphics: cli.params.enable_graphics,
-        auto_connect: cli.auto_connect,
         connecting: false,
         connected: false,
         display_control_ready: false,
@@ -705,7 +869,6 @@ priv fn run_gui(move cli: CliConfig) -> u8
         desk_h: cli.params.height,
         frames_decoded: 0,
         codec_label: "idle",
-        status: "Ready",
         error_msg: "",
         win_w: init_w,
         win_h: init_h,
@@ -722,7 +885,7 @@ priv fn run_gui(move cli: CliConfig) -> u8
     let pending_resize_w: u64 = 0
     let pending_resize_h: u64 = 0
 
-    let _ = scene.step_host_with(app, mut sh) { a, mut v => draw_app(a, mut v) }
+    present_viewer(app, mut scene, mut sh)
 
     let screen = Shared.new_mutex(SharedScreen.new(app.desk_w, app.desk_h))
     let req_ch = std.sync.Channel.new<ConnectParams>(4)
@@ -743,57 +906,20 @@ priv fn run_gui(move cli: CliConfig) -> u8
         while alive && sh.is_open() {
             let need_wake_pre = false
 
-            // Start a new background RDP session when requested.
+            let need_redraw = false
             if app.want_connect {
                 app.want_connect = false
                 if !app.connecting && !app.connected {
-                    let params = make_connect_params(app)
-                    app.has_cursor = false
-                    app.mod_shift = false
-                    app.mod_ctrl = false
-                    app.mod_alt = false
-                    app.mod_win = false
-                    match req_ch.try_send(move params) {
-                        .Ok(_) => {
-                            Shared.with_mutex(screen) { mut s =>
-                                s.error = .None
-                                s.status = "Connecting..."
-                                s.connected = false
-                                s.finished = false
-                                s.display_control_ready = false
-                                s.frames_decoded = 0
-                                s.codec_label = "idle"
-                            }
-                            app.connecting = true
-                            app.connected = false
-                            app.error_msg = ""
-                            app.status = "Connecting..."
-                        }
-                        .Err(.Full { .. }) => {
-                            std.Log.warn("connect request channel full")
-                            app.error_msg = "Connection request queue is busy; try again"
-                            Shared.with_mutex(screen) { mut s =>
-                                s.status = "Ready"
-                                s.error = .Some(app.error_msg.clone())
-                            }
-                        }
-                        .Err(.Closed { .. }) => {
-                            std.Log.error("connect request channel closed")
-                            app.error_msg = "Background RDP worker stopped"
-                            Shared.with_mutex(screen) { mut s =>
-                                s.status = "Error"
-                                s.error = .Some(app.error_msg.clone())
-                            }
-                        }
-                    }
-                    scene.invalidate()
+                    request_connection(mut app, req_ch, screen)
+                    pending_resize_at = 0
+                    need_redraw = true
                 }
             }
-
-            // Handle Disconnect button.
-            if app.want_disconnect {
-                app.want_disconnect = false
-                let _ = queue_input_cmd(cmd_ch, .Disconnect, mut need_wake_pre)
+            if app.connected {
+                let _ = flush_input_reset(mut app, cmd_ch, mut need_wake_pre)
+            }
+            if app.want_disconnect && app.connected {
+                app.want_disconnect = !queue_input_cmd(cmd_ch, .Disconnect, mut need_wake_pre)
             }
 
             // Handle Ctrl+Alt+Del button.
@@ -808,27 +934,21 @@ priv fn run_gui(move cli: CliConfig) -> u8
             }
 
             // Sync framebuffer pixels & status from the background worker in O(1) via buffer swap.
-            let need_redraw = false
             let (conn, fin, dcr, rev, fdec, dw, dh, codec_lbl, err_opt) = Shared.with_mutex(screen) { mut s =>
                 let swapped = false
-                if s.frame_rev != last_rev && s.rgba.len() > 0 {
+                if s.connected && !s.finished && s.frame_rev != last_rev && s.rgba.len() > 0 {
                     upload_buf = std.mem.replace(mut s.rgba, move upload_buf)
                     swapped = true
                 }
                 let rev_out = if swapped { s.frame_rev } else { last_rev }
-                (s.connected, s.finished, s.display_control_ready, rev_out, s.frames_decoded, s.width, s.height, s.codec_label.clone(), s.error.clone())
+                let error = std.mem.replace(mut s.error, .None)
+                let codec = if swapped { s.codec_label.clone() } else { "" }
+                (s.connected, s.finished, s.display_control_ready, rev_out, s.frames_decoded, s.width, s.height, move codec, move error)
             }
             if rev != last_rev && dw > 0 && dh > 0 && upload_buf.len() >= dw * dh * 4 {
                 let px = upload_buf.view_of()[0..(dw * dh * 4)]
-                if slot_opt is .Some(slot) {
-                    if sh.upload_external(slot, px, dw, dh, .Rgba8) {
-                        app.fb_image = ui.ImageId.external(slot)
-                    } else {
-                        std.Log.warn("upload_external failed for ${dw}x${dh} frame")
-                    }
-                } else {
-                    app.fb_image = sh.replace_image(app.fb_image, px, dw, dh)
-                }
+                app.fb_image = upload_desktop(mut sh, mut slot_opt, app.fb_image, px, dw, dh)
+                app.error_msg = if app.fb_image.is_none() { "Cannot display the ${dw}x${dh} desktop" } else { "" }
                 last_rev = rev
                 app.desk_w = dw
                 app.desk_h = dh
@@ -836,11 +956,15 @@ priv fn run_gui(move cli: CliConfig) -> u8
                 app.codec_label = codec_lbl
                 need_redraw = true
             }
-            if app.connected != conn || app.display_control_ready != dcr {
+            if !fin && (app.connected != conn || app.display_control_ready != dcr) {
+                if conn {
+                    app.desk_w = dw
+                    app.desk_h = dh
+                }
                 app.connected = conn
                 app.connecting = !conn && !fin && app.connecting
                 app.display_control_ready = dcr
-                let title = if conn { "BloodRDP — ${app.host}:${app.port}" } else { "BloodRDP" }
+                let title = if conn { "BloodRDP — ${app.target.host}:${app.target.port}" } else { "BloodRDP" }
                 let _ = sh.set_title(title)
                 need_redraw = true
             }
@@ -852,11 +976,10 @@ priv fn run_gui(move cli: CliConfig) -> u8
                 app.connecting = false
                 app.connected = false
                 app.display_control_ready = false
-                app.has_cursor = false
-                app.mod_shift = false
-                app.mod_ctrl = false
-                app.mod_alt = false
-                app.mod_win = false
+                app.want_disconnect = false
+                app.want_cad = false
+                reset_local_input(mut app)
+                pending_resize_at = 0
                 if app.fb_image.is_external() {
                     if slot_opt is .Some(slot) {
                         sh.clear_external(slot)
@@ -873,8 +996,11 @@ priv fn run_gui(move cli: CliConfig) -> u8
             if pending_resize_at != 0 && app.connected && app.display_control_ready {
                 let now = std.sys.Clock.now()
                 if now >= pending_resize_at {
-                    pending_resize_at = 0
-                    let _ = queue_input_cmd(cmd_ch, .Resize { width: pending_resize_w, height: pending_resize_h }, mut need_wake_pre)
+                    if queue_input_cmd(cmd_ch, .Resize { width: pending_resize_w, height: pending_resize_h }, mut need_wake_pre) {
+                        pending_resize_at = 0
+                    } else {
+                        pending_resize_at = now + RESIZE_DEBOUNCE_NS
+                    }
                 }
             }
 
@@ -884,11 +1010,11 @@ priv fn run_gui(move cli: CliConfig) -> u8
 
             if need_redraw {
                 scene.invalidate()
-                let _ = scene.step_host_with(app, mut sh) { a, mut v => draw_app(a, mut v) }
+                present_viewer(app, mut scene, mut sh)
             }
 
-            // Poll native macOS events (16ms budget for 60 FPS frame sync).
-            let n = sh.poll_window(16u64, mut ev_buf, mut scene, text)
+            // Poll the native desktop host (16 ms budget for 60 FPS frame sync).
+            let n = sh.poll_window(VIEWER_REFRESH_MS, mut ev_buf, mut scene, text)
             let need_wake_ev = false
             for i in 0..n {
                 let ev = ev_buf[i]
@@ -899,7 +1025,7 @@ priv fn run_gui(move cli: CliConfig) -> u8
                 if ev.kind == ui.engine.EV_RESIZE {
                     app.win_w = ev.a.to_f32() / 16.0
                     app.win_h = ev.b.to_f32() / 16.0
-                    if app.connected && app.display_control_ready && app.win_w >= 200.0 && app.win_h > TOOLBAR_H + 200.0 {
+                    if app.connected && app.win_w >= 200.0 && app.win_h >= TOOLBAR_H + 200.0 {
                         let rw = (app.win_w.to_u64() / 2) * 2
                         let rh = ((app.win_h - TOOLBAR_H).to_u64() / 2) * 2
                         if rw >= 200 && rh >= 200 {
@@ -914,6 +1040,15 @@ priv fn run_gui(move cli: CliConfig) -> u8
                     }
                     continue
                 }
+                if app.connected && ev.kind == ui.engine.EV_COMMIT {
+                    // Drain the host's UTF-8 FIFO exactly once, including composed multi-scalar text.
+                    let input = sh.event_input(ev, 0.0, 0.0)
+                    if move input is .Some(.Commit { text: committed, .. })
+                        && !committed.is_empty() && flush_input_reset(mut app, cmd_ch, mut need_wake_ev) {
+                        let _ = queue_input_cmd(cmd_ch, .Commit(move committed), mut need_wake_ev)
+                    }
+                    continue
+                }
                 if app.connected && handle_desktop_event(ev, mut app, cmd_ch, mut need_wake_ev) {
                     continue
                 }
@@ -925,8 +1060,8 @@ priv fn run_gui(move cli: CliConfig) -> u8
             if need_wake_ev {
                 wake_worker(screen)
             }
-            if alive && scene.wants_frame() {
-                let _ = scene.step_host_with(app, mut sh) { a, mut v => draw_app(a, mut v) }
+            if alive && (scene.wants_frame() || sh.has_pending_submit()) {
+                present_viewer(app, mut scene, mut sh)
             }
         }
 
@@ -960,7 +1095,7 @@ pub fn main() -> u8 {
             return 0u8
         }
         if !cli.screenshot_path.is_empty() {
-            return run_headless_screenshot(move cli.params, cli.screenshot_path, cli.max_frames)
+            return capture_screenshot(move cli.params, cli.screenshot_path, cli.max_frames)
         }
         run_gui(move cli)
     }

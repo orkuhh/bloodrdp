@@ -2,5 +2,8 @@
 *.profdata
 *.profraw
 bloodrdp
+bloodrdp.exe
 bloodrdp-connect
+bloodrdp-connect.exe
 tear_hunt/tear_hunt
+tear_hunt/tear_hunt.exe
