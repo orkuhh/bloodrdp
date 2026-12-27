@@ -9,7 +9,7 @@
 </div>
 
 > [!WARNING]
-> **BloodRDP is early pre-alpha and targets [Blood v0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24). APIs can change before 1.0.**
+> **BloodRDP is early pre-alpha and targets [Blood v0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). APIs can change before 1.0.**
 > The cryptography, NTLMv2/CredSSP, and TLS implementations are unaudited. **Do not use them in production.**
 
 BloodRDP is a Remote Desktop Protocol client library and native desktop viewer. Its 22 protocol packages are written in Blood. The viewer uses Blood's native `ui` bindings for windows, input and rendering.
@@ -23,7 +23,9 @@ BloodRDP is a Remote Desktop Protocol client library and native desktop viewer. 
 
 ## Get started
 
-Install [Blood v0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) and the tools for your platform. The workspace pins the compiler version. The lockfile pins all 12 dependencies, including the `color`, `gpu` and `motion` packages used by Blood's UI.
+Install [Blood v0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and the tools for your platform. The [workspace](workspace.blood) pins the compiler version and the [lockfile](package.lock) pins all 12 dependencies.
+
+If you're upgrading from 0.0.24, macOS and Linux can fetch the pinned compiler automatically. On Windows, rerun the [Blood installer](https://github.com/anomalyco/blood/blob/v0.0.25/docs/windows-bootstrap.md#install-it) with `-Version 0.0.25`. In an existing checkout, start with `blood pkg fetch`. This patch requires no source migration.
 
 ```sh
 git clone https://github.com/orkuhh/bloodrdp && cd bloodrdp
@@ -45,10 +47,10 @@ Enter credentials in the connection form, or supply `RDP_PASSWORD` through your 
 | Platform | Needs |
 |---|---|
 | macOS 15+ on Apple Silicon | Xcode Command Line Tools 16.3+ for the viewer |
-| Linux x86-64 or arm64 | glibc 2.27+ and Clang 16+ for the compiler. See below for the desktop renderer. |
-| Windows 10/11 x86-64 | Experimental. Use Clang 16+, `lld-link`, Visual Studio C++ Build Tools and a Windows SDK. See the [Windows guide](https://github.com/anomalyco/blood/blob/v0.0.24/docs/windows-bootstrap.md). |
+| Linux x86-64 or arm64 | glibc 2.27+ and Clang 16+. Check the [compiler's CPU requirements](https://github.com/anomalyco/blood/blob/v0.0.25/README.md#get-started) and the desktop renderer requirements below. |
+| Windows 10/11 x86-64 | Experimental. Use Clang 16+, `lld-link`, Visual Studio C++ Build Tools and a Windows SDK. See the [Windows guide](https://github.com/anomalyco/blood/blob/v0.0.25/docs/windows-bootstrap.md). |
 
-The [Linux desktop renderer](https://github.com/anomalyco/blood/blob/v0.0.24/pkg/ui/README.md) needs Clang 19+, Vulkan, `wgpu-native` v29, and development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. Headless UI tests and PPM capture work without a desktop renderer.
+The [Linux desktop renderer](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/ui/README.md) needs Clang 19+, Vulkan, `wgpu-native` v29, and development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. Headless UI tests and PPM capture work without a desktop renderer.
 
 Set `BLOOD_CPU=generic` when building for older CPUs.
 
