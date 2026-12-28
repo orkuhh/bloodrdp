@@ -143,7 +143,7 @@ priv fn blit_snapshot(mut s: SurfaceBuf, pixels: [u8], w: u64, h: u64, pts: [rdp
         let cols = std.num.min(w, s.width - x)
         let rows = std.num.min(h, s.height - y)
         copy_opaque_rows(mut s.rgba, s.width, x, y, pixels, w, cols, rows)
-        mark_surface_dirty(mut s, x, y, x + w, y + h)
+        mark_surface_dirty(mut s, x, y, x + cols, y + rows)
         changed = true
     }
     changed
@@ -159,6 +159,37 @@ priv fn apply_surface_copy(mut fb: Framebuffer, payload: [u8]) -> bool {
         return scroll_surface(mut fb.surfaces[si], r, w, h, fb.dest_pts[0])
     }
     if !blits_fit(fb.surfaces[di], w, h, fb.dest_pts.view_of()) { return false }
+    if si != di && fb.dest_pts.len() == 1 {
+        let pt = fb.dest_pts[0]
+        let dx = pt.x.to_u64()
+        let dy = pt.y.to_u64()
+        let dw = fb.surfaces[di].width
+        let dh = fb.surfaces[di].height
+        if dx >= dw || dy >= dh { return false }
+        let cols = std.num.min(w, dw - dx)
+        let rows = std.num.min(h, dh - dy)
+        let sx = r.left.to_u64()
+        let sy = r.top.to_u64()
+        // Move the source surface out of the Vec so the borrow checker can see
+        // disjoint source/destination buffers; no pixel bytes are copied here.
+        let old = std.Vec.replace(mut fb.surfaces, si, SurfaceBuf {}) ?? return false
+        let src_w = old.width
+        let src_len = old.rgba.len()
+        let src_offset = (sy * src_w + sx) * 4
+        copy_opaque_rows(
+            mut fb.surfaces[di].rgba,
+            dw,
+            dx,
+            dy,
+            old.rgba.view_of()[src_offset..src_len],
+            src_w,
+            cols,
+            rows,
+        )
+        fb.surfaces[si] = move old
+        mark_surface_dirty(mut fb.surfaces[di], dx, dy, dx + cols, dy + rows)
+        return true
+    }
     // All destinations, including overlapping ones, must see the original pixels.
     ensure_tmp(mut fb.tile_tmp, w * h * 4)
     snapshot_rect(fb.surfaces[si], r, mut fb.tile_tmp)

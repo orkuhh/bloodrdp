@@ -404,3 +404,631 @@ test "graphics channel sends an ordered per-frame acknowledgement and discards c
         assert fb.surfaces.is_empty() && fb.bitmap_cache.slots.is_empty()
     }
 }
+
+priv fn tb_ui_swap(
+    screen: Shared<Mutex<SharedScreen>>,
+    mut upload_buf: Vec<u8>,
+    mut upload_rev: u64,
+) {
+    Shared.with_mutex(screen) { mut s =>
+        upload_buf = std.mem.replace(mut s.rgba, move upload_buf)
+        std.mem.swap(mut upload_rev, mut s.rgba_rev)
+    }
+    let _ = upload_rev
+}
+
+priv fn tb_assert_upload(fb: Framebuffer, upload_buf: Vec<u8>) {
+    assert upload_buf.len() == fb.rgba.len()
+    assert std.bytes.eq(upload_buf.view_of(), fb.rgba.view_of())
+}
+
+priv fn tb_publish_and_poll(
+    screen: Shared<Mutex<SharedScreen>>,
+    mut fb: Framebuffer,
+    mut publisher: FramePublisher,
+    mut upload_buf: Vec<u8>,
+    mut upload_rev: u64,
+    now: u64,
+) {
+    publisher.pending = true
+    let _ = flush_frame_if_due(mut publisher, screen, mut fb, now)
+    tb_ui_swap(screen, mut upload_buf, mut upload_rev)
+    tb_assert_upload(fb, upload_buf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_sparse_4k_round(
+    mut fb: Framebuffer,
+    screen: Shared<Mutex<SharedScreen>>,
+    mut publisher: FramePublisher,
+    mut upload_buf: Vec<u8>,
+    mut upload_rev: u64,
+    mut acks: Vec<u32>,
+    batch_a: [u8],
+    batch_b: [u8],
+) needs { std.Log } {
+    let now = publisher.next_ns
+    let step: u64 = 0
+    while step < 6 {
+        let batch = if step % 2 == 0 { batch_a } else { batch_b }
+        let changed = fb.apply_graphics_pdus_into(batch, mut acks)
+        assert changed
+        now += VIEWER_REFRESH_NS
+        publisher.pending = true
+        let _ = flush_frame_if_due(mut publisher, screen, mut fb, now)
+        tb_ui_swap(screen, mut upload_buf, mut upload_rev)
+        assert upload_buf.len() == fb.rgba.len()
+        assert std.bytes.eq(upload_buf.view_of(), fb.rgba.view_of())
+        step += 1
+    }
+}
+
+test "4K opposite-corner sparse EGFX updates publish bit-exact and allocate zero in steady state" {
+    let fb = Framebuffer.new(3840, 2160)
+    let screen = Shared.new_mutex(SharedScreen.new(3840, 2160))
+    defer Shared.release_mutex_with(move screen) { move s => SharedScreen.cleanup(move s) }
+    let publisher = FramePublisher {}
+    let upload_buf: Vec<u8> = []
+    let upload_rev: u64 = 0
+    let acks: Vec<u32> = Vec.with_capacity(4)
+    let setup = std.bytes.Bytes.new()
+    vtear_push_create(mut setup, 1, 3840, 2160)
+    vtear_push_map(mut setup, 1)
+    let corners: [rdpegfx.Rect; 2] = [
+        rdpegfx.Rect { left: 0, top: 0, right: 16, bottom: 16 },
+        rdpegfx.Rect { left: 3824, top: 2144, right: 3840, bottom: 2160 },
+    ]
+    let batch_a_b = std.bytes.Bytes.new()
+    let fill_a = rdpegfx.build_solid_fill(1, rdpegfx.Color32 { b: 0x33, g: 0x22, r: 0x11, xa: 0xFF }, corners)
+    batch_a_b.push_bytes(fill_a.view_of())
+    vtear_push_end_frame(mut batch_a_b, 1)
+    let batch_a = std.bytes.Bytes.into_vec(move batch_a_b)
+    let batch_b_b = std.bytes.Bytes.new()
+    let fill_b = rdpegfx.build_solid_fill(1, rdpegfx.Color32 { b: 0xCC, g: 0xBB, r: 0xAA, xa: 0xFF }, corners)
+    batch_b_b.push_bytes(fill_b.view_of())
+    vtear_push_end_frame(mut batch_b_b, 2)
+    let batch_b = std.bytes.Bytes.into_vec(move batch_b_b)
+    provide { std.Log.Null } {
+        let _ = fb.apply_graphics_pdus(setup.view_of())
+        let now: u64 = 0
+        let step: u64 = 0
+        while step < 6 {
+            let changed = if step % 2 == 0 {
+                fb.apply_graphics_pdus_into(batch_a.view_of(), mut acks)
+            } else {
+                fb.apply_graphics_pdus_into(batch_b.view_of(), mut acks)
+            }
+            assert changed
+            now = now + VIEWER_REFRESH_NS
+            publisher.pending = true
+            let _ = flush_frame_if_due(mut publisher, screen, mut fb, now)
+            tb_ui_swap(screen, mut upload_buf, mut upload_rev)
+            tb_assert_upload(fb, upload_buf)
+            step += 1
+        }
+        assert publisher.publish_rev == 6
+        warm_sparse_4k_round(
+            mut fb, screen, mut publisher, mut upload_buf, mut upload_rev, mut acks,
+            batch_a.view_of(), batch_b.view_of(),
+        )
+        assert publisher.publish_rev == 12
+        assert fb.rgba[0] == 0xAA && fb.rgba[3] == 0xFF
+        let last = (3840 * 2160 - 1) * 4
+        assert fb.rgba[last] == 0xAA && fb.rgba[last + 3] == 0xFF
+    }
+}
+
+test "more than 32 dirty rects falls back to full publish without stale pixels" {
+    let fb = Framebuffer.new(64, 64)
+    let screen = Shared.new_mutex(SharedScreen.new(64, 64))
+    defer Shared.release_mutex_with(move screen) { move s => SharedScreen.cleanup(move s) }
+    let publisher = FramePublisher {}
+    let upload_buf: Vec<u8> = []
+    let upload_rev: u64 = 0
+    provide { std.Log.Null } {
+        let now: u64 = 0
+        let step: u64 = 0
+        while step < 6 {
+            let x = step * 4
+            fb.rgba[x * 4] = (step + 1).to_u8()
+            let _ = mark_fb_dirty(mut fb, x, 0, x + 1, 1)
+            now = now + VIEWER_REFRESH_NS
+            tb_publish_and_poll(screen, mut fb, mut publisher, mut upload_buf, mut upload_rev, now)
+            step += 1
+        }
+        let i: u64 = 0
+        while i < 40 {
+            let x = (i % 8) * 2
+            let y = (i / 8) * 2
+            fb.rgba[(y * 64 + x) * 4] = (200 + i).to_u8()
+            let _ = mark_fb_dirty(mut fb, x, y, x + 1, y + 1)
+            i += 1
+        }
+        assert fb.damage.full
+        now = now + VIEWER_REFRESH_NS
+        tb_publish_and_poll(screen, mut fb, mut publisher, mut upload_buf, mut upload_rev, now)
+        fb.rgba[(63 * 64 + 63) * 4] = 0x5A
+        let _ = mark_fb_dirty(mut fb, 63, 63, 64, 64)
+        now = now + VIEWER_REFRESH_NS
+        tb_publish_and_poll(screen, mut fb, mut publisher, mut upload_buf, mut upload_rev, now)
+        assert upload_buf[(63 * 64 + 63) * 4] == 0x5A
+    }
+
+    let fb2 = Framebuffer.new(128, 128)
+    let screen2 = Shared.new_mutex(SharedScreen.new(128, 128))
+    defer Shared.release_mutex_with(move screen2) { move s => SharedScreen.cleanup(move s) }
+    let publisher2 = FramePublisher {}
+    let upload_buf2: Vec<u8> = []
+    let upload_rev2: u64 = 0
+    let acks2: Vec<u32> = Vec.with_capacity(4)
+    let setup = std.bytes.Bytes.new()
+    vtear_push_create(mut setup, 1, 128, 128)
+    vtear_push_map(mut setup, 1)
+    let rects: Vec<rdpegfx.Rect> = []
+    let r: u64 = 0
+    while r < 40 {
+        let x = (r % 8) * 16
+        let y = (r / 8) * 16
+        rects.push(rdpegfx.Rect {
+            left: x.to_u16(), top: y.to_u16(),
+            right: (x + 4).to_u16(), bottom: (y + 4).to_u16(),
+        })
+        r += 1
+    }
+    let fill = rdpegfx.build_solid_fill(
+        1,
+        rdpegfx.Color32 { b: 0x33, g: 0x22, r: 0x11, xa: 0xFF },
+        rects.view_of(),
+    )
+    provide { std.Log.Null } {
+        let _ = fb2.apply_graphics_pdus(setup.view_of())
+        let staged = std.bytes.Bytes.new()
+        push_egfx_start_frame(mut staged, 1)
+        staged.push_bytes(fill.view_of())
+        let _ = fb2.apply_graphics_pdus_into(staged.view_of(), mut acks2)
+        assert fb2.surfaces[0].dirty && fb2.surfaces[0].damage.full
+        let end = std.bytes.Bytes.new()
+        vtear_push_end_frame(mut end, 1)
+        assert fb2.apply_graphics_pdus_into(end.view_of(), mut acks2)
+        let now: u64 = VIEWER_REFRESH_NS
+        tb_publish_and_poll(screen2, mut fb2, mut publisher2, mut upload_buf2, mut upload_rev2, now)
+        let p = (16 * 128 + 16) * 4
+        assert upload_buf2[p] == 0x11 && upload_buf2[p + 1] == 0x22 && upload_buf2[p + 2] == 0x33
+        let dark = (8 * 128 + 8) * 4
+        assert upload_buf2[dark] == 0x12
+    }
+}
+
+priv fn tb_run_swap_cadence(cadence: u64) -> bool needs { std.Log } {
+    let fb = Framebuffer.new(128, 64)
+    let screen = Shared.new_mutex(SharedScreen.new(128, 64))
+    defer Shared.release_mutex_with(move screen) { move s => SharedScreen.cleanup(move s) }
+    let publisher = FramePublisher {}
+    let upload_buf: Vec<u8> = []
+    let upload_rev: u64 = 0
+    let acks: Vec<u32> = Vec.with_capacity(4)
+    let setup = std.bytes.Bytes.new()
+    vtear_push_create(mut setup, 1, 128, 64)
+    vtear_push_map(mut setup, 1)
+    let corners: [rdpegfx.Rect; 2] = [
+        rdpegfx.Rect { left: 0, top: 0, right: 8, bottom: 8 },
+        rdpegfx.Rect { left: 120, top: 56, right: 128, bottom: 64 },
+    ]
+    let a_b = std.bytes.Bytes.new()
+    let fa = rdpegfx.build_solid_fill(1, rdpegfx.Color32 { b: 3, g: 2, r: 1, xa: 255 }, corners)
+    a_b.push_bytes(fa.view_of())
+    vtear_push_end_frame(mut a_b, 1)
+    let batch_a = std.bytes.Bytes.into_vec(move a_b)
+    let b_b = std.bytes.Bytes.new()
+    let fb_fill = rdpegfx.build_solid_fill(1, rdpegfx.Color32 { b: 0x30, g: 0x20, r: 0x10, xa: 255 }, corners)
+    b_b.push_bytes(fb_fill.view_of())
+    vtear_push_end_frame(mut b_b, 2)
+    let batch_b = std.bytes.Bytes.into_vec(move b_b)
+    let _ = fb.apply_graphics_pdus(setup.view_of())
+    let now: u64 = 0
+    let saw_overflow = false
+    let frame: u64 = 0
+    while frame < 30 {
+        let changed = if frame % 2 == 0 {
+            fb.apply_graphics_pdus_into(batch_a.view_of(), mut acks)
+        } else {
+            fb.apply_graphics_pdus_into(batch_b.view_of(), mut acks)
+        }
+        assert changed
+        let next_rev = publisher.publish_rev + 1
+        let base_rev = publisher.staging_rev
+        if base_rev > 0 && next_rev > base_rev && next_rev - base_rev > PUBLISH_RING {
+            saw_overflow = true
+        }
+        now += VIEWER_REFRESH_NS
+        publisher.pending = true
+        let _ = flush_frame_if_due(mut publisher, screen, mut fb, now)
+        if (frame + 1) % cadence == 0 {
+            tb_ui_swap(screen, mut upload_buf, mut upload_rev)
+            tb_assert_upload(fb, upload_buf)
+        }
+        frame += 1
+    }
+    let _ = fb.apply_graphics_pdus_into(batch_a.view_of(), mut acks)
+    let _ = fb.apply_graphics_pdus_into(batch_b.view_of(), mut acks)
+    let _ = fb.apply_graphics_pdus_into(batch_a.view_of(), mut acks)
+    now += VIEWER_REFRESH_NS
+    publisher.pending = true
+    let _ = flush_frame_if_due(mut publisher, screen, mut fb, now)
+    tb_ui_swap(screen, mut upload_buf, mut upload_rev)
+    tb_assert_upload(fb, upload_buf)
+    saw_overflow
+}
+
+test "triple-buffer publish matches full-copy oracle across UI swap cadences and ring overflow" {
+    provide { std.Log.Null } {
+        let _ = tb_run_swap_cadence(1)
+        let _ = tb_run_swap_cadence(2)
+        assert tb_run_swap_cadence(5)
+    }
+}
+
+test "triple-buffer publish stays bit-exact across ResetGraphics and desktop resize" {
+    let fb = Framebuffer.new(128, 64)
+    let screen = Shared.new_mutex(SharedScreen.new(128, 64))
+    defer Shared.release_mutex_with(move screen) { move s => SharedScreen.cleanup(move s) }
+    let publisher = FramePublisher {}
+    let upload_buf: Vec<u8> = []
+    let upload_rev: u64 = 0
+    let acks: Vec<u32> = Vec.with_capacity(4)
+    let setup = std.bytes.Bytes.new()
+    vtear_push_create(mut setup, 1, 128, 64)
+    vtear_push_map(mut setup, 1)
+    let corners: [rdpegfx.Rect; 2] = [
+        rdpegfx.Rect { left: 0, top: 0, right: 8, bottom: 8 },
+        rdpegfx.Rect { left: 120, top: 56, right: 128, bottom: 64 },
+    ]
+    let a_b = std.bytes.Bytes.new()
+    let fa = rdpegfx.build_solid_fill(1, rdpegfx.Color32 { b: 3, g: 2, r: 1, xa: 255 }, corners)
+    a_b.push_bytes(fa.view_of())
+    vtear_push_end_frame(mut a_b, 1)
+    let batch_a = std.bytes.Bytes.into_vec(move a_b)
+    let b_b = std.bytes.Bytes.new()
+    let fb_fill = rdpegfx.build_solid_fill(1, rdpegfx.Color32 { b: 0x30, g: 0x20, r: 0x10, xa: 255 }, corners)
+    b_b.push_bytes(fb_fill.view_of())
+    vtear_push_end_frame(mut b_b, 2)
+    let batch_b = std.bytes.Bytes.into_vec(move b_b)
+    provide { std.Log.Null } {
+        let _ = fb.apply_graphics_pdus(setup.view_of())
+        let now: u64 = 0
+        let frame: u64 = 0
+        while frame < 6 {
+            let changed = if frame % 2 == 0 {
+                fb.apply_graphics_pdus_into(batch_a.view_of(), mut acks)
+            } else {
+                fb.apply_graphics_pdus_into(batch_b.view_of(), mut acks)
+            }
+            assert changed
+            now = now + VIEWER_REFRESH_NS
+            tb_publish_and_poll(screen, mut fb, mut publisher, mut upload_buf, mut upload_rev, now)
+            frame += 1
+        }
+
+        let reset_small = std.bytes.Bytes.new()
+        vtear_push_reset(mut reset_small, 96, 48)
+        let (reset_changed, _) = fb.apply_graphics_pdus(reset_small.view_of())
+        assert reset_changed && fb.width == 96 && fb.height == 48
+        now = now + VIEWER_REFRESH_NS
+        tb_publish_and_poll(screen, mut fb, mut publisher, mut upload_buf, mut upload_rev, now)
+        assert upload_buf.len() == 96 * 48 * 4
+
+        let setup2 = std.bytes.Bytes.new()
+        vtear_push_create(mut setup2, 1, 96, 48)
+        vtear_push_map(mut setup2, 1)
+        let draw2 = std.bytes.Bytes.new()
+        let fill2 = rdpegfx.build_solid_fill(
+            1,
+            rdpegfx.Color32 { b: 0x12, g: 0x34, r: 0x56, xa: 0xFF },
+            [rdpegfx.Rect { left: 8, top: 8, right: 24, bottom: 24 }],
+        )
+        draw2.push_bytes(fill2.view_of())
+        vtear_push_end_frame(mut draw2, 3)
+        let _ = fb.apply_graphics_pdus(setup2.view_of())
+        let (draw2_changed, _) = fb.apply_graphics_pdus(draw2.view_of())
+        assert draw2_changed
+        now = now + VIEWER_REFRESH_NS
+        tb_publish_and_poll(screen, mut fb, mut publisher, mut upload_buf, mut upload_rev, now)
+        let mid = (8 * 96 + 8) * 4
+        assert upload_buf[mid] == 0x56 && upload_buf[mid + 1] == 0x34 && upload_buf[mid + 2] == 0x12
+
+        let reset_same = std.bytes.Bytes.new()
+        vtear_push_reset(mut reset_same, 96, 48)
+        let (reset2_changed, _) = fb.apply_graphics_pdus(reset_same.view_of())
+        assert reset2_changed && fb.width == 96 && fb.height == 48
+        now = now + VIEWER_REFRESH_NS
+        tb_publish_and_poll(screen, mut fb, mut publisher, mut upload_buf, mut upload_rev, now)
+        assert upload_buf[mid] == 0x12 && upload_buf[0] == 0x12
+
+        fb.resize(160, 96)
+        assert fb.width == 160 && fb.height == 96
+        now = now + VIEWER_REFRESH_NS
+        tb_publish_and_poll(screen, mut fb, mut publisher, mut upload_buf, mut upload_rev, now)
+        assert upload_buf.len() == 160 * 96 * 4 && upload_buf[0] == 0x12
+
+        let setup3 = std.bytes.Bytes.new()
+        vtear_push_create(mut setup3, 1, 160, 96)
+        vtear_push_map(mut setup3, 1)
+        let draw3 = std.bytes.Bytes.new()
+        let fill3 = rdpegfx.build_solid_fill(
+            1,
+            rdpegfx.Color32 { b: 0x77, g: 0x88, r: 0x99, xa: 0xFF },
+            [rdpegfx.Rect { left: 152, top: 88, right: 160, bottom: 96 }],
+        )
+        draw3.push_bytes(fill3.view_of())
+        vtear_push_end_frame(mut draw3, 4)
+        let _ = fb.apply_graphics_pdus(setup3.view_of())
+        let (draw3_changed, _) = fb.apply_graphics_pdus(draw3.view_of())
+        assert draw3_changed
+        now = now + VIEWER_REFRESH_NS
+        tb_publish_and_poll(screen, mut fb, mut publisher, mut upload_buf, mut upload_rev, now)
+        let corner3 = (88 * 160 + 152) * 4
+        assert upload_buf[corner3] == 0x99 && upload_buf[corner3 + 2] == 0x77
+    }
+}
+
+priv fn tb_bitmap_packet(x: u16, y: u16, w: u16, h: u16, b: u8, g: u8, r: u8) -> Vec<u8> {
+    let bm = std.bytes.Bytes.new()
+    bm.push_u16_le(fastpath.UPDATE_TYPE_BITMAP)
+    bm.push_u16_le(1)
+    bm.push_u16_le(x)
+    bm.push_u16_le(y)
+    bm.push_u16_le(x + w - 1)
+    bm.push_u16_le(y + h - 1)
+    bm.push_u16_le(w)
+    bm.push_u16_le(h)
+    bm.push_u16_le(32)
+    bm.push_u16_le(0)
+    bm.push_u16_le((w.to_u64() * h.to_u64() * 4).to_u16())
+    let i: u64 = 0
+    while i < w.to_u64() * h.to_u64() {
+        bm.push_bytes([b, g, r, 0])
+        i += 1
+    }
+    wrap_fp_unit(fastpath.UpdateCode.Bitmap.to_u8(), fastpath.FRAGMENT_SINGLE, bm.view_of())
+}
+
+priv fn tb_surface_cmd_packet(
+    left: u16, top: u16, w: u16, h: u16, b: u8, g: u8, r: u8,
+) -> Vec<u8> {
+    let p = std.bytes.Bytes.new()
+    p.push_u16_le(CMDTYPE_SET_SURFACE_BITS)
+    p.push_u16_le(left)
+    p.push_u16_le(top)
+    p.push_u16_le(left + w)
+    p.push_u16_le(top + h)
+    p.push_byte(32)
+    p.push_byte(0)
+    p.push_byte(0)
+    p.push_byte(SURF_CODEC_RAW)
+    p.push_u16_le(w)
+    p.push_u16_le(h)
+    p.push_u32_le((w.to_u64() * h.to_u64() * 4).to_u32())
+    let i: u64 = 0
+    while i < w.to_u64() * h.to_u64() {
+        p.push_bytes([b, g, r, 0])
+        i += 1
+    }
+    wrap_fp_unit(fastpath.UpdateCode.SurfaceCommands.to_u8(), fastpath.FRAGMENT_SINGLE, p.view_of())
+}
+
+test "legacy FastPath bitmap and surface-command updates publish bit-exact without missed damage" {
+    let fb = Framebuffer.new(96, 64)
+    let screen = Shared.new_mutex(SharedScreen.new(96, 64))
+    defer Shared.release_mutex_with(move screen) { move s => SharedScreen.cleanup(move s) }
+    let publisher = FramePublisher {}
+    let upload_buf: Vec<u8> = []
+    let upload_rev: u64 = 0
+    let bm_a = tb_bitmap_packet(64, 40, 4, 4, 0x10, 0x20, 0x30)
+    let bm_b = tb_bitmap_packet(0, 0, 4, 4, 0x40, 0x50, 0x60)
+    let sc_a = tb_surface_cmd_packet(80, 8, 8, 8, 0x70, 0x80, 0x90)
+    let sc_b = tb_surface_cmd_packet(8, 8, 8, 8, 0xA0, 0xB0, 0xC0)
+    provide { std.Log.Null } {
+        let now: u64 = VIEWER_REFRESH_NS
+        tb_publish_and_poll(screen, mut fb, mut publisher, mut upload_buf, mut upload_rev, now)
+        let step: u64 = 0
+        while step < 6 {
+            let changed = if step % 3 == 0 {
+                fb.apply_display_update(bm_a.view_of())
+            } else if step % 3 == 1 {
+                fb.apply_display_update(sc_a.view_of())
+            } else {
+                fb.apply_display_update(bm_b.view_of())
+            }
+            assert changed
+            now = now + VIEWER_REFRESH_NS
+            tb_publish_and_poll(screen, mut fb, mut publisher, mut upload_buf, mut upload_rev, now)
+            step += 1
+        }
+        assert fb.apply_display_update(bm_b.view_of())
+        now = now + VIEWER_REFRESH_NS
+        tb_publish_and_poll(screen, mut fb, mut publisher, mut upload_buf, mut upload_rev, now)
+        assert fb.apply_display_update(sc_b.view_of())
+        now = now + VIEWER_REFRESH_NS
+        tb_publish_and_poll(screen, mut fb, mut publisher, mut upload_buf, mut upload_rev, now)
+        assert upload_buf[0] == 0x60 && upload_buf[1] == 0x50 && upload_buf[2] == 0x40 && upload_buf[3] == 0xFF
+        let p = (8 * 96 + 8) * 4
+        assert upload_buf[p] == 0xC0 && upload_buf[p + 1] == 0xB0 && upload_buf[p + 2] == 0xA0 && upload_buf[p + 3] == 0xFF
+    }
+}
+
+priv fn tb_raw_surface_bgra(w: u64, h: u64) -> Vec<u8> {
+    let raw = std.bytes.Bytes.with_capacity(w * h * 4)
+    let i: u64 = 0
+    while i < w * h {
+        raw.push_byte((i * 3 + 7).to_u8())
+        raw.push_byte((i * 5 + 11).to_u8())
+        raw.push_byte((i * 7 + 13).to_u8())
+        raw.push_byte(0)
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+test "cross-surface SurfaceToSurface single-destination blit matches snapshot oracle without tile_tmp" {
+    let fb = Framebuffer.new(32, 24)
+    let oracle = Framebuffer.new(32, 24)
+    let raw = tb_raw_surface_bgra(32, 24)
+    let setup = std.bytes.Bytes.new()
+    vtear_push_create(mut setup, 1, 32, 24)
+    vtear_push_create(mut setup, 2, 32, 24)
+    let w2s = rdpegfx.build_wire_to_surface_1(
+        1,
+        rdpegfx.CODEC_UNCOMPRESSED,
+        rdpegfx.PIXEL_FORMAT_XRGB8888,
+        rdpegfx.Rect { left: 0, top: 0, right: 32, bottom: 24 },
+        raw.view_of(),
+    )
+    setup.push_bytes(w2s.view_of())
+    provide { std.Log.Null } {
+        let _ = fb.apply_graphics_pdus(setup.view_of())
+        let _ = oracle.apply_graphics_pdus(setup.view_of())
+        assert std.bytes.eq(fb.surfaces[0].rgba.view_of(), oracle.surfaces[0].rgba.view_of())
+        assert std.bytes.eq(fb.surfaces[1].rgba.view_of(), oracle.surfaces[1].rgba.view_of())
+
+        let direct1 = rdpegfx.build_surface_to_surface(
+            1, 2,
+            rdpegfx.Rect { left: 0, top: 0, right: 16, bottom: 12 },
+            [rdpegfx.Point { x: 4, y: 3 }],
+        )
+        let oracle1 = rdpegfx.build_surface_to_surface(
+            1, 2,
+            rdpegfx.Rect { left: 0, top: 0, right: 16, bottom: 12 },
+            [rdpegfx.Point { x: 4, y: 3 }, rdpegfx.Point { x: 4, y: 3 }],
+        )
+        let _ = fb.apply_graphics_pdus(direct1.view_of())
+        let _ = oracle.apply_graphics_pdus(oracle1.view_of())
+        assert fb.tile_tmp.is_empty()
+        assert std.bytes.eq(fb.surfaces[1].rgba.view_of(), oracle.surfaces[1].rgba.view_of())
+
+        let direct_clip = rdpegfx.build_surface_to_surface(
+            1, 2,
+            rdpegfx.Rect { left: 16, top: 12, right: 32, bottom: 24 },
+            [rdpegfx.Point { x: 24, y: 18 }],
+        )
+        let oracle_clip = rdpegfx.build_surface_to_surface(
+            1, 2,
+            rdpegfx.Rect { left: 16, top: 12, right: 32, bottom: 24 },
+            [rdpegfx.Point { x: 24, y: 18 }, rdpegfx.Point { x: 24, y: 18 }],
+        )
+        let _ = fb.apply_graphics_pdus(direct_clip.view_of())
+        let _ = oracle.apply_graphics_pdus(oracle_clip.view_of())
+        assert fb.tile_tmp.is_empty()
+        assert std.bytes.eq(fb.surfaces[1].rgba.view_of(), oracle.surfaces[1].rgba.view_of())
+
+        let direct_off = rdpegfx.build_surface_to_surface(
+            1, 2,
+            rdpegfx.Rect { left: 0, top: 0, right: 8, bottom: 8 },
+            [rdpegfx.Point { x: 100, y: 100 }],
+        )
+        let oracle_off = rdpegfx.build_surface_to_surface(
+            1, 2,
+            rdpegfx.Rect { left: 0, top: 0, right: 8, bottom: 8 },
+            [rdpegfx.Point { x: 100, y: 100 }, rdpegfx.Point { x: 100, y: 100 }],
+        )
+        let _ = fb.apply_graphics_pdus(direct_off.view_of())
+        let _ = oracle.apply_graphics_pdus(oracle_off.view_of())
+        assert fb.tile_tmp.is_empty()
+        assert std.bytes.eq(fb.surfaces[0].rgba.view_of(), oracle.surfaces[0].rgba.view_of())
+        assert std.bytes.eq(fb.surfaces[1].rgba.view_of(), oracle.surfaces[1].rgba.view_of())
+
+        let pts: [rdpegfx.Point; 2] = [rdpegfx.Point { x: 0, y: 20 }, rdpegfx.Point { x: 5, y: 20 }]
+        let multi = rdpegfx.build_surface_to_surface(
+            1, 2,
+            rdpegfx.Rect { left: 0, top: 0, right: 10, bottom: 10 },
+            pts,
+        )
+        let _ = fb.apply_graphics_pdus(multi.view_of())
+        let _ = oracle.apply_graphics_pdus(multi.view_of())
+        assert !fb.tile_tmp.is_empty()
+        assert std.bytes.eq(fb.surfaces[1].rgba.view_of(), oracle.surfaces[1].rgba.view_of())
+
+        let self1 = rdpegfx.build_surface_to_surface(
+            1, 1,
+            rdpegfx.Rect { left: 0, top: 0, right: 12, bottom: 10 },
+            [rdpegfx.Point { x: 3, y: 2 }],
+        )
+        let _ = fb.apply_graphics_pdus(self1.view_of())
+        let _ = oracle.apply_graphics_pdus(self1.view_of())
+        assert std.bytes.eq(fb.surfaces[0].rgba.view_of(), oracle.surfaces[0].rgba.view_of())
+        let self2 = rdpegfx.build_surface_to_surface(
+            1, 1,
+            rdpegfx.Rect { left: 10, top: 10, right: 20, bottom: 18 },
+            [rdpegfx.Point { x: 0, y: 0 }, rdpegfx.Point { x: 2, y: 1 }],
+        )
+        let _ = fb.apply_graphics_pdus(self2.view_of())
+        let _ = oracle.apply_graphics_pdus(self2.view_of())
+        assert std.bytes.eq(fb.surfaces[0].rgba.view_of(), oracle.surfaces[0].rgba.view_of())
+        assert std.bytes.eq(fb.surfaces[1].rgba.view_of(), oracle.surfaces[1].rgba.view_of())
+    }
+}
+
+test "reconnect publish revisions stay monotonic and never leak stale session pixels" {
+    let w: u64 = 64
+    let h: u64 = 64
+    let screen = Shared.new_mutex(SharedScreen.new(64, 64))
+    defer Shared.release_mutex_with(move screen) { move s => SharedScreen.cleanup(move s) }
+    let fb1 = Framebuffer.new(64, 64)
+    let publisher1 = FramePublisher {}
+    let upload_buf: Vec<u8> = []
+    let upload_rev: u64 = 0
+    {
+        let frame: u64 = 0
+        while frame < 5 {
+            fill_solid_rgba(mut fb1.rgba, w, h, 0, 0, w, h, 0xEE, 0x11, 0x22)
+            mark_fb_full(mut fb1)
+            publish_frame_buffered_state(screen, mut fb1, mut publisher1)
+            if frame == 1 {
+                tb_ui_swap(screen, mut upload_buf, mut upload_rev)
+            }
+            frame += 1
+        }
+    }
+    assert publisher1.publish_rev == 5
+    assert upload_buf.len() == w * h * 4 && upload_rev == 2
+    // Stale Connection-1 buffer is red and still carries its old upload revision.
+    assert upload_buf[0] == 0xEE && upload_buf[1] == 0x11 && upload_buf[2] == 0x22 && upload_buf[3] == 0xFF
+
+    // Connection 1 ends and Connection 2 starts a fresh FramePublisher on the
+    // same SharedScreen with identical dimensions and a different background.
+    let base_rev = Shared.with_mutex(screen) { mut s =>
+        s.width = w
+        s.height = h
+        s.rgba.clear()
+        s.rgba_rev = 0
+        s.next_publish_rev
+    }
+    assert base_rev == 5
+    let publisher2 = FramePublisher {}
+    publisher2.publish_rev = base_rev
+    let fb2 = Framebuffer.new(64, 64)
+    {
+        let frame: u64 = 0
+        while frame < 6 {
+            if frame == 0 {
+                fill_solid_rgba(mut fb2.rgba, w, h, 0, 0, w, h, 0x22, 0x33, 0xCC)
+                mark_fb_full(mut fb2)
+            } else {
+                let x = frame * 8
+                let r = (0x40 + frame * 8).to_u8()
+                fill_solid_rgba(mut fb2.rgba, w, h, x, x, x + 2, x + 2, r, 0xAA, 0xBB)
+                let _ = mark_fb_dirty(mut fb2, x, x, x + 2, x + 2)
+            }
+            publish_frame_buffered_state(screen, mut fb2, mut publisher2)
+            // First UI swap returns the stale Connection-1 upload buffer into
+            // SharedScreen.rgba; later swaps rotate it through the worker staging.
+            tb_ui_swap(screen, mut upload_buf, mut upload_rev)
+            tb_assert_upload(fb2, upload_buf)
+            assert upload_buf[0] == 0x22 && upload_buf[1] == 0x33 && upload_buf[2] == 0xCC && upload_buf[3] == 0xFF
+            frame += 1
+        }
+    }
+    assert publisher2.publish_rev == base_rev + 6
+    Shared.with_mutex(screen) { s =>
+        assert s.next_publish_rev == base_rev + 6
+    }
+}

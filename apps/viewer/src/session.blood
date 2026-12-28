@@ -48,6 +48,8 @@ pub struct SharedScreen {
     pub width: u64
     pub height: u64
     pub rgba: Vec<u8>
+    pub rgba_rev: u64
+    pub next_publish_rev: u64
     pub frame_rev: u64
     pub frames_decoded: u64
     pub codec_label: str
@@ -65,6 +67,8 @@ pub fn SharedScreen.new(width: u64, height: u64) -> SharedScreen {
         height: h,
         // The worker publishes pixels after the first display update.
         rgba: [],
+        rgba_rev: 0,
+        next_publish_rev: 0,
         frame_rev: 0,
         frames_decoded: 0,
         codec_label: "idle",
@@ -323,6 +327,17 @@ priv fn apply_input_cmd(mut client: rdp.Client, mut mods: RemoteInput, cmd: Inpu
     }
 }
 
+priv const PUBLISH_RING: u64 = 4
+
+priv struct PublishSlot {
+    priv rev: u64 = 0
+    priv full: bool = false
+    priv len: u64 = 0
+    priv rects: [DirtyRect; 32] = [DirtyRect { left: 0, top: 0, right: 0, bottom: 0 }; 32]
+}
+
+// Compatibility path for direct callers that only hold a staging Vec. It always
+// performs a full copy because it has no persistent ring/staging revision state.
 priv fn publish_frame_buffered(
     screen: Shared<Mutex<SharedScreen>>,
     fb: Framebuffer,
@@ -338,29 +353,145 @@ priv fn publish_frame_buffered(
         s.height = fb.height
         staging_rgba = std.mem.replace(mut s.rgba, move staging_rgba)
         s.frame_rev += 1
+        // Legacy publishes have no ring history, so never tag their buffer as a
+        // valid partial-copy base for a state-based publisher.
+        s.rgba_rev = 0
         s.frames_decoded = fb.frames_decoded
         s.codec_label = fb.last_codec.clone()
     }
 }
 
+priv fn copy_rect_same_width(mut dst: Vec<u8>, src: [u8], width: u64, height: u64, r: DirtyRect) {
+    if width == 0 || height == 0 { return }
+    let l = std.num.min(r.left, width)
+    let t = std.num.min(r.top, height)
+    let rr = std.num.min(r.right, width)
+    let b = std.num.min(r.bottom, height)
+    if rr <= l || b <= t { return }
+    let stride = width * 4
+    let row_bytes = (rr - l) * 4
+    if l == 0 && rr == width {
+        let start = t * stride
+        let n = (b - t) * stride
+        if start + n <= dst.len() && start + n <= src.len() {
+            let _ = std.slice.copy_bytes(mut dst.slice_mut(start, start + n), src[start..(start + n)])
+        }
+        return
+    }
+    let rows = b - t
+    let row: u64 = 0
+    while row < rows {
+        let off = (t + row) * stride + l * 4
+        if off + row_bytes > dst.len() || off + row_bytes > src.len() { break }
+        let _ = std.slice.copy_bytes(mut dst.slice_mut(off, off + row_bytes), src[off..(off + row_bytes)])
+        row += 1
+    }
+}
+
+// Triple-buffer-aware partial publish. Every buffer carries the publish revision
+// it reflects (staging_rev / SharedScreen.rgba_rev / UI upload_rev); the ring of
+// recent dirty-rect lists lets staging catch up by copying only changed rects.
+priv fn publish_frame_buffered_state(
+    screen: Shared<Mutex<SharedScreen>>,
+    mut fb: Framebuffer,
+    mut p: FramePublisher,
+) {
+    let fb_w = fb.width
+    let fb_h = fb.height
+    let n = fb.rgba.len()
+    let next_rev = p.publish_rev + 1
+    let slot = next_rev % PUBLISH_RING
+    let dfull = fb.damage.full
+    let dlen = if dfull { 0u64 } else { fb.damage.len }
+    let damage_empty = !dfull && dlen == 0
+    p.ring[slot].rev = next_rev
+    p.ring[slot].full = dfull
+    p.ring[slot].len = dlen
+    if !dfull {
+        let i: u64 = 0
+        while i < dlen {
+            p.ring[slot].rects[i] = fb.damage.rects[i]
+            i += 1
+        }
+    }
+    damage_clear(mut fb.damage)
+    if p.staging.len() != n {
+        std.Vec.resize_u8(mut p.staging, n, 0)
+        p.staging_rev = 0
+    }
+    let base_rev = p.staging_rev
+    let can_partial = !damage_empty
+        && n == fb_w * fb_h * 4
+        && base_rev > 0
+        && next_rev > base_rev
+        && next_rev - base_rev <= PUBLISH_RING
+    if can_partial {
+        let r: u64 = base_rev + 1
+        while r <= next_rev {
+            let si = r % PUBLISH_RING
+            if p.ring[si].rev != r || p.ring[si].full {
+                can_partial = false
+                break
+            }
+            r += 1
+        }
+    }
+    if can_partial {
+        let r: u64 = base_rev + 1
+        while r <= next_rev {
+            let si = r % PUBLISH_RING
+            let rlen = p.ring[si].len
+            let j: u64 = 0
+            while j < rlen {
+                let rect = p.ring[si].rects[j]
+                copy_rect_same_width(mut p.staging, fb.rgba.view_of(), fb_w, fb_h, rect)
+                j += 1
+            }
+            r += 1
+        }
+    } else {
+        let _ = std.slice.copy_bytes(mut p.staging.slice_mut(0, n), fb.rgba.view_of()[0..n])
+    }
+    p.publish_rev = next_rev
+    p.staging_rev = next_rev
+    let fdec = fb.frames_decoded
+    let codec = fb.last_codec.clone()
+    Shared.with_mutex(screen) { mut s =>
+        s.width = fb_w
+        s.height = fb_h
+        let old_pixels = std.mem.replace(mut s.rgba, move p.staging)
+        let old_rev = s.rgba_rev
+        s.rgba_rev = next_rev
+        s.next_publish_rev = next_rev
+        s.frame_rev += 1
+        s.frames_decoded = fdec
+        s.codec_label = codec
+        p.staging = move old_pixels
+        p.staging_rev = old_rev
+    }
+}
+
 // Decode every update and acknowledge each EGFX frame immediately. Only the
-// full-frame copy to the window is rate limited, including for tiled bitmaps.
+// buffered publish to the window is rate limited, including for tiled bitmaps.
 priv struct FramePublisher {
     priv staging: Vec<u8> = []
     priv pending: bool = false
     priv next_ns: u64 = 0
+    priv staging_rev: u64 = 0
+    priv publish_rev: u64 = 0
+    priv ring: [PublishSlot; 4] = [PublishSlot {}, PublishSlot {}, PublishSlot {}, PublishSlot {}]
 }
 
 // Wake at the next presentation deadline even if the server goes silent.
 priv fn flush_frame_if_due(
     mut p: FramePublisher,
     screen: Shared<Mutex<SharedScreen>>,
-    fb: Framebuffer,
+    mut fb: Framebuffer,
     now: u64,
 ) -> u64 {
     if !p.pending { return POLL_TIMEOUT_NS }
     if now < p.next_ns { return std.num.min(POLL_TIMEOUT_NS, p.next_ns - now) }
-    publish_frame_buffered(screen, fb, mut p.staging)
+    publish_frame_buffered_state(screen, mut fb, mut p)
     p.pending = false
     p.next_ns = now + VIEWER_REFRESH_NS
     POLL_TIMEOUT_NS
@@ -485,15 +616,20 @@ priv fn run_connected_loop(
 ) needs { wire.Transport, std.sys.Clock, std.sys.Poll, std.Log } {
     let (w, h) = client.desktop_size()
     let fb = Framebuffer.new(w.to_u64(), h.to_u64())
-    let publisher = FramePublisher {}
     let replies = GraphicsReplies {}
-    Shared.with_mutex(screen) { mut s =>
+    let base_publish_rev = Shared.with_mutex(screen) { mut s =>
         // Do not upload a blank desktop or reuse a previous session's pixels.
         s.width = fb.width
         s.height = fb.height
         s.rgba.clear()
+        s.rgba_rev = 0
         s.connected = true
+        s.next_publish_rev
     }
+    let publisher = FramePublisher {}
+    // Revisions stay monotonic for the lifetime of SharedScreen so a stale UI
+    // buffer from an earlier connection can never alias a new publish revision.
+    publisher.publish_rev = base_publish_rev
 
     let poller = match (try std.sys.Poll.open()) {
         .Ok(p) => p
@@ -578,7 +714,7 @@ priv fn run_connected_loop(
 
         // Check the deadline even on a continuously readable connection.
         let timeout = if publisher.pending {
-            flush_frame_if_due(mut publisher, screen, fb, std.sys.Clock.now())
+            flush_frame_if_due(mut publisher, screen, mut fb, std.sys.Clock.now())
         } else { POLL_TIMEOUT_NS }
         // Drain queued events and buffered bytes before waiting on the socket.
         let sock_ready = client.has_buffered_data()
