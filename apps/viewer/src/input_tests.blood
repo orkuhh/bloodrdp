@@ -20,7 +20,7 @@ test "connection password stays masked through typing, IME, selection and deleti
     assert app.password.value == "pw!Ł🙂"
     scene.input_with(mut app, .Key { key: .Backspace }, draw_app, on_msg)
     assert app.password.value == "pw!Ł" && app.password.mask.value == "****"
-    let range = ui.FieldSelection { anchor: 4, caret: 2 }
+    let range = ui.doc.Selection { anchor: 4, caret: 2 }
     edit_password(mut app.password, ui.FieldChange { operation: .Select, selection: range })
     assert app.password.mask.selected() == "**"
     edit_password(mut app.password, ui.FieldChange { operation: .Paste, selection: range, text: "á*" })
@@ -28,7 +28,7 @@ test "connection password stays masked through typing, IME, selection and deleti
     edit_password(mut app.password, ui.FieldChange { operation: .Backspace, selection: app.password.mask.selection })
     edit_password(mut app.password, ui.FieldChange { operation: .Backspace, selection: app.password.mask.selection })
     assert app.password.value == "pw" && app.password.mask.value == "**"
-    edit_password(mut app.password, ui.FieldChange { operation: .Undo, selection: ui.FieldSelection {} })
+    edit_password(mut app.password, ui.FieldChange { operation: .Undo, selection: ui.doc.Selection {} })
     let .Ok(params) = make_connect_params(app) else { assert false; return }
     assert params.password == "pw"
 }

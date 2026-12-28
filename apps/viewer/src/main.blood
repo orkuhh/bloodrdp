@@ -522,8 +522,8 @@ priv fn route_ui_event(
             .On { msg } => {
                 let sink = ui.dispatch_prepare(mut w)
                 let sink2 = on_msg(mut app, move msg, move sink)
-                ui.dispatch_commit(mut w, move sink2)
-                pump = .Draw
+                ui.dispatch_enqueue(mut w, move sink2)
+                pump = drv.after_on(mut w)
             }
         }
     }

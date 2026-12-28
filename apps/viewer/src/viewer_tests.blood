@@ -135,7 +135,7 @@ test "headless UI connect screen renders cleanly and handles Msg transitions" {
     cmds = on_msg(mut app, .SetHost("rdp.example.com"), move cmds)
     cmds = on_msg(mut app, .ToggleNla, move cmds)
     cmds = on_msg(mut app, .Connect, move cmds)
-    ui.dispatch_commit(mut scene, move cmds)
+    ui.dispatch_enqueue(mut scene, move cmds)
     assert app.target.host == "rdp.example.com"
     assert !app.use_nla
     assert app.want_connect

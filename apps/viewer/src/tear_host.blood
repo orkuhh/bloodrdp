@@ -561,7 +561,7 @@ priv fn vui_act(mut st: VUiState, op: str) {
                 st.last_fail_msg = "ToggleRfx did not flip enable_rfx"
             }
         }
-        ui.dispatch_commit(mut scene, move cmds)
+        ui.dispatch_enqueue(mut scene, move cmds)
     } else if op == "render_connect" {
         st.app.connected = false
         let sh = ui.Window.headless(.Dark)
