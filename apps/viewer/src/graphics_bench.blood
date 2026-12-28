@@ -27,3 +27,176 @@ pub fn bench_egfx_scroll(mut b: std.perf.Bencher) -> u64 {
     }
     checksum
 }
+
+priv fn gbench_push_create(mut out: std.bytes.Bytes, sid: u16, w: u16, h: u16) {
+    out.push_u16_le(rdpegfx.CMD_CREATE_SURFACE)
+    out.push_u16_le(0)
+    out.push_u32_le(15)
+    out.push_u16_le(sid)
+    out.push_u16_le(w)
+    out.push_u16_le(h)
+    out.push_byte(rdpegfx.PIXEL_FORMAT_XRGB8888)
+}
+
+priv fn gbench_push_map(mut out: std.bytes.Bytes, sid: u16, x: u32, y: u32) {
+    out.push_u16_le(rdpegfx.CMD_MAP_SURFACE_TO_OUTPUT)
+    out.push_u16_le(0)
+    out.push_u32_le(20)
+    out.push_u16_le(sid)
+    out.push_u16_le(0)
+    out.push_u32_le(x)
+    out.push_u32_le(y)
+}
+
+priv fn gbench_push_end_frame(mut out: std.bytes.Bytes, fid: u32) {
+    out.push_u16_le(rdpegfx.CMD_END_FRAME)
+    out.push_u16_le(0)
+    out.push_u32_le(12)
+    out.push_u32_le(fid)
+}
+
+/// Two opposite-corner 16x16 EGFX fills on a 4K mapped surface, including EndFrame present.
+pub fn bench_egfx_sparse_corners_4k(mut b: std.perf.Bencher) -> u64 {
+    b.set_bytes_per_iter(2 * 16 * 16 * 4)
+    let fb = Framebuffer.new(3840, 2160)
+    let setup = std.bytes.Bytes.new()
+    gbench_push_create(mut setup, 1, 3840, 2160)
+    gbench_push_map(mut setup, 1, 0, 0)
+    let batch = std.bytes.Bytes.new()
+    let corners: [rdpegfx.Rect; 2] = [
+        rdpegfx.Rect { left: 0, top: 0, right: 16, bottom: 16 },
+        rdpegfx.Rect { left: 3824, top: 2144, right: 3840, bottom: 2160 },
+    ]
+    let fill = rdpegfx.build_solid_fill(
+        1,
+        rdpegfx.Color32 { b: 3, g: 2, r: 1, xa: 255 },
+        corners,
+    )
+    batch.push_bytes(fill.view_of())
+    gbench_push_end_frame(mut batch, 1)
+    let acks: Vec<u32> = Vec.with_capacity(4)
+    let checksum: u64 = 0
+    provide { std.Log.Null } {
+        let _ = fb.apply_graphics_pdus(setup.view_of())
+        while b.step() {
+            if fb.apply_graphics_pdus_into(batch.view_of(), mut acks) {
+                checksum += fb.rgba[0].to_u64()
+                checksum += fb.rgba[(3840 * 2160 - 1) * 4].to_u64()
+            }
+        }
+    }
+    checksum
+}
+
+/// Isolated steady-state sparse 16x16 publish through FramePublisher + SharedScreen + UI swap.
+pub fn bench_publish_sparse_16x16_4k(mut b: std.perf.Bencher) -> u64 {
+    let checksum: u64 = 0
+    b.set_bytes_per_iter(16 * 16 * 4)
+    provide { std.Log.Null } {
+        let fb = Framebuffer.new(3840, 2160)
+        let screen = Shared.new_mutex(SharedScreen.new(3840, 2160))
+        defer Shared.release_mutex_with(move screen) { move s => SharedScreen.cleanup(move s) }
+        let publisher = FramePublisher {}
+        let upload_buf: Vec<u8> = []
+        let now: u64 = 0
+        for _ in 0..4 {
+            fb.rgba[0] = fb.rgba[0] ^ 1
+            publisher.pending = true
+            now += VIEWER_REFRESH_NS
+            let _ = flush_frame_if_due(mut publisher, screen, fb, now)
+            Shared.with_mutex(screen) { mut s =>
+                upload_buf = std.mem.replace(mut s.rgba, move upload_buf)
+            }
+        }
+        while b.step() {
+            fb.rgba[0] = fb.rgba[0] ^ 1
+            publisher.pending = true
+            now += VIEWER_REFRESH_NS
+            let _ = flush_frame_if_due(mut publisher, screen, fb, now)
+            Shared.with_mutex(screen) { mut s =>
+                upload_buf = std.mem.replace(mut s.rgba, move upload_buf)
+            }
+            if upload_buf.len() > 0 {
+                checksum += upload_buf[0].to_u64()
+            }
+        }
+    }
+    checksum
+}
+
+/// Full 4K sparse pipeline: two corner fills + present + buffered publish + UI swap.
+pub fn bench_publish_sparse_corners_4k(mut b: std.perf.Bencher) -> u64 {
+    let checksum: u64 = 0
+    b.set_bytes_per_iter(2 * 16 * 16 * 4)
+    provide { std.Log.Null } {
+        let fb = Framebuffer.new(3840, 2160)
+        let screen = Shared.new_mutex(SharedScreen.new(3840, 2160))
+        defer Shared.release_mutex_with(move screen) { move s => SharedScreen.cleanup(move s) }
+        let publisher = FramePublisher {}
+        let upload_buf: Vec<u8> = []
+        let setup = std.bytes.Bytes.new()
+        gbench_push_create(mut setup, 1, 3840, 2160)
+        gbench_push_map(mut setup, 1, 0, 0)
+        let batch = std.bytes.Bytes.new()
+        let corners: [rdpegfx.Rect; 2] = [
+            rdpegfx.Rect { left: 0, top: 0, right: 16, bottom: 16 },
+            rdpegfx.Rect { left: 3824, top: 2144, right: 3840, bottom: 2160 },
+        ]
+        let fill = rdpegfx.build_solid_fill(
+            1,
+            rdpegfx.Color32 { b: 3, g: 2, r: 1, xa: 255 },
+            corners,
+        )
+        batch.push_bytes(fill.view_of())
+        gbench_push_end_frame(mut batch, 1)
+        let acks: Vec<u32> = Vec.with_capacity(4)
+        let _ = fb.apply_graphics_pdus(setup.view_of())
+        let now: u64 = 0
+        for _ in 0..4 {
+            let _ = fb.apply_graphics_pdus_into(batch.view_of(), mut acks)
+            publisher.pending = true
+            now += VIEWER_REFRESH_NS
+            let _ = flush_frame_if_due(mut publisher, screen, fb, now)
+            Shared.with_mutex(screen) { mut s =>
+                upload_buf = std.mem.replace(mut s.rgba, move upload_buf)
+            }
+        }
+        while b.step() {
+            let _ = fb.apply_graphics_pdus_into(batch.view_of(), mut acks)
+            publisher.pending = true
+            now += VIEWER_REFRESH_NS
+            let _ = flush_frame_if_due(mut publisher, screen, fb, now)
+            Shared.with_mutex(screen) { mut s =>
+                upload_buf = std.mem.replace(mut s.rgba, move upload_buf)
+            }
+            if upload_buf.len() > 0 {
+                checksum += upload_buf[0].to_u64()
+            }
+        }
+    }
+    checksum
+}
+
+/// Single-destination cross-surface 4K SurfaceToSurface blit (si != di).
+pub fn bench_egfx_cross_surface_4k(mut b: std.perf.Bencher) -> u64 {
+    let fb = Framebuffer.new(3840, 2160)
+    let setup = std.bytes.Bytes.new()
+    gbench_push_create(mut setup, 1, 3840, 2160)
+    gbench_push_create(mut setup, 2, 3840, 2160)
+    let s2s = rdpegfx.build_surface_to_surface(
+        1,
+        2,
+        rdpegfx.Rect { left: 0, top: 0, right: 3840, bottom: 2160 },
+        [rdpegfx.Point { x: 0, y: 0 }],
+    )
+    let checksum: u64 = 0
+    b.set_bytes_per_iter(3840 * 2160 * 4)
+    provide { std.Log.Null } {
+        let _ = fb.apply_graphics_pdus(setup.view_of())
+        while b.step() {
+            let _ = fb.apply_graphics_pdus(s2s.view_of())
+            checksum += fb.surfaces[1].rgba[(3840 * 2160 - 1) * 4].to_u64()
+        }
+    }
+    checksum
+}
