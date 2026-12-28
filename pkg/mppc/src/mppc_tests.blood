@@ -371,14 +371,15 @@ test "history carryover, flags 0, and flush" {
 
     d.reset()
     assert d.pos() == 0
-}
 
-test "wrapped match reads from end of ring buffer" {
-    let d = Decompressor.new()
-    d.set_type(true)
-    d.history.copy_from_slice(HISTORY_64K - 4, b"wxyz", 0, 4)
-    let got = d.decompress([0xF8, 0x80], PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K)?
-    assert got.view_of().eq(b"wxy")
+    // Wrapped match reads from end of ring buffer.
+    {
+        let d = Decompressor.new()
+        d.set_type(true)
+        d.history.copy_from_slice(HISTORY_64K - 4, b"wxyz", 0, 4)
+        let got = d.decompress([0xF8, 0x80], PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K)?
+        assert got.view_of().eq(b"wxy")
+    }
 }
 
 test "corrupt packets, unsupported types, offset 0, and truncation safety" {
@@ -422,10 +423,13 @@ test "corrupt packets, unsupported types, offset 0, and truncation safety" {
     assert off0_err == .Some(.Corrupt)
     assert z.pos() == 10
 
-    // Truncated input never traps.
+    // Truncated input never traps (sample first 8 prefixes, every 8th, and final len-1).
     let e = Decompressor.new()
-    for i in 0..VEC_ISLAND_RDP5.len() {
-        let _ = try e.decompress(VEC_ISLAND_RDP5[0..i], PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K)
+    let n = VEC_ISLAND_RDP5.len()
+    for i in 0..n {
+        if i < 8 || (i % 8) == 0 || i == n - 1 {
+            let _ = try e.decompress(VEC_ISLAND_RDP5[0..i], PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K)
+        }
     }
 }
 

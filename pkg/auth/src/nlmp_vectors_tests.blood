@@ -42,7 +42,7 @@ priv fn nlmp_want_data() -> [u8; 18] {
     ]
 }
 
-test "ms-nlmp 4.2.4 example responses and key exchange" {
+test "ms-nlmp 4.2.4 example responses, key exchange, determinism, and version field" {
     let ctx = NtlmContext.new("Domain", "User", "Password")
     let want_ntowf: [u8; 16] = [
         0x0C, 0x86, 0x8A, 0x40, 0x3B, 0xFD, 0x7A, 0x93,
@@ -113,6 +113,54 @@ test "ms-nlmp 4.2.4 example responses and key exchange" {
     assert std.bytes.eq(sealed.view_of()[16..], nlmp_want_data())
     sec.wipe()
     ctx.wipe()
+
+    {
+        let flags_list: [u32; 2] = [FLAG_NEGOTIATE_UNICODE, FLAG_NEGOTIATE_UNICODE | FLAG_NEGOTIATE_VERSION]
+        let wants: [[u8; 8]; 2] = [[0; 8], NTLM_VERSION_BYTES]
+
+        for i in 0..2 {
+            let challenge = build_valid_challenge(b"", 56)
+            write_u32_le(mut challenge.items.slice_mut(0, challenge.len()), 20, flags_list[i])
+            let ctx = NtlmContext.new("CORP", "alice", "SecretPass1!")
+            let _ = ctx.negotiate_message()
+            let (auth_msg, sec) = ctx.authenticate_message_with(challenge, [0x01; 8], [0; 8])?
+            assert read_u32_le(auth_msg, 16) == 88
+            assert std.bytes.eq(auth_msg.view_of()[64..72], wants[i])
+            sec.wipe()
+            ctx.wipe()
+        }
+    }
+
+    {
+        let sn = nlmp_server_name()
+        let challenge = std.bytes.Bytes.with_capacity(56 + sn.len())
+        challenge.push_bytes(NTLM_SIGNATURE)
+        challenge.push_u32_le(2)
+        challenge.push_u64_le(0)
+        challenge.push_u32_le(FLAG_NEGOTIATE_UNICODE | FLAG_NEGOTIATE_KEY_EXCH)
+        challenge.push_bytes(nlmp_server_challenge())
+        challenge.push_u64_le(0)
+        challenge.push_u16_le(sn.len().to_u16())
+        challenge.push_u16_le(sn.len().to_u16())
+        challenge.push_u32_le(56)
+        challenge.push_u64_le(0)
+        challenge.push_bytes(sn)
+
+        let c1 = NtlmContext.new("Domain", "User", "Password")
+        let c2 = NtlmContext.new("Domain", "User", "Password")
+        let _ = c1.negotiate_message()
+        let _ = c2.negotiate_message()
+        let (m1, s1) = c1.authenticate_message_with(challenge, nlmp_client_challenge(), nlmp_time())?
+        let (m2, s2) = c2.authenticate_message_with(challenge, nlmp_client_challenge(), nlmp_time())?
+        assert std.bytes.eq(m1, m2)
+        let t1 = s1.gss_encrypt(b"hello")
+        let t2 = s2.gss_encrypt(b"hello")
+        assert std.bytes.eq(t1, t2)
+        s1.wipe()
+        s2.wipe()
+        c1.wipe()
+        c2.wipe()
+    }
 }
 
 test "ms-nlmp 4.2.4.4 example gss seal and key derivation" {
@@ -145,35 +193,4 @@ test "ms-nlmp 4.2.4.4 example gss seal and key derivation" {
     let plain = sec.unseal(out)?
     assert wire.decode_utf16_le(plain) == "Plaintext"
     sec.wipe()
-}
-
-test "authenticate_message_with is deterministic" {
-    let sn = nlmp_server_name()
-    let challenge = std.bytes.Bytes.with_capacity(56 + sn.len())
-    challenge.push_bytes(NTLM_SIGNATURE)
-    challenge.push_u32_le(2)
-    challenge.push_u64_le(0)
-    challenge.push_u32_le(FLAG_NEGOTIATE_UNICODE | FLAG_NEGOTIATE_KEY_EXCH)
-    challenge.push_bytes(nlmp_server_challenge())
-    challenge.push_u64_le(0)
-    challenge.push_u16_le(sn.len().to_u16())
-    challenge.push_u16_le(sn.len().to_u16())
-    challenge.push_u32_le(56)
-    challenge.push_u64_le(0)
-    challenge.push_bytes(sn)
-
-    let c1 = NtlmContext.new("Domain", "User", "Password")
-    let c2 = NtlmContext.new("Domain", "User", "Password")
-    let _ = c1.negotiate_message()
-    let _ = c2.negotiate_message()
-    let (m1, s1) = c1.authenticate_message_with(challenge, nlmp_client_challenge(), nlmp_time())?
-    let (m2, s2) = c2.authenticate_message_with(challenge, nlmp_client_challenge(), nlmp_time())?
-    assert std.bytes.eq(m1, m2)
-    let t1 = s1.gss_encrypt(b"hello")
-    let t2 = s2.gss_encrypt(b"hello")
-    assert std.bytes.eq(t1, t2)
-    s1.wipe()
-    s2.wipe()
-    c1.wipe()
-    c2.wipe()
 }

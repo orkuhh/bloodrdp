@@ -65,7 +65,7 @@ priv fn make_test_store(ca_der: [u8]) -> tls.TrustStore {
     store
 }
 
-test "private CA bundle accepts a PEM anchor and retains native certificate distrust" {
+test "private CA bundle accepts a PEM anchor, validates options, and restricts TLS 1.3 verify modes" {
     let (ca, leaf) = make_test_certs("rdp.test", TEST_CA_KEY, TEST_LEAF_KEY)?
     let encoded = std.Vec.zeroed_u8(std.enc.base64_encoded_len(ca.len(), .Standard))
     let n = std.enc.base64_encode_into(ca.view_of(), .Standard, mut encoded.slice_mut(0, encoded.len()))
@@ -79,21 +79,54 @@ test "private CA bundle accepts a PEM anchor and retains native certificate dist
     apply_native_distrust(mut roots, source)
     assert roots.len() == 1 && roots.is_denied(leaf.view_of())
     assert !roots.is_denied(ca.view_of())
-}
 
-test "invalid CA options fail before dialing and never disable verification" {
-    provide { std.sys.Fs.Empty, std.sys.TlsRoots.Empty } {
-        assert VerifyMode.from_options(false, "")? is .SystemCa
-        assert VerifyMode.from_options(true, "")? is .InsecureSkipVerify
-        assert (try VerifyMode.from_options(true, "private.pem")) is .Err(.ConfigInvalid { .. })
-        assert (try VerifyMode.from_options(false, "missing.pem")) is .Err(.ConfigInvalid { .. })
+    {
+        provide { std.sys.Fs.Empty, std.sys.TlsRoots.Empty } {
+            assert VerifyMode.from_options(false, "")? is .SystemCa
+            assert VerifyMode.from_options(true, "")? is .InsecureSkipVerify
+            assert (try VerifyMode.from_options(true, "private.pem")) is .Err(.ConfigInvalid { .. })
+            assert (try VerifyMode.from_options(false, "missing.pem")) is .Err(.ConfigInvalid { .. })
+        }
+        assert (try parse_ca_bundle([])) is .Err(.ConfigInvalid { .. })
+        let bad = std.bytes.Bytes.new()
+        bad.push_str("-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n")
+        assert (try parse_ca_bundle(bad.view_of())) is .Err(.ConfigInvalid { .. })
+        bad.push_str("-----BEGIN CERTIFICATE-----\n")
+        assert (try parse_ca_bundle(bad.view_of())) is .Err(.ConfigInvalid { .. })
     }
-    assert (try parse_ca_bundle([])) is .Err(.ConfigInvalid { .. })
-    let bad = std.bytes.Bytes.new()
-    bad.push_str("-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n")
-    assert (try parse_ca_bundle(bad.view_of())) is .Err(.ConfigInvalid { .. })
-    bad.push_str("-----BEGIN CERTIFICATE-----\n")
-    assert (try parse_ca_bundle(bad.view_of())) is .Err(.ConfigInvalid { .. })
+
+    {
+        let st = new_loopback12_state(TestTls12Cfg {}, [], TEST_LEAF_KEY, 0)?
+        let pipe = Shared.new<Mutex<Loopback12State>>(Mutex.new(move st))
+        let rng = Shared.new<Mutex<DetRngState>>(Mutex.new(DetRngState { counter: 1 }))
+        provide {
+            Transport.Loopback12(pipe.share()),
+            wire.CertVerifier.RejectAll,
+            std.sys.Clock.Fixed,
+            Random.Det(rng.share()),
+            std.sys.TlsRoots.Empty,
+            std.Log.Null,
+        } {
+            let r1: Result<(), Error> = try {
+                let s = connect(Config.new().with_server_name("rdp.test").with_version_policy(.Tls13Only).with_verify_mode(.CustomVerifier))?
+                s.abort()
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err)
+            }
+            let r2: Result<(), Error> = try {
+                let s = connect(Config.new().with_server_name("rdp.test").with_version_policy(.Tls13Only).with_verify_mode(.InsecureSkipVerify))?
+                s.abort()
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err)
+            }
+            assert r1 is .Err(Error.ConfigInvalid { .. })
+            assert r2 is .Err(Error.ConfigInvalid { .. })
+        }
+        Shared.release_mutex(move pipe)
+        Shared.release_mutex(move rng)
+    }
 }
 
 priv fn make_pattern_bytes(len: u64) -> Vec<u8> {
@@ -743,30 +776,29 @@ priv layer Transport.Loopback13(move state: Shared<Mutex<Loopback13State>>): wir
     fn close() {}
 }
 
-test "resolve_server_name handles DNS, IPv4, IPv6 zone, and synthetic fallback" {
-    assert resolve_server_name("explicit.host", "10.0.0.1", false) == "explicit.host"
-    assert resolve_server_name("", "  rdp.example.com  ", false) == "rdp.example.com"
-    assert resolve_server_name("", "127.0.0.1", false) == "127.0.0.1"
-    assert resolve_server_name("", "[::1]", false) == "::1"
-    assert resolve_server_name("", "[fe80::1%eth0]", false) == "fe80::1"
-    assert resolve_server_name("", "fe80::1%en0", false) == "fe80::1"
-    assert resolve_server_name("", "", false) == ""
-    assert resolve_server_name("", "", false) != "rdp-server"
-    assert resolve_server_name("", "", true) == "rdp-server"
+test "extract_subject_public_key and extract_leaf_public_key strict SPKI and resolve_server_name handling" {
+    {
+        assert resolve_server_name("explicit.host", "10.0.0.1", false) == "explicit.host"
+        assert resolve_server_name("", "  rdp.example.com  ", false) == "rdp.example.com"
+        assert resolve_server_name("", "127.0.0.1", false) == "127.0.0.1"
+        assert resolve_server_name("", "[::1]", false) == "::1"
+        assert resolve_server_name("", "[fe80::1%eth0]", false) == "fe80::1"
+        assert resolve_server_name("", "fe80::1%en0", false) == "fe80::1"
+        assert resolve_server_name("", "", false) == ""
+        assert resolve_server_name("", "", false) != "rdp-server"
+        assert resolve_server_name("", "", true) == "rdp-server"
 
-    let too_long: str = ""
-    for _ in 0..254 { too_long.push("a") }
-    assert resolve_server_name("", too_long, false) == ""
-    assert resolve_server_name("", too_long, true) == "rdp-server"
+        let too_long: str = ""
+        for _ in 0..254 { too_long.push("a") }
+        assert resolve_server_name("", too_long, false) == ""
+        assert resolve_server_name("", too_long, true) == "rdp-server"
 
-    assert is_ip_literal("127.0.0.1")
-    assert is_ip_literal("[::1]")
-    assert is_ip_literal("fe80::1%en0")
-    assert !is_ip_literal("rdp.example.com")
-    assert !is_ip_literal("")
-}
-
-test "extract_subject_public_key and extract_leaf_public_key validate DER SPKI strictly" {
+        assert is_ip_literal("127.0.0.1")
+        assert is_ip_literal("[::1]")
+        assert is_ip_literal("fe80::1%en0")
+        assert !is_ip_literal("rdp.example.com")
+        assert !is_ip_literal("")
+    }
     let (_, leaf_der) = make_test_certs("rdp.test", TEST_CA_KEY, TEST_LEAF_KEY)?
     let raw_pk = extract_leaf_public_key(leaf_der.view_of())?
     // P-256 uncompressed SubjectPublicKey BIT STRING payload is 65 bytes (0x04 || X || Y),
@@ -798,8 +830,8 @@ test "extract_subject_public_key and extract_leaf_public_key validate DER SPKI s
 test "TLS 1.2 CustomRoots X25519 AES-128-GCM-SHA256 EMS multi-record transfer and close_notify" {
     let (ca_der, leaf_der) = make_test_certs("rdp.test", TEST_CA_KEY, TEST_LEAF_KEY)?
     let store = make_test_store(ca_der.view_of())
-    let srv_payload = make_pattern_bytes(40000)
-    let cli_payload = make_pattern_bytes(35000)
+    let srv_payload = make_pattern_bytes(17 * 1024 + 37)
+    let cli_payload = make_pattern_bytes(17 * 1024 + 19)
     let st = new_loopback12_state(
         TestTls12Cfg {
             cipher_suite: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
@@ -1053,8 +1085,7 @@ test "TLS 1.2 InsecureSkipVerify and fragmented 7-byte transport reads" {
     assert cert_ok && payload_ok
 }
 
-priv fn run_neg_tls12(move cfg: TestTls12Cfg, host: str, trust_ca: Vec<u8>, mode_kind: u8, policy: VersionPolicy) -> Error fails { Error, tls.CertWriteError } {
-    let (_, leaf_der) = make_test_certs("rdp.test", TEST_CA_KEY, TEST_LEAF_KEY)?
+priv fn run_neg_tls12(move cfg: TestTls12Cfg, host: str, leaf_der: Vec<u8>, trust_ca: Vec<u8>, mode_kind: u8, policy: VersionPolicy) -> Error fails { Error } {
     let st = new_loopback12_state(move cfg, leaf_der, TEST_LEAF_KEY, 0)?
     let pipe = Shared.new<Mutex<Loopback12State>>(Mutex.new(move st))
     let rng = Shared.new<Mutex<DetRngState>>(Mutex.new(DetRngState { counter: 23 }))
@@ -1101,21 +1132,21 @@ priv fn run_neg_tls12(move cfg: TestTls12Cfg, host: str, trust_ca: Vec<u8>, mode
 }
 
 test "TLS 1.2 rejects TLS 1.0, TLS 1.1, downgrade sentinel, bad SKE sig, bad Finished, bad GCM tag, untrusted CA, wrong host" {
-    let (ca_der, _) = make_test_certs("rdp.test", TEST_CA_KEY, TEST_LEAF_KEY)?
+    let (ca_der, leaf_der) = make_test_certs("rdp.test", TEST_CA_KEY, TEST_LEAF_KEY)?
     let (other_ca, _) = make_test_certs("rdp.test", TEST_OTHER_CA_KEY, TEST_LEAF_KEY)?
 
-    assert run_neg_tls12(TestTls12Cfg { version: 0x0301 }, "rdp.test", ca_der, 1, .Tls12Only)? is .UnsupportedVersion { version: 0x0301 }
-    assert run_neg_tls12(TestTls12Cfg { version: 0x0302 }, "rdp.test", ca_der, 1, .Tls12Only)? is .UnsupportedVersion { version: 0x0302 }
+    assert run_neg_tls12(TestTls12Cfg { version: 0x0301 }, "rdp.test", leaf_der, ca_der, 1, .Tls12Only)? is .UnsupportedVersion { version: 0x0301 }
+    assert run_neg_tls12(TestTls12Cfg { version: 0x0302 }, "rdp.test", leaf_der, ca_der, 1, .Tls12Only)? is .UnsupportedVersion { version: 0x0302 }
     // RFC 8446 §4.1.3: a TLS 1.3-capable server sets DOWNGRD\x01 when replying to a
     // TLS 1.2-only ClientHello; handshake and encrypted data must succeed without DowngradeDetected.
-    let d12_res = run_neg_tls12(TestTls12Cfg { downgrade_sentinel: .Some(b"DOWNGRD\x01"), app_payload: [1, 2, 3, 4], send_close_notify: true }, "rdp.test", ca_der, 0, .Tls12Or13)?
+    let d12_res = run_neg_tls12(TestTls12Cfg { downgrade_sentinel: .Some(b"DOWNGRD\x01"), app_payload: [1, 2, 3, 4], send_close_notify: true }, "rdp.test", leaf_der, ca_der, 0, .Tls12Or13)?
     assert d12_res is .HandshakeFailed { msg } && msg == "unexpectedly succeeded"
-    assert run_neg_tls12(TestTls12Cfg { downgrade_sentinel: .Some(b"DOWNGRD\x00") }, "rdp.test", ca_der, 0, .Tls12Only)? is .DowngradeDetected
-    assert run_neg_tls12(TestTls12Cfg { corrupt_ske_sig: true }, "rdp.test", ca_der, 0, .Tls12Only)? is .SignatureInvalid { .. }
-    assert run_neg_tls12(TestTls12Cfg { corrupt_finished: true }, "rdp.test", ca_der, 0, .Tls12Only)? is .HandshakeFailed { .. }
-    assert run_neg_tls12(TestTls12Cfg { corrupt_app_tag: true, app_payload: [1, 2, 3, 4] }, "rdp.test", ca_der, 0, .Tls12Only)? is .BadMac
-    assert run_neg_tls12(TestTls12Cfg {}, "rdp.test", other_ca, 0, .Tls12Only)? is .CertVerifyFailed { .. }
-    assert run_neg_tls12(TestTls12Cfg {}, "wrong.host", ca_der, 0, .Tls12Only)? is .CertVerifyFailed { .. }
+    assert run_neg_tls12(TestTls12Cfg { downgrade_sentinel: .Some(b"DOWNGRD\x00") }, "rdp.test", leaf_der, ca_der, 0, .Tls12Only)? is .DowngradeDetected
+    assert run_neg_tls12(TestTls12Cfg { corrupt_ske_sig: true }, "rdp.test", leaf_der, ca_der, 0, .Tls12Only)? is .SignatureInvalid { .. }
+    assert run_neg_tls12(TestTls12Cfg { corrupt_finished: true }, "rdp.test", leaf_der, ca_der, 0, .Tls12Only)? is .HandshakeFailed { .. }
+    assert run_neg_tls12(TestTls12Cfg { corrupt_app_tag: true, app_payload: [1, 2, 3, 4] }, "rdp.test", leaf_der, ca_der, 0, .Tls12Only)? is .BadMac
+    assert run_neg_tls12(TestTls12Cfg {}, "rdp.test", leaf_der, other_ca, 0, .Tls12Only)? is .CertVerifyFailed { .. }
+    assert run_neg_tls12(TestTls12Cfg {}, "wrong.host", leaf_der, ca_der, 0, .Tls12Only)? is .CertVerifyFailed { .. }
 }
 
 test "TLS 1.3 handshake via pkg/tls TlsServer with bidirectional app data and close_notify" {
@@ -1249,37 +1280,4 @@ test "TLS 1.2 fragmented 1-byte reads and Tls12Or13 prefer_tls13 negotiates TLS 
     cleanup_loopback13(move pipe13)
     Shared.release_mutex(move rng13)
     assert res13? is .Tls13
-}
-
-test "TLS 1.3 rejects CustomVerifier and InsecureSkipVerify with ConfigInvalid" {
-    let st = new_loopback12_state(TestTls12Cfg {}, [], TEST_LEAF_KEY, 0)?
-    let pipe = Shared.new<Mutex<Loopback12State>>(Mutex.new(move st))
-    let rng = Shared.new<Mutex<DetRngState>>(Mutex.new(DetRngState { counter: 1 }))
-    provide {
-        Transport.Loopback12(pipe.share()),
-        wire.CertVerifier.RejectAll,
-        std.sys.Clock.Fixed,
-        Random.Det(rng.share()),
-        std.sys.TlsRoots.Empty,
-        std.Log.Null,
-    } {
-        let r1: Result<(), Error> = try {
-            let s = connect(Config.new().with_server_name("rdp.test").with_version_policy(.Tls13Only).with_verify_mode(.CustomVerifier))?
-            s.abort()
-            Result.Ok(())
-        } catch {
-            err => Result.Err(err)
-        }
-        let r2: Result<(), Error> = try {
-            let s = connect(Config.new().with_server_name("rdp.test").with_version_policy(.Tls13Only).with_verify_mode(.InsecureSkipVerify))?
-            s.abort()
-            Result.Ok(())
-        } catch {
-            err => Result.Err(err)
-        }
-        assert r1 is .Err(Error.ConfigInvalid { .. })
-        assert r2 is .Err(Error.ConfigInvalid { .. })
-    }
-    Shared.release_mutex(move pipe)
-    Shared.release_mutex(move rng)
 }

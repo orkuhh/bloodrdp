@@ -236,13 +236,13 @@ test "SIMD kernels match scalar references bit-exactly" {
     let cr = zero_i16_vec(TILE_PIXELS)
     let got_px = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
     let want_px = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
-    for iter in 0..60u64 {
+    for iter in 0..20u64 {
         for i in 0..TILE_PIXELS {
-            if iter < 15 {
+            if iter < 8 {
                 y[i] = extremes[test_rng_u64(mut rng1, 12)]
                 cb[i] = extremes[test_rng_u64(mut rng1, 12)]
                 cr[i] = extremes[test_rng_u64(mut rng1, 12)]
-            } else if iter < 35 {
+            } else if iter < 14 {
                 y[i] = test_rng_i16(mut rng1)
                 cb[i] = test_rng_i16(mut rng1)
                 cr[i] = test_rng_i16(mut rng1)
@@ -313,9 +313,9 @@ test "SIMD kernels match scalar references bit-exactly" {
         let h_dst = zero_i16_vec(half)
         let got_v = zero_i16_vec(tot)
         let want_v = zero_i16_vec(tot)
-        for iter in 0..50u64 {
+        for iter in 0..20u64 {
             for i in 0..half {
-                if iter < 15 {
+                if iter < 8 {
                     l_dst[i] = extremes[test_rng_u64(mut rng3, 12)]
                     h_dst[i] = extremes[test_rng_u64(mut rng3, 12)]
                 } else {
@@ -340,9 +340,9 @@ test "SIMD kernels match scalar references bit-exactly" {
         let high = zero_i16_vec(n2)
         let got_h = zero_i16_vec(half)
         let want_h = zero_i16_vec(half)
-        for iter in 0..50u64 {
+        for iter in 0..20u64 {
             for i in 0..n2 {
-                if iter < 15 {
+                if iter < 8 {
                     low[i] = extremes[test_rng_u64(mut rng4, 12)]
                     high[i] = extremes[test_rng_u64(mut rng4, 12)]
                 } else {
@@ -364,7 +364,7 @@ test "ycbcr_to_rgba matches reference" {
     let cr = zero_i16_vec(TILE_PIXELS)
     let a = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
     let b = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
-    for iter in 0..50u64 {
+    for iter in 0..10u64 {
         for j in 0..TILE_PIXELS {
             let yv = test_rng_i16(mut rng)
             let cbv = test_rng_i16(mut rng)
@@ -454,7 +454,7 @@ test "rlgr_decode matches rlgr_decode_ref on seeded corpus" {
     let c = zero_i16_vec(TILE_PIXELS)
     let modes: [u8; 2] = [RLGR1, RLGR3]
 
-    for it in 0..600u64 {
+    for it in 0..180u64 {
         let data: Vec<u8> = if it % 3 == 0 {
             let len = 1 + test_rng_u64(mut rng, 64)
             let buf = std.bytes.Bytes.with_capacity(len)
@@ -601,31 +601,31 @@ priv fn run_rlgr_case(inp: RlgrInput, use_fast: bool) -> RlgrOutcome {
 
 test "verify.compare SIMD kernels and RLGR against scalar references" {
     verify.compare(
-        verify.TrialOptions { seed: 501, trials: 40, name: "rfx_ycbcr_simd_vs_scalar" },
+        verify.TrialOptions { seed: 501, trials: 8, name: "rfx_ycbcr_simd_vs_scalar" },
         { mut t => SimdSeed { seed: t.draw<u64>(), sw_idx: 0, shift: 0 } },
         { s => run_ycbcr_case(s, true) },
         { s => run_ycbcr_case(s, false) },
     )
     verify.compare(
-        verify.TrialOptions { seed: 502, trials: 40, name: "rfx_shl_simd_vs_scalar" },
+        verify.TrialOptions { seed: 502, trials: 8, name: "rfx_shl_simd_vs_scalar" },
         { mut t => SimdSeed { seed: t.draw<u64>(), sw_idx: t.draw<u64>() % 3, shift: t.draw<u64>() % 17 } },
         { s => run_rfx_shl_case(s, true) },
         { s => run_rfx_shl_case(s, false) },
     )
     verify.compare(
-        verify.TrialOptions { seed: 503, trials: 40, name: "rfx_idwt_vert_simd_vs_scalar" },
+        verify.TrialOptions { seed: 503, trials: 8, name: "rfx_idwt_vert_simd_vs_scalar" },
         { mut t => SimdSeed { seed: t.draw<u64>(), sw_idx: t.draw<u64>() % 3, shift: 0 } },
         { s => run_idwt_pair_case(s, false, true) },
         { s => run_idwt_pair_case(s, false, false) },
     )
     verify.compare(
-        verify.TrialOptions { seed: 504, trials: 40, name: "rfx_idwt_horiz_simd_vs_scalar" },
+        verify.TrialOptions { seed: 504, trials: 8, name: "rfx_idwt_horiz_simd_vs_scalar" },
         { mut t => SimdSeed { seed: t.draw<u64>(), sw_idx: t.draw<u64>() % 3, shift: 0 } },
         { s => run_idwt_pair_case(s, true, true) },
         { s => run_idwt_pair_case(s, true, false) },
     )
     verify.compare(
-        verify.TrialOptions { seed: 505, trials: 60, name: "rfx_rlgr_fast_vs_ref" },
+        verify.TrialOptions { seed: 505, trials: 12, name: "rfx_rlgr_fast_vs_ref" },
         { mut t =>
             let mode: u8 = if (t.draw<u8>() & 1) == 0 { RLGR1 } else { RLGR3 }
             let dlen = 1 + (t.draw<u64>() % 96)

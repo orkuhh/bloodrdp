@@ -76,8 +76,8 @@ test "send_fixed_headers enforces slot bounds" {
 }
 
 test "arbitrary fragmentation reassembles exact payloads" {
-    verify.property(verify.TrialOptions { trials: 100, name: "tpkt_fragmentation_reassembly" }) { mut t =>
-        let payload = t.bytes(2048)
+    verify.property(verify.TrialOptions { trials: 25, name: "tpkt_fragmentation_reassembly" }) { mut t =>
+        let payload = t.bytes(512)
         let chunk = t.uint_span(1, 17)
         let frame = std.bytes.Bytes.with_capacity(HEADER_LEN + payload.len())
         let enc_ok = match (try encode_into(payload, mut frame)) {

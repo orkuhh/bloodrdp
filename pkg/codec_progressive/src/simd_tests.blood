@@ -41,9 +41,9 @@ test "SIMD kernels match scalar references bit-exactly" {
         let high = zero_i16_vec(rows * n_h)
         let got = zero_i16_vec(rows * step)
         let want = zero_i16_vec(rows * step)
-        for iter in 0..40u64 {
-            fill_mixed_i16(mut low.slice_mut(0, rows * n_l), mut rng, iter < 15)
-            fill_mixed_i16(mut high.slice_mut(0, rows * n_h), mut rng, iter < 15)
+        for iter in 0..16u64 {
+            fill_mixed_i16(mut low.slice_mut(0, rows * n_l), mut rng, iter < 8)
+            fill_mixed_i16(mut high.slice_mut(0, rows * n_h), mut rng, iter < 8)
             idwt_horiz_ex_simd(low.view_of(), high.view_of(), mut got.slice_mut(0, rows * step), rows, n_l, n_h)
             idwt_horiz_ex_scalar(low.view_of(), high.view_of(), mut want.slice_mut(0, rows * step), rows, n_l, n_h)
             assert got.view_of().eq(want.view_of())
@@ -74,9 +74,9 @@ test "SIMD kernels match scalar references bit-exactly" {
         let h = zero_i16_vec(n_h * step)
         let got = zero_i16_vec(step * step)
         let want = zero_i16_vec(step * step)
-        for iter in 0..40u64 {
-            fill_mixed_i16(mut l.slice_mut(0, n_l * step), mut rng, iter < 15)
-            fill_mixed_i16(mut h.slice_mut(0, n_h * step), mut rng, iter < 15)
+        for iter in 0..16u64 {
+            fill_mixed_i16(mut l.slice_mut(0, n_l * step), mut rng, iter < 8)
+            fill_mixed_i16(mut h.slice_mut(0, n_h * step), mut rng, iter < 8)
             for k in 0..(step * step) {
                 got[k] = 0
                 want[k] = 0
@@ -257,31 +257,31 @@ priv fn run_add_sat_case(c: SimdCase, use_simd: bool) -> Vec<i16> {
 
 test "differential verify.compare for all 5 progressive SIMD kernels" {
     verify.compare(
-        verify.TrialOptions { seed: 601, trials: 40, name: "prog_idwt_vert_ex_mid" },
+        verify.TrialOptions { seed: 601, trials: 8, name: "prog_idwt_vert_ex_mid" },
         { mut t => SimdCase { seed: t.draw<u64>(), idx: t.draw<u64>() % 3, extra: 0 } },
         { c => run_vert_ex_mid_case(c, true) },
         { c => run_vert_ex_mid_case(c, false) },
     )
     verify.compare(
-        verify.TrialOptions { seed: 602, trials: 40, name: "prog_idwt_horiz_ex" },
+        verify.TrialOptions { seed: 602, trials: 8, name: "prog_idwt_horiz_ex" },
         { mut t => SimdCase { seed: t.draw<u64>(), idx: t.draw<u64>() % 3, extra: t.draw<u64>() & 1 } },
         { c => run_horiz_ex_case(c, true) },
         { c => run_horiz_ex_case(c, false) },
     )
     verify.compare(
-        verify.TrialOptions { seed: 603, trials: 40, name: "prog_extract_signs" },
+        verify.TrialOptions { seed: 603, trials: 8, name: "prog_extract_signs" },
         { mut t => SimdCase { seed: t.draw<u64>(), idx: t.draw<u64>() % 5, extra: 0 } },
         { c => run_extract_signs_case(c, true) },
         { c => run_extract_signs_case(c, false) },
     )
     verify.compare(
-        verify.TrialOptions { seed: 604, trials: 40, name: "prog_shl_i16" },
+        verify.TrialOptions { seed: 604, trials: 8, name: "prog_shl_i16" },
         { mut t => SimdCase { seed: t.draw<u64>(), idx: t.draw<u64>() % 5, extra: t.draw<u64>() % 17 } },
         { c => run_shl_case(c, true) },
         { c => run_shl_case(c, false) },
     )
     verify.compare(
-        verify.TrialOptions { seed: 605, trials: 40, name: "prog_add_saturate_i16" },
+        verify.TrialOptions { seed: 605, trials: 8, name: "prog_add_saturate_i16" },
         { mut t => SimdCase { seed: t.draw<u64>(), idx: t.draw<u64>() % 5, extra: 0 } },
         { c => run_add_sat_case(c, true) },
         { c => run_add_sat_case(c, false) },

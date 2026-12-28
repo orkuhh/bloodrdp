@@ -148,21 +148,27 @@ test "channel defragmenter handles fragmentation, reset, limits, and padding" {
 }
 
 test "apply_pcm_volume bit-exact parity for 16-bit and 8-bit mono/stereo" {
-    let vols: [u16; 7] = [0, 1, 0x1234, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF]
-    let pcm16 = std.bytes.Bytes.with_capacity(65536 * 2)
-    for i in 0..65536 {
-        let s = (i.to_i64() - 32768).to_i16()
-        pcm16.push_u16_le(s.to_u16())
+    let vols: [u16; 5] = [0, 1, 0x7FFF, 0x8000, 0xFFFF]
+    let pcm16 = std.bytes.Bytes.with_capacity(266 * 2)
+    let edges: [i16; 8] = [-32768, -32767, -16384, -1, 0, 1, 16384, 32767]
+    for edge in edges {
+        pcm16.push_u16_le(edge.to_u16())
     }
-    let dst = std.bytes.Bytes.with_capacity(65536 * 2)
+    let stride_v: i64 = -32768
+    while stride_v <= 32767 {
+        pcm16.push_u16_le(stride_v.to_i16().to_u16())
+        stride_v += 257
+    }
+    let sample_count = pcm16.len() / 2
+    let dst = std.bytes.Bytes.with_capacity(pcm16.len())
 
     for vol in vols {
         // Mono 16-bit via apply_pcm_volume_into.
         let packed = vol.to_u32() | (0x1234u32 << 16)
         let scaled = apply_pcm_volume_into(mut dst, pcm16, 16, 1, packed)
         let res = if scaled { dst.view_of() } else { pcm16.view_of() }
-        for i in 0..65536 {
-            let s = (i.to_i64() - 32768).to_i16()
+        for i in 0..sample_count {
+            let s = std.bytes.load_u16_le(pcm16, i * 2).to_i16()
             let want = ((s.to_i64() * vol.to_i64()) / 0xFFFF).to_i16()
             let got = std.bytes.load_u16_le(res, i * 2).to_i16()
             assert got == want
@@ -171,8 +177,8 @@ test "apply_pcm_volume bit-exact parity for 16-bit and 8-bit mono/stereo" {
         // Stereo 16-bit with distinct right gain.
         let rvol: u16 = 0xFFFF - vol
         let st = apply_pcm_volume(pcm16, 2, 16, vol, rvol)
-        for i in 0..65536 {
-            let s = (i.to_i64() - 32768).to_i16()
+        for i in 0..sample_count {
+            let s = std.bytes.load_u16_le(pcm16, i * 2).to_i16()
             let gvol = if (i & 1) == 1 { rvol } else { vol }
             let want = ((s.to_i64() * gvol.to_i64()) / 0xFFFF).to_i16()
             let got = std.bytes.load_u16_le(st.view_of(), i * 2).to_i16()

@@ -45,7 +45,7 @@ priv fn build_update(code: UpdateCode, frag: u8, comp: u8, comp_flags: u8, paylo
     std.bytes.Bytes.into_vec(move out)
 }
 
-test "Protocol receive and buffer capacity growth" {
+test "Protocol receive, buffer capacity growth, and UpdatePDU errors" {
     let p_init = Protocol.new()
     assert p_init.rx_buf.cap() == 32 * 1024
 
@@ -81,15 +81,16 @@ test "Protocol receive and buffer capacity growth" {
     assert used == raw_wire.len()
     assert pdu.action is .FastPath
     assert std.bytes.eq(pdu.data, payload)
-}
 
-test "UpdatePDU errors" {
-    assert (try deserialize_update_pdu(b"\x03")) is .Err(.UnexpectedX224)
-    assert (try deserialize_update_pdu(b"\x40")) is .Err(.ChecksumUnsupported)
-    assert (try deserialize_update_pdu(b"\x80")) is .Err(.EncryptedUnsupported)
-    assert (try deserialize_update_pdu(b"\x00\x01")) is .Err(.ShortHeader { .. })
-    assert (try deserialize_update_pdu(b"\x00\x80\x02")) is .Err(.ShortHeader { .. })
-    assert (try deserialize_update_pdu(b"\x00\xFF\xFF")) is .Err(.Truncated { need: 0x7FFF, got: 3 })
+    // UpdatePDU error cases.
+    {
+        assert (try deserialize_update_pdu(b"\x03")) is .Err(.UnexpectedX224)
+        assert (try deserialize_update_pdu(b"\x40")) is .Err(.ChecksumUnsupported)
+        assert (try deserialize_update_pdu(b"\x80")) is .Err(.EncryptedUnsupported)
+        assert (try deserialize_update_pdu(b"\x00\x01")) is .Err(.ShortHeader { .. })
+        assert (try deserialize_update_pdu(b"\x00\x80\x02")) is .Err(.ShortHeader { .. })
+        assert (try deserialize_update_pdu(b"\x00\xFF\xFF")) is .Err(.Truncated { need: 0x7FFF, got: 3 })
+    }
 }
 
 test "next_update_range parses sequential and compressed updates" {
@@ -273,32 +274,6 @@ test "parse_updates decodes typed stream including palette, sync, system pointer
 
 // --- Input encoding & zero-alloc @budget test ---
 
-test "MOUSE_WHEEL_MASK and FastPath input PDU headers" {
-    let neg_120: i16 = -120
-    let flags = PTRFLAGS_WHEEL | (neg_120.to_u16() & MOUSE_WHEEL_MASK)
-    assert flags == 0x0388
-
-    // Extended count (16 events) uses hdr0 = 0x00 and separate numEvents byte.
-    let ev = std.bytes.Bytes.new()
-    for i in 0..16 {
-        ev.push_bytes(encode_sync_event((i & 0x0F).to_u8()))
-    }
-    let out = std.bytes.Bytes.with_capacity(64)
-    encode_input_pdu_into(16, ev.view_of(), mut out)?
-    let bytes = out.view_of()
-    assert bytes[0] == 0x00
-    assert bytes[1] == 19 // 2 header + 1 ext count + 16 payload
-    assert bytes[2] == 16
-    assert bytes.len() == 19
-
-    assert (try encode_input_pdu_into(0, b"", mut out)) is .Err(.Malformed { .. })
-
-    // Oversized input payload must fail TooBigPacket.
-    let huge = std.bytes.Bytes.with_capacity(0x7FFF)
-    huge.resize(0x7FFF, 0)
-    assert (try encode_input_pdu_into(1, huge.view_of(), mut out)) is .Err(.TooBigPacket { .. })
-}
-
 @budget(max_heap_allocs: 0)
 priv fn encode_all_input_events_zero_alloc(
     mut events_buf: std.bytes.Bytes,
@@ -330,7 +305,7 @@ priv fn encode_all_input_events_zero_alloc(
         && s5 == [0x04, 0x03, 0x61]
 }
 
-test "zero-alloc FastPath input encoding under @budget(max_heap_allocs: 0)" {
+test "zero-alloc FastPath input encoding, wheel mask, and PDU headers under @budget(max_heap_allocs: 0)" {
     let events_buf = std.bytes.Bytes.with_capacity(64)
     let pdu_buf = std.bytes.Bytes.with_capacity(64)
     assert encode_all_input_events_zero_alloc(mut events_buf, mut pdu_buf)
@@ -347,6 +322,34 @@ test "zero-alloc FastPath input encoding under @budget(max_heap_allocs: 0)" {
     assert pdu[14] == FASTPATH_INPUT_EVENT_MOUSEX
     assert std.bytes.load_u16_le(pdu, 15) == (PTRXFLAGS_DOWN | PTRXFLAGS_BUTTON1)
     assert pdu[21] == (FASTPATH_INPUT_EVENT_SYNC | SYNCFLAGS_NUM_LOCK | SYNCFLAGS_CAPS_LOCK)
+
+    // MOUSE_WHEEL_MASK and FastPath input PDU headers.
+    {
+        let neg_120: i16 = -120
+        let flags = PTRFLAGS_WHEEL | (neg_120.to_u16() & MOUSE_WHEEL_MASK)
+        assert flags == 0x0388
+        assert encode_mouse_event(PTRFLAGS_WHEEL | ((120i32).to_u16() & MOUSE_WHEEL_MASK), 10, 20) == [0x20, 0x78, 0x02, 0x0A, 0x00, 0x14, 0x00]
+
+        // Extended count (16 events) uses hdr0 = 0x00 and separate numEvents byte.
+        let ev = std.bytes.Bytes.new()
+        for i in 0..16 {
+            ev.push_bytes(encode_sync_event((i & 0x0F).to_u8()))
+        }
+        let out = std.bytes.Bytes.with_capacity(64)
+        encode_input_pdu_into(16, ev.view_of(), mut out)?
+        let bytes = out.view_of()
+        assert bytes[0] == 0x00
+        assert bytes[1] == 19 // 2 header + 1 ext count + 16 payload
+        assert bytes[2] == 16
+        assert bytes.len() == 19
+
+        assert (try encode_input_pdu_into(0, b"", mut out)) is .Err(.Malformed { .. })
+
+        // Oversized input payload must fail TooBigPacket.
+        let huge = std.bytes.Bytes.with_capacity(0x7FFF)
+        huge.resize(0x7FFF, 0)
+        assert (try encode_input_pdu_into(1, huge.view_of(), mut out)) is .Err(.TooBigPacket { .. })
+    }
 }
 
 @tag("fuzz", "vm")

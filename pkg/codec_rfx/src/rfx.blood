@@ -155,6 +155,27 @@ pub fn TileScratch.new() -> TileScratch {
     }
 }
 
+/// Creates an uninitialized `TileScratch` whose buffers grow lazily via `ensure_ready`.
+pub fn TileScratch.empty() -> TileScratch {
+    TileScratch { y: [], cb: [], cr: [], tmp: [] }
+}
+
+/// Ensures all four scratch buffers hold `TILE_PIXELS` zero-initialized entries.
+pub fn TileScratch.ensure_ready(mut s: TileScratch) {
+    if s.y.len() < TILE_PIXELS {
+        s.y = zero_i16_vec(TILE_PIXELS)
+    }
+    if s.cb.len() < TILE_PIXELS {
+        s.cb = zero_i16_vec(TILE_PIXELS)
+    }
+    if s.cr.len() < TILE_PIXELS {
+        s.cr = zero_i16_vec(TILE_PIXELS)
+    }
+    if s.tmp.len() < TILE_PIXELS {
+        s.tmp = zero_i16_vec(TILE_PIXELS)
+    }
+}
+
 /// Internal parsed tile descriptor referencing byte ranges inside the message slice.
 @derive(Copy, Eq, Show)
 priv struct TileJob {
@@ -188,7 +209,7 @@ pub fn Context.new() -> Context {
         width: 0,
         height: 0,
         entropy_mode: 0,
-        scratch: TileScratch.new(),
+        scratch: TileScratch.empty(),
         jobs: [],
         quants: [],
     }

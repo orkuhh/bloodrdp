@@ -146,7 +146,7 @@ fn decode_frame(
 
 ## Testing
 
-The default suite includes 316 native tests and 9 VM fuzz targets. It covers state machines, SIMD comparisons with scalar implementations, headless UI and input, protocol exchanges over in-memory transports, and steady-state heap allocation budgets.
+The default suite includes 256 native tests and 9 VM fuzz targets. It covers state machines, SIMD comparisons with scalar implementations, headless UI and input, protocol exchanges over in-memory transports, and steady-state heap allocation budgets.
 
 ```sh
 # Default suite (dev native + VM fuzz roots) and lint gate

@@ -228,7 +228,7 @@ priv const VEC_ENC_TEST_RLE_BITMAP_EXPERIMENTAL_03: str = "H4sIAAAAAAACA2V6aXRc1
 priv const VEC_ENC_TEST_RLE_UNCOMPRESSED_BITMAP_16BPP: str = "H4sIAAAAAAACA+2QMU7DQBRER2jt2lK8NEhJ6EOE5CYNikRNYePtCEXYvYGrKCU4F4gLUpMD+DYcgRNQh/kfYyGQIg6A5e+13qzH9rscHkbXyWGC4uYdeBq/4vxsPwZM5hzmHGOeSzjwLCEs5wDRilBQ24dAfMdriaqL4oUmTmG0JpK9TqHZ6SMCqi4wGZcZp+0joBCYl9I+wcs9lz0uNo9XqG8TDOspNgl+ffuJHsa6EeLCuhTGlrxlQa0FLE+PtUTWnUKbltYN8G/or4aWn/kb39KooRAw59CQRwBPD2E5RwwRCmr7UAzx6lF1UbzQxCmM1kSy1yk0O31EQNUFJuMy47R9JIYIcu/V0FYMNd2/PXz7tx/f/mUoqKEghrwa2tZawPL0WEtkAw01aigM8AHc/RhcZwMAAA=="
 
 
-test "FreeRDP planar RGBX32 vectors decode identically via decompress, decode, and process_bitmap" {
+test "FreeRDP planar RGBX32 and 16bpp vectors decode identically via decompress, decode, and process_bitmap" {
     let pal = Palette.default_system()
     let pairs: [[str; 2]; 3] = [
         [VEC_BMP_TEST_RLE_BITMAP_EXPERIMENTAL_01, VEC_ENC_TEST_RLE_BITMAP_EXPERIMENTAL_01],
@@ -261,25 +261,26 @@ test "FreeRDP planar RGBX32 vectors decode identically via decompress, decode, a
         // ProcessBitmap 32bpp compressed with NO_BITMAP_COMPRESSION_HDR
         assert process_bitmap(enc.view_of(), w, h, 32, .CompressedNoHdr, pal) is .Some(pb) && pb.view_of().eq(want.view_of())
     }
-}
 
-test "FreeRDP planar 16bpp vector decodes identically" {
-    let w: u64 = 32
-    let h: u64 = 32
-    let src = planar_vec_from_b64(VEC_BMP_TEST_RLE_UNCOMPRESSED_BITMAP_16BPP)?
-    let enc = planar_vec_from_b64(VEC_ENC_TEST_RLE_UNCOMPRESSED_BITMAP_16BPP)?
-    let want = std.Vec.zeroed_u8(w * h * 4)
-    for i in 0..(w * h) {
-        let c = read_u16_le_slice(src.view_of(), i * 2).to_u32()
-        let r = (c >> 11) & 0x1F
-        let g = (c >> 5) & 0x3F
-        let b = c & 0x1F
-        want[4 * i] = ((r << 3) + (r / 4)).to_u8()
-        want[4 * i + 1] = clamp_byte_i32(((g << 2) + (g / 8)).to_i32())
-        want[4 * i + 2] = ((b << 3) + (b / 4)).to_u8()
-        want[4 * i + 3] = 0xFF
+    // FreeRDP planar 16bpp vector
+    {
+        let w16: u64 = 32
+        let h16: u64 = 32
+        let src16 = planar_vec_from_b64(VEC_BMP_TEST_RLE_UNCOMPRESSED_BITMAP_16BPP)?
+        let enc16 = planar_vec_from_b64(VEC_ENC_TEST_RLE_UNCOMPRESSED_BITMAP_16BPP)?
+        let want16 = std.Vec.zeroed_u8(w16 * h16 * 4)
+        for i in 0..(w16 * h16) {
+            let c = read_u16_le_slice(src16.view_of(), i * 2).to_u32()
+            let r = (c >> 11) & 0x1F
+            let g = (c >> 5) & 0x3F
+            let b = c & 0x1F
+            want16[4 * i] = ((r << 3) + (r / 4)).to_u8()
+            want16[4 * i + 1] = clamp_byte_i32(((g << 2) + (g / 8)).to_i32())
+            want16[4 * i + 2] = ((b << 3) + (b / 4)).to_u8()
+            want16[4 * i + 3] = 0xFF
+        }
+        let got16 = std.Vec.zeroed_u8(w16 * h16 * 4)
+        decode_planar_into(mut got16.slice_mut(0, w16 * h16 * 4), w16 * 4, enc16.view_of(), w16, h16, true)?
+        assert got16.view_of().eq(want16.view_of())
     }
-    let got = std.Vec.zeroed_u8(w * h * 4)
-    decode_planar_into(mut got.slice_mut(0, w * h * 4), w * 4, enc.view_of(), w, h, true)?
-    assert got.view_of().eq(want.view_of())
 }

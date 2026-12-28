@@ -399,38 +399,38 @@ test "derive_keys and licensing_mac match golden MS-RDPELE vectors" {
     st.wipe()
 }
 
-test "rsa_modpow_be textbook round-trip and edge cases" {
-    // n = 61 * 53 = 3233 (0x0CA1), e = 17, d = 2753.
-    let n: [u8; 2] = [0x0C, 0xA1]
-    let msg: [u8; 2] = [0x00, 0x41] // 65
-    let ct = rsa_modpow_be(msg, 17, n)?
-    assert ct.len() == 2
-    assert ct[0] == 0x0A && ct[1] == 0xE6 // 2790
-    let pt = rsa_modpow_be(ct, 2753, n)?
-    assert std.bytes.eq(pt, msg)
-
-    // base >= mod reduces cleanly: (3233 + 65)^17 mod 3233 == 65^17 mod 3233.
-    let big_base: [u8; 2] = [0x0C, 0xE2]
-    assert std.bytes.eq(rsa_modpow_be(big_base, 17, n)?, ct)
-
-    // exp == 0 yields 1.
-    let one = rsa_modpow_be(msg, 0, n)?
-    assert one[0] == 0 && one[1] == 1
-
-    // n == 1 yields 0.
-    let z = rsa_modpow_be([0x05], 17, [0x01])?
-    assert z.len() == 1 && z[0] == 0
-
-    // Reject zero and even moduli.
-    assert (try rsa_modpow_be(msg, 17, [0x00, 0x00])) is .Err(.BadRsaKey)
-    assert (try rsa_modpow_be(msg, 17, [0x00, 0x04])) is .Err(.BadRsaKey)
-}
-
-test "rsa_encrypt_le matches OpenSSL/Python vectors for 512(e=65537/e=3), 1024, and 2048 bits" {
+test "rsa_encrypt_le matches OpenSSL/Python vectors and rsa_modpow_be round-trip" {
     check_rsa_encrypt_vector(MOD_512_65537, 65537, CIPHER_LE_512_65537)?
     check_rsa_encrypt_vector(MOD_512_3, 3, CIPHER_LE_512_3)?
     check_rsa_encrypt_vector(MOD_1024_65537, 65537, CIPHER_LE_1024_65537)?
     check_rsa_encrypt_vector(MOD_2048_65537, 65537, CIPHER_LE_2048_65537)?
+
+    {
+        // n = 61 * 53 = 3233 (0x0CA1), e = 17, d = 2753.
+        let n: [u8; 2] = [0x0C, 0xA1]
+        let msg: [u8; 2] = [0x00, 0x41] // 65
+        let ct = rsa_modpow_be(msg, 17, n)?
+        assert ct.len() == 2
+        assert ct[0] == 0x0A && ct[1] == 0xE6 // 2790
+        let pt = rsa_modpow_be(ct, 2753, n)?
+        assert std.bytes.eq(pt, msg)
+
+        // base >= mod reduces cleanly: (3233 + 65)^17 mod 3233 == 65^17 mod 3233.
+        let big_base: [u8; 2] = [0x0C, 0xE2]
+        assert std.bytes.eq(rsa_modpow_be(big_base, 17, n)?, ct)
+
+        // exp == 0 yields 1.
+        let one = rsa_modpow_be(msg, 0, n)?
+        assert one[0] == 0 && one[1] == 1
+
+        // n == 1 yields 0.
+        let z = rsa_modpow_be([0x05], 17, [0x01])?
+        assert z.len() == 1 && z[0] == 0
+
+        // Reject zero and even moduli.
+        assert (try rsa_modpow_be(msg, 17, [0x00, 0x00])) is .Err(.BadRsaKey)
+        assert (try rsa_modpow_be(msg, 17, [0x00, 0x04])) is .Err(.BadRsaKey)
+    }
 }
 
 test "parse_rsa_public_key_blob validation bounds" {
@@ -464,6 +464,15 @@ test "parse_rsa_public_key_blob validation bounds" {
     let bad_magic = make_rsa_blob(128, 1024, 65537, MOD_1024_65537)
     bad_magic[0] = 0x00
     assert (try parse_rsa_public_key_blob(bad_magic)) is .Err(.BadRsaKey)
+
+    // validate_rsa_key exact boundary bits (511, 512, 16384, 16385).
+    {
+        validate_rsa_key(RsaPublicKey { modulus_be: make_modulus_of_bits(512, true), exponent: 3 })?
+        validate_rsa_key(RsaPublicKey { modulus_be: make_modulus_of_bits(16384, true), exponent: 65537 })?
+        assert (try validate_rsa_key(RsaPublicKey { modulus_be: make_modulus_of_bits(511, true), exponent: 65537 })) is .Err(.BadRsaKey)
+        assert (try validate_rsa_key(RsaPublicKey { modulus_be: make_modulus_of_bits(16385, true), exponent: 65537 })) is .Err(.BadRsaKey)
+        assert (try validate_rsa_key(RsaPublicKey { modulus_be: [], exponent: 65537 })) is .Err(.BadRsaKey)
+    }
 }
 
 test "parse_server_certificate handles v1 proprietary and v2 X.509 RSA certs and rejects invalid" {
@@ -529,6 +538,27 @@ test "parse_server_certificate handles v1 proprietary and v2 X.509 RSA certs and
     })?
     let p256_leaf = tls.cert_leaf_p256("rdp.example", validity, ca_der, ca_key, leaf_key, leaf_serial)?
     assert (try parse_server_certificate(wrap_v2_chain([p256_leaf]))) is .Err(.NoRsaKey)
+
+    // Reject truncated v1/v2 entries and malformed DER.
+    {
+        // Truncated v1 header and blob.
+        assert (try parse_server_certificate([0x01, 0x00, 0x00, 0x00, 0x01])) is .Err(.BadCertificate)
+        let v1_short = wrap_v1_cert(CERT_CHAIN_VERSION_1, [0x01, 0x02])
+        v1_short[14] = 0x20
+        assert (try parse_server_certificate(v1_short)) is .Err(.BadCertificate)
+
+        // Truncated v2 entry length exceeding remaining bytes.
+        let v2_short = std.bytes.Bytes.new()
+        v2_short.push_u32_le(CERT_CHAIN_VERSION_2)
+        v2_short.push_u32_le(1)
+        v2_short.push_u32_le(50)
+        v2_short.push_bytes([0x30, 0x00])
+        assert (try parse_server_certificate(v2_short)) is .Err(.BadCertificate)
+
+        // Valid v2 wrapper with trailing garbage after DER certificate.
+        let bad_v2_der: Vec<u8> = [0x30, 0x00, 0xFF]
+        assert (try parse_server_certificate(wrap_v2_chain([bad_v2_der]))) is .Err(.BadCertificate)
+    }
 }
 
 test "parse_licensing_pdu and encode_licensing_pdu enforce framing invariants" {
@@ -636,24 +666,25 @@ test "full 4-message exchange sans-IO verifies ciphertext, challenge response, a
     for b in st.client_random { assert b == 0 }
     for b in st.server_random { assert b == 0 }
     assert (try st.platform_challenge_response(b"", "ws-01")) is .Err(.ChallengeBeforeRequest)
-}
 
-test "error alerts, challenge before request, and unexpected message type" {
-    let st = State.new()
+    // Error alerts, challenge before request, and unexpected message type.
+    {
+        let st_err = State.new()
 
-    // Challenge before LicenseRequest.
-    let ch_pdu = encode_licensing_pdu(LICENSE_PLATFORM_CHALLENGE, [0u8; 24])?
-    assert (try st.handle_pdu_with_random(ch_pdu, "u", "m", TEST_CLIENT_RANDOM, TEST_PREMASTER)) is .Err(.ChallengeBeforeRequest)
+        // Challenge before LicenseRequest.
+        let ch_pdu = encode_licensing_pdu(LICENSE_PLATFORM_CHALLENGE, [0u8; 24])?
+        assert (try st_err.handle_pdu_with_random(ch_pdu, "u", "m", TEST_CLIENT_RANDOM, TEST_PREMASTER)) is .Err(.ChallengeBeforeRequest)
 
-    // Refused error alert surfaces exact code and state.
-    let refused = encode_licensing_pdu(LICENSE_ERROR_ALERT, make_error_alert_body(0x0000_0105, 0x0000_0002))?
-    assert (try st.handle_pdu_with_random(refused, "u", "m", TEST_CLIENT_RANDOM, TEST_PREMASTER))
-        is .Err(.ServerRefused { code: 0x0000_0105, state: 0x0000_0002 })
+        // Refused error alert surfaces exact code and state.
+        let refused = encode_licensing_pdu(LICENSE_ERROR_ALERT, make_error_alert_body(0x0000_0105, 0x0000_0002))?
+        assert (try st_err.handle_pdu_with_random(refused, "u", "m", TEST_CLIENT_RANDOM, TEST_PREMASTER))
+            is .Err(.ServerRefused { code: 0x0000_0105, state: 0x0000_0002 })
 
-    // Unexpected message type.
-    let weird = encode_licensing_pdu(0x42, b"")?
-    assert (try st.handle_pdu_with_random(weird, "u", "m", TEST_CLIENT_RANDOM, TEST_PREMASTER))
-        is .Err(.UnexpectedMessageType { msg_type: 0x42 })
+        // Unexpected message type.
+        let weird = encode_licensing_pdu(0x42, b"")?
+        assert (try st_err.handle_pdu_with_random(weird, "u", "m", TEST_CLIENT_RANDOM, TEST_PREMASTER))
+            is .Err(.UnexpectedMessageType { msg_type: 0x42 })
+    }
 }
 
 test "run_exchange handles STATUS_VALID_CLIENT, full exchange, disconnect, and TooManyPdus" {
@@ -733,32 +764,4 @@ test "run_exchange handles STATUS_VALID_CLIENT, full exchange, disconnect, and T
         }
     }
     assert res4 is .Err(.DisconnectDuringLicensing)
-}
-
-test "validate_rsa_key exact boundary bits (511, 512, 16384, 16385)" {
-    validate_rsa_key(RsaPublicKey { modulus_be: make_modulus_of_bits(512, true), exponent: 3 })?
-    validate_rsa_key(RsaPublicKey { modulus_be: make_modulus_of_bits(16384, true), exponent: 65537 })?
-    assert (try validate_rsa_key(RsaPublicKey { modulus_be: make_modulus_of_bits(511, true), exponent: 65537 })) is .Err(.BadRsaKey)
-    assert (try validate_rsa_key(RsaPublicKey { modulus_be: make_modulus_of_bits(16385, true), exponent: 65537 })) is .Err(.BadRsaKey)
-    assert (try validate_rsa_key(RsaPublicKey { modulus_be: [], exponent: 65537 })) is .Err(.BadRsaKey)
-}
-
-test "parse_server_certificate rejects truncated v1/v2 entries and malformed DER" {
-    // Truncated v1 header and blob.
-    assert (try parse_server_certificate([0x01, 0x00, 0x00, 0x00, 0x01])) is .Err(.BadCertificate)
-    let v1_short = wrap_v1_cert(CERT_CHAIN_VERSION_1, [0x01, 0x02])
-    v1_short[14] = 0x20
-    assert (try parse_server_certificate(v1_short)) is .Err(.BadCertificate)
-
-    // Truncated v2 entry length exceeding remaining bytes.
-    let v2_short = std.bytes.Bytes.new()
-    v2_short.push_u32_le(CERT_CHAIN_VERSION_2)
-    v2_short.push_u32_le(1)
-    v2_short.push_u32_le(50)
-    v2_short.push_bytes([0x30, 0x00])
-    assert (try parse_server_certificate(v2_short)) is .Err(.BadCertificate)
-
-    // Valid v2 wrapper with trailing garbage after DER certificate.
-    let bad_der: Vec<u8> = [0x30, 0x00, 0xFF]
-    assert (try parse_server_certificate(wrap_v2_chain([bad_der]))) is .Err(.BadCertificate)
 }
