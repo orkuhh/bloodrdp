@@ -1281,3 +1281,424 @@ test "TLS 1.2 fragmented 1-byte reads and Tls12Or13 prefer_tls13 negotiates TLS 
     Shared.release_mutex(move rng13)
     assert res13? is .Tls13
 }
+
+priv const TEST_SESS_CLIENT_KEY: [u8; 16] = [
+    0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+    0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60,
+]
+
+priv const TEST_SESS_SERVER_KEY: [u8; 16] = [
+    0x61, 0x62, 0x63, 0x71, 0x72, 0x73, 0x74, 0x75,
+    0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d,
+]
+
+priv const TEST_SESS_CLIENT_IV: [u8; 4] = [0x81, 0x82, 0x83, 0x84]
+priv const TEST_SESS_SERVER_IV: [u8; 4] = [0x91, 0x92, 0x93, 0x94]
+
+priv fn test_session_aes_key(key: [u8; 16]) -> std.crypto.AesGcmKey fails { Error } {
+    let k = try {
+        std.crypto.AesGcmKey.new(key)?
+    } catch {
+        err => fail Error.HandshakeFailed { msg: "test session key init failed: ${std.text.show(err)}" }
+    }
+    k
+}
+
+priv fn test_make_v12_session() -> Tls12Session fails { Error } {
+    let client_key = test_session_aes_key(TEST_SESS_CLIENT_KEY)?
+    let server_key = test_session_aes_key(TEST_SESS_SERVER_KEY)?
+    Tls12Session {
+        client_key,
+        server_key,
+        client_iv: TEST_SESS_CLIENT_IV,
+        server_iv: TEST_SESS_SERVER_IV,
+        tx_seq: 0,
+        rx_seq: 0,
+        rx_cipher_pos: 0,
+        peer_closed: false,
+        sent_close_notify: false,
+        failed: false,
+    }
+}
+
+priv fn test_make_tls_session() -> TlsSession fails { Error } {
+    let v12 = test_make_v12_session()?
+    TlsSession {
+        v12,
+        v13: .None,
+        is_tls13: false,
+        info: ConnectionInfo {
+            version: .Tls12,
+            cipher_suite: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            cipher_name: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            server_name: "cursor.test",
+            peer_cert_der: [],
+            peer_public_key: [],
+        },
+        rx_cipher: std.bytes.Bytes.with_capacity(TLS_CIPHERTEXT_READ_BUF_SIZE),
+        tx_cipher: std.bytes.Bytes.with_capacity(4096),
+        rx_plain: std.bytes.Bytes.with_capacity(TLS_CIPHERTEXT_READ_BUF_SIZE),
+        plain_pos: 0,
+        peer_closed: false,
+    }
+}
+
+priv fn test_append_sealed_app_record(
+    mut key: std.crypto.AesGcmKey,
+    seq: u64,
+    record_idx: u64,
+    plain_len: u64,
+    mut sealed: std.bytes.Bytes,
+    mut expected: std.bytes.Bytes,
+) fails { Error } {
+    let plain = std.Vec.with_capacity<u8>(plain_len)
+    for i in 0..plain_len {
+        let v = ((record_idx * 131 + i * 37 + 13) & 0xff).to_u8()
+        plain.push(v)
+        expected.push_byte(v)
+    }
+    let explicit = tls12_u64_be(seq)
+    let nonce = tls12_build_nonce(TEST_SESS_SERVER_IV, explicit)
+    let aad = tls12_build_aad(seq, TLS12_REC_APP_DATA, plain_len)
+    let frag_len = 8 + plain_len + 16
+    sealed.push_byte(TLS12_REC_APP_DATA)
+    sealed.push_u16_be(TLS12_VERSION_12)
+    sealed.push_u16_be(frag_len.to_u16())
+    sealed.push_bytes(explicit)
+    try {
+        key.seal(nonce, aad, plain.view_of(), mut sealed)?
+    } catch {
+        err => fail Error.HandshakeFailed { msg: "test record seal failed: ${std.text.show(err)}" }
+    }
+}
+
+priv fn test_build_uniform_stream(k: u64, plain_len: u64) -> (std.bytes.Bytes, std.bytes.Bytes) fails { Error } {
+    let key = test_session_aes_key(TEST_SESS_SERVER_KEY)?
+    let record_total = 5 + 8 + plain_len + 16
+    let sealed = std.bytes.Bytes.with_capacity(k * record_total)
+    let expected = std.bytes.Bytes.with_capacity(k * plain_len)
+    for r in 0..k {
+        test_append_sealed_app_record(mut key, r, r, plain_len, mut sealed, mut expected)?
+    }
+    (sealed, expected)
+}
+
+priv fn test_build_mixed_stream() -> (std.bytes.Bytes, std.bytes.Bytes) fails { Error } {
+    let key = test_session_aes_key(TEST_SESS_SERVER_KEY)?
+    let sealed = std.bytes.Bytes.with_capacity(180000)
+    let expected = std.bytes.Bytes.with_capacity(160000)
+    let seq: u64 = 0
+    for r in 0..8 {
+        test_append_sealed_app_record(mut key, seq, seq, 16384, mut sealed, mut expected)?
+        seq += 1
+    }
+    for r in 0..16 {
+        test_append_sealed_app_record(mut key, seq, seq, 1024, mut sealed, mut expected)?
+        seq += 1
+    }
+    for r in 0..64 {
+        test_append_sealed_app_record(mut key, seq, seq, 128, mut sealed, mut expected)?
+        seq += 1
+    }
+    (sealed, expected)
+}
+
+priv fn test_drain_session_exact(
+    mut sess: TlsSession,
+    mut out: std.bytes.Bytes,
+    expected_len: u64,
+) -> u64 needs { wire.Transport } fails { Error } {
+    let before = out.len()
+    while out.len() - before < expected_len {
+        let n = sess.recv_upto(mut out, TLS_CIPHERTEXT_READ_BUF_SIZE)?
+        if n == 0 {
+            fail Error.BadRecord { msg: "test recv reached EOF before expected plaintext" }
+        }
+    }
+    out.len() - before
+}
+
+priv fn test_sealed_split_at_record(sealed: std.bytes.Bytes, record_plain_len: u64, records_before: u64) -> u64 {
+    records_before * (5 + 8 + record_plain_len + 16)
+}
+
+test "TLS 1.2 cursor decrypts 512 x 128 B records in one preloaded buffer with exact parity" {
+    let (sealed, expected) = test_build_uniform_stream(512, 128)?
+    let sess = test_make_tls_session()?
+    sess.rx_cipher.reserve(sealed.len())
+    sess.rx_cipher.push_bytes(sealed.view_of())
+    let out = std.bytes.Bytes.with_capacity(expected.len())
+    let pipe = Shared.new_mutex(wire.MemPipe.new())
+    let res: Result<bool, Error> = provide { wire.Transport.Memory(pipe.share()) } {
+        try {
+            let n = test_drain_session_exact(mut sess, mut out, expected.len())?
+            Result.Ok(n == expected.len() && out.view_of().eq(expected.view_of()))
+        } catch {
+            err => Result.Err(err)
+        }
+    }
+    let rx_empty = sess.rx_cipher.len() == 0 && sess.v12.rx_cipher_pos == 0
+    Shared.release_mutex(move pipe)
+    match res {
+        Result.Ok(ok) => {
+            sess.abort()
+            assert ok && rx_empty
+        }
+        Result.Err(err) => {
+            sess.abort()
+            fail err
+        }
+    }
+}
+
+test "TLS 1.2 cursor preserves partial records across 1/3/17/1000-byte chunks and compaction boundary" {
+    let (sealed, expected) = test_build_mixed_stream()?
+    assert expected.len() > 131072
+    let chunks: [u64; 4] = [1, 3, 17, 1000]
+    for ci in 0..4 {
+        let chunk = chunks[ci]
+        let sess = test_make_tls_session()?
+        let pipe = Shared.new_mutex(wire.MemPipe.from_rx(sealed.view_of()))
+        Shared.with_mutex(pipe) { mut p => p.max_chunk = chunk }
+        let out = std.bytes.Bytes.with_capacity(expected.len())
+        let res: Result<bool, Error> = provide { wire.Transport.Memory(pipe.share()) } {
+            try {
+                let n = test_drain_session_exact(mut sess, mut out, expected.len())?
+                Result.Ok(n == expected.len() && out.view_of().eq(expected.view_of()))
+            } catch {
+                err => Result.Err(err)
+            }
+        }
+        Shared.release_mutex(move pipe)
+        match res {
+            Result.Ok(ok) => {
+                sess.abort()
+                assert ok
+            }
+            Result.Err(err) => {
+                sess.abort()
+                fail err
+            }
+        }
+    }
+
+    // Preload 3 complete 16 KiB records plus the first 5000 bytes of record 4 so the
+    // cursor crosses 32768 before NeedMore compacts the partial tail to offset 0.
+    let (tail_sealed, tail_expected) = test_build_uniform_stream(4, 16384)?
+    let rec_total = test_sealed_split_at_record(tail_sealed, 16384, 1)
+    let first_three = rec_total * 3
+    let partial_len: u64 = 5000
+    let sess = test_make_tls_session()?
+    sess.rx_cipher.reserve(tail_sealed.len())
+    sess.rx_cipher.push_bytes(tail_sealed.view_of()[0..first_three + partial_len])
+    let pipe = Shared.new_mutex(wire.MemPipe.from_rx(tail_sealed.view_of()[first_three + partial_len..tail_sealed.len()]))
+    let out = std.bytes.Bytes.with_capacity(tail_expected.len())
+    let res: Result<bool, Error> = provide { wire.Transport.Memory(pipe.share()) } {
+        try {
+            let n = test_drain_session_exact(mut sess, mut out, tail_expected.len())?
+            Result.Ok(n == tail_expected.len() && out.view_of().eq(tail_expected.view_of()))
+        } catch {
+            err => Result.Err(err)
+        }
+    }
+    Shared.release_mutex(move pipe)
+    match res {
+        Result.Ok(ok) => {
+            sess.abort()
+            assert ok
+        }
+        Result.Err(err) => {
+            sess.abort()
+            fail err
+        }
+    }
+}
+
+test "TLS 1.2 cursor bad MAC and truncated record errors preserve state" {
+    // Corrupt the GCM tag of the second of three records: first record plaintext must
+    // survive intact, the bad record must not append plaintext, and the session must fail closed.
+    let (sealed, expected) = test_build_uniform_stream(3, 512)?
+    let rec_total = test_sealed_split_at_record(sealed, 512, 1)
+    let bad_off = rec_total * 2 - 1
+    let bad_byte = sealed.view_range(bad_off, bad_off + 1)[0]
+    sealed.set(bad_off, bad_byte ^ 0x5A)
+
+    // Direct Tls12Session.open path.
+    let direct = test_make_v12_session()?
+    let drx = std.bytes.Bytes.with_capacity(sealed.len())
+    drx.push_bytes(sealed.view_of())
+    let dplain = std.bytes.Bytes.with_capacity(2048)
+    let d1 = direct.open(mut drx, mut dplain)?
+    assert d1 is .Data && dplain.len() == 512 && dplain.view_of().eq(expected.view_of()[0..512])
+    let d2 = try direct.open(mut drx, mut dplain)
+    assert d2 is .Err(.BadMac) && dplain.len() == 512
+    let d3 = try direct.open(mut drx, mut dplain)
+    assert d3 is .Err(.PeerClosed) && dplain.len() == 512
+    direct.wipe()
+
+    // TlsSession.recv_upto streaming path.
+    let sess = test_make_tls_session()?
+    sess.rx_cipher.reserve(sealed.len())
+    sess.rx_cipher.push_bytes(sealed.view_of())
+    let pipe = Shared.new_mutex(wire.MemPipe.new())
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let res: Result<bool, Error> = provide { wire.Transport.Memory(pipe.share()) } {
+        try {
+            let n = sess.recv_upto(mut out, 4096)?
+            assert n == 512 && out.view_of().eq(expected.view_of()[0..512])
+            let bad: Result<u64, Error> = try sess.recv_upto(mut out, 4096)
+            let ok = match bad {
+                Result.Ok(_) => false
+                Result.Err(Error.BadMac) => {
+                    if out.len() != 512 { false } else {
+                        let again: Result<u64, Error> = try sess.recv_upto(mut out, 4096)
+                        match again {
+                            Result.Err(Error.PeerClosed) => out.len() == 512
+                            _ => false
+                        }
+                    }
+                }
+                Result.Err(_) => false
+            }
+            Result.Ok(ok)
+        } catch {
+            err => Result.Err(err)
+        }
+    }
+    Shared.release_mutex(move pipe)
+    match res {
+        Result.Ok(ok) => {
+            sess.abort()
+            assert ok
+        }
+        Result.Err(err) => {
+            sess.abort()
+            fail err
+        }
+    }
+
+    // Truncated record at EOF through the streaming path.
+    let (full, full_expected) = test_build_uniform_stream(2, 1024)?
+    let full_rec_total = test_sealed_split_at_record(full, 1024, 1)
+    let cut = full_rec_total + 7
+    let trunc = std.bytes.Bytes.with_capacity(cut)
+    trunc.push_bytes(full.view_of()[0..cut])
+    let sess2 = test_make_tls_session()?
+    let pipe2 = Shared.new_mutex(wire.MemPipe.from_rx(trunc.view_of()))
+    let res2: Result<bool, Error> = provide { wire.Transport.Memory(pipe2.share()) } {
+        try {
+            let out = std.bytes.Bytes.with_capacity(full_expected.len())
+            let n = sess2.recv_upto(mut out, 4096)?
+            assert n == 1024 && out.view_of().eq(full_expected.view_of()[0..1024])
+            let trunc_res: Result<u64, Error> = try sess2.recv_upto(mut out, 4096)
+            let ok = match trunc_res {
+                Result.Ok(_) => false
+                Result.Err(Error.BadRecord { msg }) => msg == "truncated TLS record at EOF" && out.len() == 1024
+                Result.Err(_) => false
+            }
+            Result.Ok(ok)
+        } catch {
+            err => Result.Err(err)
+        }
+    }
+    Shared.release_mutex(move pipe2)
+    match res2 {
+        Result.Ok(ok) => {
+            sess2.abort()
+            assert ok
+        }
+        Result.Err(err) => {
+            sess2.abort()
+            fail err
+        }
+    }
+
+    // Direct partial decode returns NeedMore without consuming the partial record, then
+    // succeeds after the remaining ciphertext is appended.
+    let sess3 = test_make_v12_session()?
+    let split = full_rec_total + 13
+    let rx3 = std.bytes.Bytes.with_capacity(full.len())
+    rx3.push_bytes(full.view_of()[0..split])
+    let plain3 = std.bytes.Bytes.with_capacity(full_expected.len())
+    let st1 = sess3.open(mut rx3, mut plain3)?
+    assert st1 is .Data && plain3.len() == 1024 && plain3.view_of().eq(full_expected.view_of()[0..1024])
+    let st2 = sess3.open(mut rx3, mut plain3)?
+    assert st2 is .NeedMore && sess3.rx_cipher_pos == 0 && rx3.len() == 13
+    rx3.push_bytes(full.view_of()[split..full.len()])
+    let st3 = sess3.open(mut rx3, mut plain3)?
+    assert st3 is .Data && plain3.len() == full_expected.len()
+    assert plain3.view_of().eq(full_expected.view_of()) && rx3.len() == 0 && sess3.rx_cipher_pos == 0
+    sess3.wipe()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn test_zero_alloc_open_records(
+    mut s: Tls12Session,
+    mut rx: std.bytes.Bytes,
+    mut plain: std.bytes.Bytes,
+) -> u64 fails { Error } {
+    let before = plain.len()
+    loop {
+        match s.open(mut rx, mut plain)? {
+            Tls12OpenStatus.Data => continue
+            Tls12OpenStatus.Handled => continue
+            Tls12OpenStatus.NeedMore => break
+            Tls12OpenStatus.PeerClosed => break
+        }
+    }
+    plain.len() - before
+}
+
+@budget(max_heap_allocs: 0)
+priv fn test_zero_alloc_recv_records(
+    mut s: TlsSession,
+    mut out: std.bytes.Bytes,
+    expected_len: u64,
+) -> u64 needs { wire.Transport } fails { Error } {
+    let before = out.len()
+    while out.len() - before < expected_len {
+        let n = s.recv_upto(mut out, TLS_CIPHERTEXT_READ_BUF_SIZE)?
+        if n == 0 {
+            fail Error.PeerClosed
+        }
+    }
+    out.len() - before
+}
+
+test "TLS 1.2 steady-state multi-record decrypt performs zero heap allocations" {
+    let (sealed, expected) = test_build_uniform_stream(512, 128)?
+
+    let direct = test_make_v12_session()?
+    let drx = std.bytes.Bytes.with_capacity(sealed.len())
+    drx.push_bytes(sealed.view_of())
+    let dplain = std.bytes.Bytes.with_capacity(expected.len())
+    let dn = test_zero_alloc_open_records(mut direct, mut drx, mut dplain)?
+    assert dn == expected.len() && dplain.view_of().eq(expected.view_of())
+    direct.wipe()
+
+    let sess = test_make_tls_session()?
+    sess.rx_cipher.reserve(sealed.len())
+    sess.rx_cipher.push_bytes(sealed.view_of())
+    let out = std.bytes.Bytes.with_capacity(expected.len())
+    let pipe = Shared.new_mutex(wire.MemPipe.new())
+    let res: Result<bool, Error> = provide { wire.Transport.Memory(pipe.share()) } {
+        try {
+            let n = test_zero_alloc_recv_records(mut sess, mut out, expected.len())?
+            Result.Ok(n == expected.len() && out.view_of().eq(expected.view_of()))
+        } catch {
+            err => Result.Err(err)
+        }
+    }
+    Shared.release_mutex(move pipe)
+    match res {
+        Result.Ok(ok) => {
+            sess.abort()
+            assert ok
+        }
+        Result.Err(err) => {
+            sess.abort()
+            fail err
+        }
+    }
+}
+

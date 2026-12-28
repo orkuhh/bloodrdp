@@ -19,6 +19,7 @@ priv const TLS12_RECORD_HEADER_LEN: u64 = 5
 priv const TLS12_GCM_EXPLICIT_NONCE_LEN: u64 = 8
 priv const TLS12_GCM_TAG_LEN: u64 = 16
 priv const TLS12_GCM_OVERHEAD: u64 = 24
+priv const TLS12_RX_COMPACT_THRESHOLD: u64 = 32768
 priv const TLS12_MAX_HS_BUF: u64 = 131072
 priv const TLS12_MAX_CERT_CHAIN: u64 = 16
 priv const TLS12_VERIFY_DATA_LEN: u64 = 12
@@ -236,6 +237,7 @@ pub struct Tls12Session {
     priv server_iv: [u8; 4]
     priv tx_seq: u64
     priv rx_seq: u64
+    priv rx_cipher_pos: u64 = 0
     priv peer_closed: bool
     priv sent_close_notify: bool
     priv failed: bool
@@ -283,9 +285,29 @@ pub fn Tls12Session.wipe(mut s: Tls12Session) {
     s.server_key.wipe()
     std.mem.volatile_zero(mut s.client_iv)
     std.mem.volatile_zero(mut s.server_iv)
+    s.rx_cipher_pos = 0
     s.peer_closed = true
     s.sent_close_notify = true
     s.failed = true
+}
+
+/// Shifts only unread ciphertext to the front when the read cursor is at the end,
+/// past half the buffer, or large enough that tail headroom may be low before a read.
+priv fn tls12_compact_rx(mut s: Tls12Session, mut rx: std.bytes.Bytes) {
+    if s.rx_cipher_pos == 0 { return }
+    if s.rx_cipher_pos > rx.len() {
+        s.rx_cipher_pos = 0
+        return
+    }
+    if s.rx_cipher_pos == rx.len() {
+        rx.clear()
+        s.rx_cipher_pos = 0
+        return
+    }
+    if s.rx_cipher_pos >= TLS12_RX_COMPACT_THRESHOLD || s.rx_cipher_pos > rx.len() / 2 {
+        rx.consume(s.rx_cipher_pos)
+        s.rx_cipher_pos = 0
+    }
 }
 
 pub fn Tls12Session.seal(mut s: Tls12Session, content_type: u8, plain: [u8], mut tx: std.bytes.Bytes) fails { Error } {
@@ -322,8 +344,40 @@ pub fn Tls12Session.seal(mut s: Tls12Session, content_type: u8, plain: [u8], mut
 pub fn Tls12Session.open(mut s: Tls12Session, mut rx: std.bytes.Bytes, mut plain_out: std.bytes.Bytes) -> Tls12OpenStatus fails { Error } {
     if s.failed { fail Error.PeerClosed }
     if s.peer_closed { return .PeerClosed }
-    if rx.len() < TLS12_RECORD_HEADER_LEN { return .NeedMore }
-    let hdr = rx.view_range(0, TLS12_RECORD_HEADER_LEN)
+    if s.rx_cipher_pos == 0 {
+        if rx.len() < TLS12_RECORD_HEADER_LEN { return .NeedMore }
+        let hdr = rx.view_range(0, TLS12_RECORD_HEADER_LEN)
+        let content_type = hdr[0]
+        let ver = tls12_read_u16_be(hdr, 1)
+        let frag_len = tls12_read_u16_be(hdr, 3).to_u64()
+        if ver != TLS12_VERSION_12 {
+            s.wipe()
+            fail Error.UnsupportedVersion { version: ver }
+        }
+        if frag_len < TLS12_GCM_OVERHEAD || frag_len > TLS_MAX_RECORD_PLAIN + TLS12_GCM_OVERHEAD {
+            s.wipe()
+            fail Error.BadRecord { msg: "TLS 1.2 ciphertext length $frag_len out of range" }
+        }
+        let total = TLS12_RECORD_HEADER_LEN + frag_len
+        if rx.len() < total { return .NeedMore }
+        return s.tls12_finish_open(mut rx, 0, total, content_type, frag_len, mut plain_out)?
+    }
+    let pos = s.rx_cipher_pos
+    if pos > rx.len() {
+        s.rx_cipher_pos = 0
+        return s.open(mut rx, mut plain_out)?
+    }
+    if pos == rx.len() {
+        rx.clear()
+        s.rx_cipher_pos = 0
+        return .NeedMore
+    }
+    let unread = rx.len() - pos
+    if unread < TLS12_RECORD_HEADER_LEN {
+        tls12_compact_rx(mut s, mut rx)
+        return .NeedMore
+    }
+    let hdr = rx.view_range(pos, pos + TLS12_RECORD_HEADER_LEN)
     let content_type = hdr[0]
     let ver = tls12_read_u16_be(hdr, 1)
     let frag_len = tls12_read_u16_be(hdr, 3).to_u64()
@@ -336,28 +390,50 @@ pub fn Tls12Session.open(mut s: Tls12Session, mut rx: std.bytes.Bytes, mut plain
         fail Error.BadRecord { msg: "TLS 1.2 ciphertext length $frag_len out of range" }
     }
     let total = TLS12_RECORD_HEADER_LEN + frag_len
-    if rx.len() < total { return .NeedMore }
+    if unread < total {
+        tls12_compact_rx(mut s, mut rx)
+        return .NeedMore
+    }
+    s.tls12_finish_open(mut rx, pos, total, content_type, frag_len, mut plain_out)?
+}
+
+priv fn Tls12Session.tls12_finish_open(
+    mut s: Tls12Session,
+    mut rx: std.bytes.Bytes,
+    pos: u64,
+    total: u64,
+    content_type: u8,
+    frag_len: u64,
+    mut plain_out: std.bytes.Bytes,
+) -> Tls12OpenStatus fails { Error } {
     if s.rx_seq == std.u64.MAX {
         s.wipe()
         fail Error.BadRecord { msg: "TLS 1.2 receive sequence counter exhausted" }
     }
     let plain_len = frag_len - TLS12_GCM_OVERHEAD
     let explicit: [u8; 8] = [0; 8]
-    let frag = rx.view_range(TLS12_RECORD_HEADER_LEN, total)
+    let frag = rx.view_range(pos + TLS12_RECORD_HEADER_LEN, pos + total)
     for i in 0..8 { explicit[i] = frag[i] }
     let nonce = tls12_build_nonce(s.server_iv, explicit)
     let aad = tls12_build_aad(s.rx_seq, content_type, plain_len)
     let before = plain_out.len()
-    let sealed_buf = rx.view_range(TLS12_RECORD_HEADER_LEN + 8, total)
+    let sealed_buf = rx.view_range(pos + TLS12_RECORD_HEADER_LEN + 8, pos + total)
     try {
         s.server_key.open(nonce, aad, sealed_buf, mut plain_out)?
     } catch {
         _err => {
+            plain_out.truncate(before)
             s.wipe()
             fail Error.BadMac
         }
     }
-    rx.consume(total)
+    let next_pos = pos + total
+    if next_pos == rx.len() {
+        rx.clear()
+        s.rx_cipher_pos = 0
+    } else {
+        s.rx_cipher_pos = next_pos
+    }
     s.rx_seq += 1
     if content_type == TLS12_REC_APP_DATA {
         if plain_out.len() == before {

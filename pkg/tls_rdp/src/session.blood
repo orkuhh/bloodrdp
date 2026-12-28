@@ -463,6 +463,9 @@ pub fn TlsSession.recv_upto(mut s: TlsSession, mut into: std.bytes.Bytes, max_by
             }
             continue
         }
+        if !s.is_tls13 && s.v12.rx_cipher_pos > 0 {
+            tls12_compact_rx(mut s.v12, mut s.rx_cipher)
+        }
         let n = recv_chunk(mut s.rx_cipher)?
         if n == 0 {
             if s.rx_cipher.len() > 0 {
