@@ -1,0 +1,1430 @@
+namespace codec_progressive
+
+// ============================================================================
+// Baseline (pre-optimization) upgrade kernels kept as differential references.
+// ============================================================================
+
+priv fn ref_upgrade_band_ll(
+    mut cur: [i16],
+    shift: u64,
+    num_bits: u64,
+    raw_data: [u8],
+    rbuf_in: u64,
+    ravail_in: u64,
+    rbi_in: u64,
+) fails { TileCause } {
+    let n = cur.len()
+    let rbuf = rbuf_in
+    let ravail = ravail_in
+    let rbi = rbi_in
+    let raw_len = raw_data.len()
+    let raw_has8 = raw_len >= 8
+    let raw_lim = if raw_has8 { raw_len - 8 } else { 0 }
+    let sh32 = shift.to_i32()
+    let take_shift = 64 - num_bits
+
+    for i in 0..n {
+        if ravail < num_bits {
+            let (nb, na, nbi) = refill_bits(raw_data, raw_has8, raw_lim, rbi, rbuf, ravail)
+            rbuf = nb
+            ravail = na
+            rbi = nbi
+        }
+        let in_val = (rbuf >> take_shift).to_i32()
+        rbuf <<= num_bits
+        ravail -= num_bits
+        let v = cur[i].to_i32() + (in_val << sh32)
+        if v < -32768 || v > 32767 {
+            fail .CoefficientOverflow
+        }
+        cur[i] = v.to_i16()
+    }
+}
+
+priv fn ref_upgrade_band_nonll(
+    mut cur: [i16],
+    mut sign: [u8],
+    shift: u64,
+    num_bits: u64,
+    srl_data: [u8],
+    raw_data: [u8],
+    sbuf_in: u64,
+    savail_in: u64,
+    sbi_in: u64,
+    kp_in: u32,
+    nz_in: u64,
+    mode_in: bool,
+    rbuf_in: u64,
+    ravail_in: u64,
+    rbi_in: u64,
+) -> (u64, u64, u64, u32, u64, bool, u64, u64, u64) fails { TileCause } {
+    let n = cur.len()
+    if sign.len() < n {
+        fail .Upgrade
+    }
+    let sbuf = sbuf_in
+    let savail = savail_in
+    let sbi = sbi_in
+    let kp = kp_in
+    let nz = nz_in
+    let mode = mode_in
+    let rbuf = rbuf_in
+    let ravail = ravail_in
+    let rbi = rbi_in
+
+    let srl_len = srl_data.len()
+    let srl_has8 = srl_len >= 8
+    let srl_lim = if srl_has8 { srl_len - 8 } else { 0 }
+    let raw_len = raw_data.len()
+    let raw_has8 = raw_len >= 8
+    let raw_lim = if raw_has8 { raw_len - 8 } else { 0 }
+
+    let sh32 = shift.to_i32()
+    let raw_take_shift = 64 - num_bits
+    let limit: u32 = if num_bits >= 32 { 0xFFFFFFFF } else { (1u32 << num_bits.to_u32()) - 1 }
+    let i: u64 = 0
+
+    while i < n {
+        while nz >= 8 && i + 8 <= n {
+            let w = std.bytes.load_u64_le(sign, i)
+            if w == 0 {
+                nz -= 8
+                i += 8
+                continue
+            }
+            let zbytes = w.trailing_zeros() >> 3
+            nz -= zbytes
+            i += zbytes
+            break
+        }
+        if i >= n {
+            break
+        }
+        let s = sign[i]
+        let input: i32 = 0
+        if s == SIGN_ZERO {
+            if nz > 0 {
+                nz -= 1
+                i += 1
+                continue
+            }
+            if savail < 12 {
+                let (nb, na, nbi) = refill_bits(srl_data, srl_has8, srl_lim, sbi, sbuf, savail)
+                sbuf = nb
+                savail = na
+                sbi = nbi
+            }
+            if !mode {
+                let bit = sbuf >> 63
+                sbuf <<= 1
+                savail -= 1
+                let k = (kp >> 3).to_u64()
+                if bit == 0 {
+                    nz = (1u64 << k) - 1
+                    kp += 4
+                    if kp > 80 {
+                        kp = 80
+                    }
+                    i += 1
+                    continue
+                }
+                mode = true
+                if k > 0 {
+                    nz = sbuf >> (64 - k)
+                    sbuf <<= k
+                    savail -= k
+                }
+                if nz > 0 {
+                    nz -= 1
+                    i += 1
+                    continue
+                }
+            }
+            mode = false
+            kp = if kp < 6 { 0 } else { kp - 6 }
+
+            let sign_bit = sbuf >> 63
+            sbuf <<= 1
+            savail -= 1
+            let sv: i16 = 0
+            if num_bits == 1 {
+                sv = if sign_bit != 0 { -1 } else { 1 }
+            } else {
+                if savail < 32 {
+                    let (nb, na, nbi) = refill_bits(srl_data, srl_has8, srl_lim, sbi, sbuf, savail)
+                    sbuf = nb
+                    savail = na
+                    sbi = nbi
+                }
+                let rem_i64 = (srl_len.to_i64() - sbi.to_i64()) * 8 + savail.to_i64()
+                let z = sbuf.leading_zeros()
+                let rem_mag = (limit - 1).to_u64()
+                if rem_i64 > 0 && z < savail && z < rem_mag && z < rem_i64.to_u64() {
+                    let adv = z + 1
+                    if adv >= 64 {
+                        sbuf = 0
+                    } else {
+                        sbuf <<= adv
+                    }
+                    savail -= adv
+                    let mag = 1u32 + z.to_u32()
+                    if mag > 32767 {
+                        mag = 32767
+                    }
+                    sv = if sign_bit != 0 { -mag.to_i16() } else { mag.to_i16() }
+                } else {
+                    let (nsv, nsb, nsa, nsbi) =
+                        srl_decode_nonzero_slow(srl_data, sign_bit, num_bits, 1, sbuf, savail, sbi)
+                    sv = nsv
+                    sbuf = nsb
+                    savail = nsa
+                    sbi = nsbi
+                }
+            }
+            sign[i] = if sv > 0 { SIGN_POS } else { SIGN_NEG }
+            input = sv.to_i32()
+        } else {
+            if ravail < num_bits {
+                if raw_has8 && rbi <= raw_lim && ravail < 64 {
+                    let (nb, na, nbi) = fast_refill_u64(raw_data, rbi, rbuf, ravail)
+                    rbuf = nb
+                    ravail = na
+                    rbi = nbi
+                } else {
+                    let (nb, na, nbi) = refill_bit_reader_tail(raw_data, rbi, rbuf, ravail)
+                    rbuf = nb
+                    ravail = na
+                    rbi = nbi
+                }
+            }
+            let in_val = (rbuf >> raw_take_shift).to_i32()
+            rbuf <<= num_bits
+            ravail -= num_bits
+            input = if s == SIGN_NEG { -in_val } else { in_val }
+        }
+        let v = cur[i].to_i32() + (input << sh32)
+        if v < -32768 || v > 32767 {
+            fail .CoefficientOverflow
+        }
+        cur[i] = v.to_i16()
+        i += 1
+    }
+    (sbuf, savail, sbi, kp, nz, mode, rbuf, ravail, rbi)
+}
+
+priv fn ref_upgrade_component(
+    mut cur: [i16],
+    mut sign: [u8],
+    shift: codec_rfx.Quant,
+    num_bits: codec_rfx.Quant,
+    srl_data: [u8],
+    raw_data: [u8],
+) fails { TileCause }
+    requires cur.len() >= TILE_PIXELS && sign.len() >= TILE_PIXELS
+{
+    let sbuf: u64 = 0
+    let savail: u64 = 0
+    let sbi: u64 = 0
+    let rbuf: u64 = 0
+    let ravail: u64 = 0
+    let rbi: u64 = 0
+    let kp: u32 = 8
+    let nz: u64 = 0
+    let mode: bool = false
+
+    for i in 0..9u64 {
+        let bd = BANDS_EXTRAPOLATE[i]
+        let nb = num_bits.values[bd.q].to_u64()
+        if nb > 0 {
+            let (nsbuf, nsavail, nsbi, nkp, nnz, nmode, nrbuf, nravail, nrbi) = ref_upgrade_band_nonll(
+                mut cur[bd.off..bd.off + bd.len],
+                mut sign[bd.off..bd.off + bd.len],
+                shift.values[bd.q].to_u64(),
+                nb,
+                srl_data,
+                raw_data,
+                sbuf, savail, sbi, kp, nz, mode, rbuf, ravail, rbi,
+            )?
+            sbuf = nsbuf
+            savail = nsavail
+            sbi = nsbi
+            kp = nkp
+            nz = nnz
+            mode = nmode
+            rbuf = nrbuf
+            ravail = nravail
+            rbi = nrbi
+        }
+    }
+
+    let ll = BANDS_EXTRAPOLATE[9]
+    let ll_nb = num_bits.values[ll.q].to_u64()
+    if ll_nb > 0 {
+        ref_upgrade_band_ll(
+            mut cur[ll.off..ll.off + ll.len],
+            shift.values[ll.q].to_u64(),
+            ll_nb,
+            raw_data,
+            rbuf,
+            ravail,
+            rbi,
+        )?
+    }
+}
+
+// ============================================================================
+// Multi-rect clipping parity helpers.
+// ============================================================================
+
+priv fn ref_clip_union_tile(c: Box2D, rects: [Box2D], mut out: Vec<Box2D>) {
+    let isect: Vec<Box2D> = []
+    for i in 0..rects.len() {
+        let r = rects[i]
+        let x0 = max_u32(c.x0, r.x0)
+        let y0 = max_u32(c.y0, r.y0)
+        let x1 = min_u32(c.x1, r.x1)
+        let y1 = min_u32(c.y1, r.y1)
+        if x0 < x1 && y0 < y1 {
+            isect.push(Box2D { x0, y0, x1, y1 })
+        }
+    }
+    if isect.len() == 0 {
+        return
+    }
+    if isect.len() == 1 {
+        out.push(isect[0])
+        return
+    }
+    let ys: Vec<u32> = []
+    for i in 0..isect.len() {
+        ys.push(isect[i].y0)
+        ys.push(isect[i].y1)
+    }
+    ys.sort()
+    let w_idx: u64 = 1
+    for r_idx in 1..ys.len() {
+        if ys[r_idx] != ys[w_idx - 1] {
+            ys[w_idx] = ys[r_idx]
+            w_idx += 1
+        }
+    }
+    ys.truncate(w_idx)
+    for k in 0..(ys.len() - 1) {
+        let ya = ys[k]
+        let yb = ys[k + 1]
+        let spans: Vec<Box2D> = []
+        for i in 0..isect.len() {
+            let r = isect[i]
+            if r.y0 <= ya && r.y1 >= yb {
+                spans.push(r)
+            }
+        }
+        if spans.len() == 0 {
+            continue
+        }
+        spans.sort_by { a, b =>
+            if a.x0 < b.x0 {
+                .Less
+            } else if a.x0 > b.x0 {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        let i: u64 = 0
+        while i < spans.len() {
+            let x0 = spans[i].x0
+            let x1 = spans[i].x1
+            i += 1
+            while i < spans.len() && spans[i].x0 <= x1 {
+                if spans[i].x1 > x1 {
+                    x1 = spans[i].x1
+                }
+                i += 1
+            }
+            out.push(Box2D { x0, y0: ya, x1, y1: yb })
+        }
+    }
+}
+
+priv fn build_clip_test_message(surf_w: u64, surf_h: u64, rects: [Rect]) -> Vec<u8> {
+    let enc = encode_component(zero_i16_vec(TILE_PIXELS), true)
+    let cols = (surf_w + 63) / 64
+    let rows = (surf_h + 63) / 64
+    let tiles = Vec.with_capacity<Vec<u8>>(cols * rows)
+    for ty in 0..rows {
+        for tx in 0..cols {
+            tiles.push(build_simple_tile(
+                [0, 0, 0],
+                tx.to_u16(),
+                ty.to_u16(),
+                0,
+                enc.view_of(),
+                enc.view_of(),
+                enc.view_of(),
+            ))
+        }
+    }
+    let quants: [codec_rfx.Quant; 1] = [uniform_quant(6)]
+    let progs: [ProgQuant; 0] = []
+    build_message(build_region_block(
+        rects,
+        quants,
+        progs,
+        FLAG_DWT_REDUCE_EXTRAPOLATE,
+        tiles.view_of(),
+    ))
+}
+
+priv fn boxes_to_rects(boxes: [Box2D]) -> Vec<Rect> {
+    let out = Vec.with_capacity<Rect>(boxes.len())
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        out.push(Rect { x: b.x0, y: b.y0, width: b.x1 - b.x0, height: b.y1 - b.y0 })
+    }
+    out
+}
+
+/// `fallback_req`: 0 = accept either path, 1 = require per-tile fallback, 2 = require global union.
+priv fn check_clip_message(
+    surf_w: u64,
+    surf_h: u64,
+    msg: [u8],
+    ref_rects: [Rect],
+    tile_boxes: [Box2D],
+    fallback_req: u8,
+) {
+    let d = Decoder.new()
+    let ok = (try d.create_surface(9, surf_w, surf_h)).is_ok()
+    assert ok
+    let s = new_surface_buf(surf_w, surf_h)
+    let ok2 = (try d.decompress_into(9, msg, mut s.pix.slice_mut(0, s.pix.len()), s.stride)).is_ok()
+    assert ok2
+    if fallback_req == 1 {
+        assert d.clip_fallback
+    } else if fallback_req == 2 {
+        assert !d.clip_fallback
+    }
+
+    let region_boxes: Vec<Box2D> = []
+    for i in 0..ref_rects.len() {
+        let r = ref_rects[i]
+        region_boxes.push(Box2D {
+            x0: r.x,
+            y0: r.y,
+            x1: r.x + r.width,
+            y1: r.y + r.height,
+        })
+    }
+
+    let expected_boxes: Vec<Box2D> = []
+    for ti in 0..tile_boxes.len() {
+        let c = tile_boxes[ti]
+        if c.x0 < c.x1 && c.y0 < c.y1 {
+            ref_clip_union_tile(c, region_boxes.view_of(), mut expected_boxes)
+        }
+    }
+    let expected = boxes_to_rects(expected_boxes.view_of())
+    let got = d.updated_rects()
+
+    // Coverage count from updated_rects must be exactly 1 inside and 0 outside (no duplicate
+    // or overlapping blits), and the covered set must match the reference union per tile.
+    let cover = zero_u8_vec(surf_w * surf_h)
+    for i in 0..got.len() {
+        let r = got[i]
+        assert r.width > 0 && r.height > 0
+        assert r.x.to_u64() + r.width.to_u64() <= surf_w
+        assert r.y.to_u64() + r.height.to_u64() <= surf_h
+        for y in r.y..(r.y + r.height) {
+            for x in r.x..(r.x + r.width) {
+                cover[y.to_u64() * surf_w + x.to_u64()] += 1
+            }
+        }
+    }
+    let expected_cover = zero_u8_vec(surf_w * surf_h)
+    for i in 0..expected.len() {
+        let r = expected[i]
+        for y in r.y..(r.y + r.height) {
+            for x in r.x..(r.x + r.width) {
+                expected_cover[y.to_u64() * surf_w + x.to_u64()] += 1
+            }
+        }
+    }
+    for y in 0..surf_h {
+        for x in 0..surf_w {
+            let idx = y * surf_w + x
+            assert cover[idx] <= 1
+            assert cover[idx] == expected_cover[idx]
+            if cover[idx] == 1 {
+                assert pixel_eq(s, x, y, 128, 128, 128, 255)
+            } else {
+                assert pixel_eq(s, x, y, 1, 2, 3, 4)
+            }
+        }
+    }
+}
+
+priv fn check_clip_case_impl(
+    surf_w: u64,
+    surf_h: u64,
+    rects: [Rect],
+    ref_rects: [Rect],
+    fallback_req: u8,
+) {
+    let msg = build_clip_test_message(surf_w, surf_h, rects)
+    let cols = (surf_w + 63) / 64
+    let rows = (surf_h + 63) / 64
+    let sw = surf_w.to_u32()
+    let sh = surf_h.to_u32()
+    let tile_boxes = Vec.with_capacity<Box2D>(cols * rows)
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let txp = (tx * 64).to_u32()
+            let typ = (ty * 64).to_u32()
+            tile_boxes.push(Box2D {
+                x0: txp,
+                y0: typ,
+                x1: min_u32(txp + 64, sw),
+                y1: min_u32(typ + 64, sh),
+            })
+        }
+    }
+    check_clip_message(
+        surf_w,
+        surf_h,
+        msg,
+        ref_rects,
+        tile_boxes.view_of(),
+        fallback_req,
+    )
+}
+
+priv fn check_clip_case(surf_w: u64, surf_h: u64, rects: [Rect]) {
+    check_clip_case_impl(surf_w, surf_h, rects, rects, 0)
+}
+
+priv fn clip_rect_grid(count: u64, seed: u64, surf_w: u64, surf_h: u64) -> Vec<Rect> {
+    let rng = new_test_rng(seed)
+    let out = Vec.with_capacity<Rect>(count)
+    for i in 0..count {
+        let kind = rng_intn(mut rng, 8)
+        let x = rng_intn(mut rng, surf_w + 40).to_u32()
+        let y = rng_intn(mut rng, surf_h + 40).to_u32()
+        let w = if kind == 0 { 0 } else { (rng_intn(mut rng, 110) + 1).to_u32() }
+        let h = if kind == 1 { 0 } else { (rng_intn(mut rng, 90) + 1).to_u32() }
+        out.push(Rect { x, y, width: w, height: h })
+    }
+    out
+}
+
+test "multi-rect clip union parity, disjoint coverage, and pixel output" {
+    // Direct empty-union check via internal scratch.
+    {
+        let cs = new_clip_scratch()
+        let empty: Vec<Box2D> = []
+        let bbox = Box2D { x0: 0, y0: 0, x1: 200, y1: 150 }
+        let fell = build_clip_union(mut cs, mut empty, bbox, 1)
+        assert !fell
+        assert cs.out.len() == 0
+    }
+    let w: u64 = 200
+    let h: u64 = 150
+
+    // 1 rect (fast path).
+    let r1: [Rect; 1] = [Rect { x: 10, y: 5, width: 70, height: 50 }]
+    check_clip_case(w, h, r1)
+
+    // 2 overlapping rects.
+    let r2: [Rect; 2] = [
+        Rect { x: 10, y: 5, width: 70, height: 50 },
+        Rect { x: 50, y: 30, width: 90, height: 60 },
+    ]
+    check_clip_case(w, h, r2)
+
+    // 2 touching rects (edge-adjacent x and y) collapsing into one span.
+    let rtouch: [Rect; 2] = [
+        Rect { x: 10, y: 10, width: 50, height: 40 },
+        Rect { x: 60, y: 10, width: 50, height: 40 },
+    ]
+    check_clip_case(w, h, rtouch)
+
+    // Nested rects.
+    let rnested: [Rect; 3] = [
+        Rect { x: 5, y: 5, width: 150, height: 120 },
+        Rect { x: 20, y: 20, width: 80, height: 50 },
+        Rect { x: 40, y: 30, width: 20, height: 20 },
+    ]
+    check_clip_case(w, h, rnested)
+
+    // Out-of-bounds and degenerate rects mixed.
+    let rdeg: [Rect; 5] = [
+        Rect { x: 180, y: 140, width: 100, height: 100 },
+        Rect { x: 0, y: 0, width: 0, height: 50 },
+        Rect { x: 0, y: 0, width: 50, height: 0 },
+        Rect { x: 50, y: 40, width: 100, height: 80 },
+        Rect { x: 195, y: 0, width: 30, height: 20 },
+    ]
+    check_clip_case(w, h, rdeg)
+
+    // 0 effective rects (single degenerate rect produces no updates).
+    let rzero: [Rect; 1] = [Rect { x: 30, y: 30, width: 0, height: 0 }]
+    check_clip_case(w, h, rzero)
+
+    // 64 and 128 deterministic overlapping/disjoint/staggered rects.
+    let r64 = clip_rect_grid(64, 9101, w, h)
+    check_clip_case(w, h, r64.view_of())
+    let r128 = clip_rect_grid(128, 9102, w, h)
+    check_clip_case(w, h, r128.view_of())
+}
+
+test "adversarial multi-rect clip DoS guards and fallback parity" {
+    // 1. Wire-valid rect-only BLOCK_REGION: num_rects = 65535, num_tiles = 0. No tile jobs
+    // means build_clip_union must be skipped entirely (previously ~8.6B slab checks).
+    {
+        let rects = Vec.with_capacity<Rect>(65535)
+        for i in 0..65535u64 {
+            rects.push(Rect { x: 0, y: i.to_u32(), width: 65535, height: 65535 })
+        }
+        let empty_tiles: [Vec<u8>; 0] = []
+        let quants: [codec_rfx.Quant; 1] = [uniform_quant(6)]
+        let progs: [ProgQuant; 0] = []
+        let regbytes = build_region_block(
+            rects.view_of(),
+            quants,
+            progs,
+            FLAG_DWT_REDUCE_EXTRAPOLATE,
+            empty_tiles,
+        )
+        let msg = build_message(regbytes)
+        let d = Decoder.new()
+        let ok = (try d.create_surface(0, 64, 64)).is_ok()
+        assert ok
+        let s = new_surface_buf(64, 64)
+        let res: Result<(), Error> = try {
+            d.decompress_into(0, msg, mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        assert res.is_ok()
+        assert d.updated_rects().len() == 0
+        assert pixel_eq(s, 0, 0, 1, 2, 3, 4)
+    }
+
+    // 2. 4096 staggered tiny rects with 12 tile jobs: U > job_count triggers per-tile fallback,
+    // which must still match reference pixel output with no overlapping blits.
+    let w: u64 = 200
+    let h: u64 = 150
+    let r4096 = Vec.with_capacity<Rect>(4096)
+    for i in 0..4096u64 {
+        let x = ((i * 13) % 192).to_u32()
+        let y = ((i * 7) % 144).to_u32()
+        let rw = (1 + ((i * 3) % 7)).to_u32()
+        let rh = (1 + ((i * 5) % 5)).to_u32()
+        r4096.push(Rect { x, y, width: rw, height: rh })
+    }
+    {
+        let cs = new_clip_scratch()
+        let boxes = Vec.with_capacity<Box2D>(4096)
+        for i in 0..4096u64 {
+            let r = r4096[i]
+            boxes.push(Box2D {
+                x0: r.x,
+                y0: r.y,
+                x1: r.x + r.width,
+                y1: r.y + r.height,
+            })
+        }
+        let bbox = Box2D { x0: 0, y0: 0, x1: 200, y1: 150 }
+        let fell = build_clip_union(mut cs, mut boxes, bbox, 12)
+        assert fell
+        assert cs.out.len() == 0
+        assert boxes.len() > 0 && boxes.len() <= 4096
+    }
+    check_clip_case_impl(w, h, r4096.view_of(), r4096.view_of(), 1)
+
+    // 3. Single clipped rect covering the whole jobs_bbox collapses the union immediately,
+    // even alongside thousands of staggered rects.
+    let r4096_cover = Vec.with_capacity<Rect>(4097)
+    for i in 0..4096u64 {
+        r4096_cover.push(r4096[i])
+    }
+    r4096_cover.push(Rect { x: 0, y: 0, width: 200, height: 150 })
+    {
+        let cs = new_clip_scratch()
+        let boxes = Vec.with_capacity<Box2D>(4097)
+        for i in 0..4097u64 {
+            let r = r4096_cover[i]
+            boxes.push(Box2D {
+                x0: r.x,
+                y0: r.y,
+                x1: r.x + r.width,
+                y1: r.y + r.height,
+            })
+        }
+        let bbox = Box2D { x0: 0, y0: 0, x1: 200, y1: 150 }
+        let fell = build_clip_union(mut cs, mut boxes, bbox, 12)
+        assert !fell
+        assert cs.out.len() == 1
+        assert cs.out[0] == bbox
+    }
+    check_clip_case_impl(w, h, r4096_cover.view_of(), r4096_cover.view_of(), 2)
+
+    // 4. Counterexample: 65530 duplicate rects 1 px short of full width + 5 small rects on
+    // a 2048x2048 (1024-tile) surface must merge duplicates, avoid fallback, and match pixels.
+    {
+        let rects = Vec.with_capacity<Rect>(65535)
+        for _ in 0..65530u64 {
+            rects.push(Rect { x: 0, y: 0, width: 2047, height: 2048 })
+        }
+        for i in 0..5u64 {
+            rects.push(Rect {
+                x: (100 + i * 37).to_u32(),
+                y: (120 + i * 71).to_u32(),
+                width: 31,
+                height: 43,
+            })
+        }
+        let ref_rects = Vec.with_capacity<Rect>(6)
+        ref_rects.push(Rect { x: 0, y: 0, width: 2047, height: 2048 })
+        for i in 0..5u64 {
+            ref_rects.push(rects[65530 + i])
+        }
+        check_clip_case_impl(2048, 2048, rects.view_of(), ref_rects.view_of(), 2)
+    }
+
+    // 5. Small job_count=1 direct fallback check (U > job_count) and a 2-tile decode parity check.
+    {
+        let rects = Vec.with_capacity<Rect>(300)
+        for i in 0..300u64 {
+            rects.push(Rect {
+                x: 0,
+                y: ((i * 7) % 2000).to_u32(),
+                width: 64,
+                height: (1 + ((i * 13) % 64)).to_u32(),
+            })
+        }
+        let cs = new_clip_scratch()
+        let boxes = Vec.with_capacity<Box2D>(300)
+        for i in 0..300u64 {
+            let r = rects[i]
+            boxes.push(Box2D {
+                x0: r.x,
+                y0: r.y,
+                x1: r.x + r.width,
+                y1: r.y + r.height,
+            })
+        }
+        let bbox = Box2D { x0: 0, y0: 0, x1: 64, y1: 2048 }
+        let fell = build_clip_union(mut cs, mut boxes, bbox, 1)
+        assert fell
+        assert boxes.len() > 0 && boxes.len() <= 300
+
+        let enc = encode_component(zero_i16_vec(TILE_PIXELS), true)
+        let tiles: [Vec<u8>; 2] = [
+            build_simple_tile([0, 0, 0], 0, 0, 0, enc.view_of(), enc.view_of(), enc.view_of()),
+            build_simple_tile([0, 0, 0], 0, 31, 0, enc.view_of(), enc.view_of(), enc.view_of()),
+        ]
+        let quants: [codec_rfx.Quant; 1] = [uniform_quant(6)]
+        let progs: [ProgQuant; 0] = []
+        let msg = build_message(build_region_block(
+            rects.view_of(),
+            quants,
+            progs,
+            FLAG_DWT_REDUCE_EXTRAPOLATE,
+            tiles,
+        ))
+        let tile_boxes: [Box2D; 2] = [
+            Box2D { x0: 0, y0: 0, x1: 64, y1: 64 },
+            Box2D { x0: 0, y0: 1984, x1: 64, y1: 2048 },
+        ]
+        check_clip_message(64, 2048, msg, rects.view_of(), tile_boxes, 1)
+    }
+}
+
+test "sparse-column 127-tile adversarial clip union falls back immediately" {
+    // 126 tiles in distinct columns (alternating top/bottom rows) + 1 extra tile in column 0
+    // => job_count = 127 over an 8192x256 surface with a tall jobs_bbox.
+    let surf_w: u64 = 8192
+    let surf_h: u64 = 256
+    let enc = encode_component(zero_i16_vec(TILE_PIXELS), true)
+    let tiles = Vec.with_capacity<Vec<u8>>(127)
+    let tile_boxes = Vec.with_capacity<Box2D>(127)
+    for x in 0..126u64 {
+        let y: u64 = if (x & 1) == 0 { 0 } else { 3 }
+        tiles.push(build_simple_tile(
+            [0, 0, 0],
+            x.to_u16(),
+            y.to_u16(),
+            0,
+            enc.view_of(),
+            enc.view_of(),
+            enc.view_of(),
+        ))
+        let tx = x * 64
+        let ty = y * 64
+        tile_boxes.push(Box2D {
+            x0: tx.to_u32(),
+            y0: ty.to_u32(),
+            x1: min_u32((tx + 64).to_u32(), surf_w.to_u32()),
+            y1: min_u32((ty + 64).to_u32(), surf_h.to_u32()),
+        })
+    }
+    tiles.push(build_simple_tile([0, 0, 0], 0, 1, 0, enc.view_of(), enc.view_of(), enc.view_of()))
+    tile_boxes.push(Box2D { x0: 0, y0: 64, x1: 64, y1: 128 })
+
+    // 65,535 distinct long rects whose per-(y0,y1) merged x spans all cover [0, 8064] and whose
+    // y intervals cover [0, 256]; dedup/merge leaves 510 rects and U = 257 > job_count = 127.
+    let rects = Vec.with_capacity<Rect>(65535)
+    for i in 0..65535u64 {
+        let r = i % 255
+        let k = i / 255
+        let x0 = ((k / 2) * 16) % 2048
+        let w: u64 = 6032 - (if k == 256 { 1 } else { 0 })
+        rects.push(Rect {
+            x: x0.to_u32(),
+            y: r.to_u32(),
+            width: w.to_u32(),
+            height: (1 + (k & 1)).to_u32(),
+        })
+    }
+    // Direct call proves immediate fallback with deduped rects and no slab outputs.
+    {
+        let cs = new_clip_scratch()
+        let boxes = Vec.with_capacity<Box2D>(65535)
+        for i in 0..65535u64 {
+            let r = rects[i]
+            boxes.push(Box2D {
+                x0: r.x,
+                y0: r.y,
+                x1: r.x + r.width,
+                y1: r.y + r.height,
+            })
+        }
+        let bbox = Box2D { x0: 0, y0: 0, x1: 8064, y1: 256 }
+        let fell = build_clip_union(mut cs, mut boxes, bbox, 127)
+        assert fell
+        assert cs.out.len() == 0
+        assert boxes.len() > 0 && boxes.len() < 65535
+    }
+
+    let quants: [codec_rfx.Quant; 1] = [uniform_quant(6)]
+    let progs: [ProgQuant; 0] = []
+    let msg = build_message(build_region_block(
+        rects.view_of(),
+        quants,
+        progs,
+        FLAG_DWT_REDUCE_EXTRAPOLATE,
+        tiles.view_of(),
+    ))
+    let ref_rects: [Rect; 1] = [Rect { x: 0, y: 0, width: 8064, height: 256 }]
+    check_clip_message(
+        surf_w,
+        surf_h,
+        msg,
+        ref_rects,
+        tile_boxes.view_of(),
+        1,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_clip(mut d: Decoder, msg: [u8], mut dst: [u8], stride: u64) fails { Error } {
+    d.decompress_into(0, msg, mut dst, stride)?
+}
+
+test "zero steady-state heap allocations on multi-rect clip and upgrade decode" {
+    let rects = clip_rect_grid(64, 9103, 200, 150)
+    let msg = build_clip_test_message(200, 150, rects.view_of())
+    let d = Decoder.new()
+    let ok = (try d.create_surface(0, 200, 150)).is_ok()
+    assert ok
+    let dst = new_surface_buf(200, 150)
+    // Warm tile states, clip scratch capacities, and updated_rects capacity.
+    for _ in 0..3u64 {
+        let okw = (try d.decompress_into(0, msg, mut dst.pix.slice_mut(0, dst.pix.len()), dst.stride)).is_ok()
+        assert okw
+    }
+    run_zero_alloc_clip(mut d, msg, mut dst.pix.slice_mut(0, dst.pix.len()), dst.stride)?
+
+    // Warmed >256-rect regions prove the in-place sort helpers and union build allocate nothing:
+    // A: 1024 same-y rects -> heapsort of boxes_yx and spans (>256).
+    {
+        let r1024 = Vec.with_capacity<Rect>(1024)
+        for i in 0..1024u64 {
+            r1024.push(Rect { x: (i * 4).to_u32(), y: 0, width: 1, height: 64 })
+        }
+        let m = build_clip_test_message(4096, 64, r1024.view_of())
+        let d2 = Decoder.new()
+        let ok2 = (try d2.create_surface(0, 4096, 64)).is_ok()
+        assert ok2
+        let dst2 = new_surface_buf(4096, 64)
+        for _ in 0..3u64 {
+            let okw = (try d2.decompress_into(0, m, mut dst2.pix.slice_mut(0, dst2.pix.len()), dst2.stride)).is_ok()
+            assert okw
+        }
+        assert !d2.clip_fallback
+        run_zero_alloc_clip(mut d2, m, mut dst2.pix.slice_mut(0, dst2.pix.len()), dst2.stride)?
+    }
+
+    // B: 1024 varied-y rects with U = 257 -> heapsort of u32 y-coordinates (>256) + boxes_yx.
+    {
+        let r1024 = Vec.with_capacity<Rect>(1024)
+        for i in 0..1024u64 {
+            r1024.push(Rect {
+                x: ((i * 7) % 2048).to_u32(),
+                y: (i % 256).to_u32(),
+                width: 1,
+                height: 1,
+            })
+        }
+        let m = build_clip_test_message(2048, 1024, r1024.view_of())
+        let d3 = Decoder.new()
+        let ok3 = (try d3.create_surface(0, 2048, 1024)).is_ok()
+        assert ok3
+        let dst3 = new_surface_buf(2048, 1024)
+        for _ in 0..3u64 {
+            let okw = (try d3.decompress_into(0, m, mut dst3.pix.slice_mut(0, dst3.pix.len()), dst3.stride)).is_ok()
+            assert okw
+        }
+        assert !d3.clip_fallback
+        run_zero_alloc_clip(mut d3, m, mut dst3.pix.slice_mut(0, dst3.pix.len()), dst3.stride)?
+    }
+}
+
+// ============================================================================
+// Dense TILE_UPGRADE kernel and stream parity tests.
+// ============================================================================
+
+priv fn fill_pattern_i16(mut buf: [i16], mut rng: TestRng, mode: u64) {
+    let n = buf.len()
+    for i in 0..n {
+        let v = (rng_intn(mut rng, 401).to_i32() - 200).to_i16()
+        if mode == 0 {
+            buf[i] = 0
+        } else if mode == 1 {
+            buf[i] = if v >= 0 { if v == 0 { 1 } else { v } } else { v }
+        } else if mode == 2 {
+            buf[i] = if (i % 16) == 0 { if v == 0 { 3 } else { v } } else { 0 }
+        } else if mode == 3 {
+            buf[i] = if ((i / 9) % 2) == 0 { 0 } else { if v == 0 { -2 } else { v } }
+        } else {
+            buf[i] = v
+        }
+    }
+}
+
+priv fn fill_sign_pattern(mut sign: [u8], mut rng: TestRng, mode: u64) {
+    let n = sign.len()
+    for i in 0..n {
+        let r = rng_intn(mut rng, 100)
+        if mode == 0 {
+            sign[i] = SIGN_ZERO
+        } else if mode == 1 {
+            sign[i] = SIGN_POS
+        } else if mode == 2 {
+            sign[i] = if (i & 1) == 0 { SIGN_POS } else { SIGN_NEG }
+        } else if mode == 3 {
+            sign[i] = if r < 8 { SIGN_ZERO } else if (r & 1) == 0 { SIGN_POS } else { SIGN_NEG }
+        } else if mode == 4 {
+            sign[i] = if ((i / 11) % 3) == 0 { SIGN_ZERO } else if r < 50 { SIGN_POS } else { SIGN_NEG }
+        } else {
+            sign[i] = if r < 45 { SIGN_ZERO } else if r < 72 { SIGN_POS } else { SIGN_NEG }
+        }
+    }
+}
+
+priv fn fill_stream(mut buf: [u8], mut rng: TestRng, mode: u64) {
+    let n = buf.len()
+    for i in 0..n {
+        if mode == 0 {
+            buf[i] = 0
+        } else if mode == 1 {
+            buf[i] = 0xFF
+        } else if mode == 2 {
+            buf[i] = (i & 0xFF).to_u8()
+        } else if mode == 3 {
+            buf[i] = rng_intn(mut rng, 256).to_u8()
+        } else {
+            buf[i] = if rng_intn(mut rng, 4) == 0 { 0xFF } else { rng_intn(mut rng, 256).to_u8() }
+        }
+    }
+}
+
+priv fn call_ref_ll(
+    mut cur: [i16],
+    shift: u64,
+    num_bits: u64,
+    raw_data: [u8],
+    rbuf: u64,
+    ravail: u64,
+    rbi: u64,
+) -> Result<(), TileCause> {
+    try {
+        ref_upgrade_band_ll(mut cur, shift, num_bits, raw_data, rbuf, ravail, rbi)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+}
+
+priv fn call_new_ll(
+    mut cur: [i16],
+    shift: u64,
+    num_bits: u64,
+    raw_data: [u8],
+    rbuf: u64,
+    ravail: u64,
+    rbi: u64,
+) -> Result<(), TileCause> {
+    try {
+        upgrade_band_ll(mut cur, shift, num_bits, raw_data, rbuf, ravail, rbi)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+}
+
+test "TILE_UPGRADE kernels match baseline reference across all num_bits and modes" {
+    let rng = new_test_rng(9201)
+
+    // LL band fixed-width raws: all num_bits 1..15, all shifts 0..15, many stream seeds/patterns.
+    for nb in 1..=15u64 {
+        for sh in 0..16u64 {
+            for sm in 0..5u64 {
+                let raw_len_sel = rng_intn(mut rng, 4)
+                let raw_len: u64 = if raw_len_sel == 0 { 0 } else if raw_len_sel == 1 { 7 } else if raw_len_sel == 2 { 32 } else { 73 }
+                let raw = zero_u8_vec(raw_len)
+                fill_stream(mut raw.slice_mut(0, raw_len), mut rng, sm)
+                let seed_src = new_test_rng(rng_next_u64(mut rng))
+                let base = zero_i16_vec(81)
+                for i in 0..81u64 {
+                    base[i] = ((rng_intn(mut seed_src, 401).to_i32() - 200) * 3).to_i16()
+                }
+                let c_ref = zero_i16_vec(81)
+                let c_new = zero_i16_vec(81)
+                let _ = std.slice.copy_from(mut c_ref.slice_mut(0, 81), base.view_of())
+                let _ = std.slice.copy_from(mut c_new.slice_mut(0, 81), base.view_of())
+                let init_buf = rng_next_u64(mut rng)
+                let init_avail = rng_intn(mut rng, 64)
+                let init_bi = rng_intn(mut rng, raw_len + 3)
+                let r_ref = call_ref_ll(mut c_ref.slice_mut(0, 81), sh, nb, raw.view_of(), init_buf, init_avail, init_bi)
+                let r_new = call_new_ll(mut c_new.slice_mut(0, 81), sh, nb, raw.view_of(), init_buf, init_avail, init_bi)
+                assert r_ref == r_new
+                assert c_ref.view_of().eq(c_new.view_of())
+            }
+        }
+    }
+
+    // Non-LL band: all num_bits 1..15, all shifts 0..15, raw-only / SRL-only / mixed signs,
+    // dense/sparse/all-zero/all-nonzero, and short/truncated/random streams with varied bit state.
+    for nb in 1..=15u64 {
+        for sh in 0..16u64 {
+            for sign_mode in 0..6u64 {
+                let stream_mode = (nb + sign_mode + sh) % 5
+                let n: u64 = if (sign_mode & 1) == 0 { 64 } else { 97 }
+                let sign_len_sel = rng_intn(mut rng, 5)
+                let srl_len: u64 = if sign_len_sel == 0 { 0 } else if sign_len_sel == 1 { 5 } else if sign_len_sel == 2 { 19 } else if sign_len_sel == 3 { 47 } else { 90 }
+                let raw_len: u64 = if ((stream_mode + 1) & 3) == 0 { 4 } else { 61 }
+                let srl = zero_u8_vec(srl_len)
+                fill_stream(mut srl.slice_mut(0, srl_len), mut rng, stream_mode)
+                let raw = zero_u8_vec(raw_len)
+                fill_stream(mut raw.slice_mut(0, raw_len), mut rng, (stream_mode + 2) % 5)
+
+                let s_ref = zero_u8_vec(n)
+                let s_new = zero_u8_vec(n)
+                fill_sign_pattern(mut s_ref.slice_mut(0, n), mut rng, sign_mode)
+                let _ = std.slice.copy_from(mut s_new.slice_mut(0, n), s_ref.view_of())
+
+                let c_ref = zero_i16_vec(n)
+                let c_new = zero_i16_vec(n)
+                for i in 0..n {
+                    let v = ((rng_intn(mut rng, 801).to_i32() - 400) * 17).to_i16()
+                    c_ref[i] = v
+                    c_new[i] = v
+                }
+                let sbuf = rng_next_u64(mut rng)
+                let savail = rng_intn(mut rng, 64)
+                let sbi = rng_intn(mut rng, srl_len + 5)
+                let kp = rng_intn(mut rng, 81).to_u32()
+                let nz = rng_intn(mut rng, n + 8)
+                let mode = (rng_intn(mut rng, 2) == 1)
+                let rbuf = rng_next_u64(mut rng)
+                let ravail = rng_intn(mut rng, 64)
+                let rbi = rng_intn(mut rng, raw_len + 5)
+
+                let res_ref: Result<(), TileCause> = try {
+                    let _ = ref_upgrade_band_nonll(
+                        mut c_ref.slice_mut(0, n),
+                        mut s_ref.slice_mut(0, n),
+                        sh, nb, srl.view_of(), raw.view_of(),
+                        sbuf, savail, sbi, kp, nz, mode, rbuf, ravail, rbi,
+                    )?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                let res_new: Result<(), TileCause> = try {
+                    let _ = upgrade_band_nonll(
+                        mut c_new.slice_mut(0, n),
+                        mut s_new.slice_mut(0, n),
+                        sh, nb, srl.view_of(), raw.view_of(),
+                        sbuf, savail, sbi, kp, nz, mode, rbuf, ravail, rbi,
+                    )?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                assert res_ref == res_new
+                if res_ref.is_ok() {
+                    assert s_ref.view_of().eq(s_new.view_of())
+                    assert c_ref.view_of().eq(c_new.view_of())
+                }
+            }
+        }
+    }
+
+    // Full component pipeline across all 10 extrapolate bands (mixed per-band num_bits/shift).
+    for trial in 0..8u64 {
+        let nb_vals: [u8; 10] = [0; 10]
+        let sh_vals: [u8; 10] = [0; 10]
+        for i in 0..10u64 {
+            nb_vals[i] = (1 + rng_intn(mut rng, 10)).to_u8()
+            sh_vals[i] = rng_intn(mut rng, 16).to_u8()
+        }
+        let num_bits = codec_rfx.Quant { values: nb_vals }
+        let shift = codec_rfx.Quant { values: sh_vals }
+        let srl_len = 48 + rng_intn(mut rng, 80)
+        let raw_len = 32 + rng_intn(mut rng, 64)
+        let srl = zero_u8_vec(srl_len)
+        let raw = zero_u8_vec(raw_len)
+        fill_stream(mut srl.slice_mut(0, srl_len), mut rng, (trial + 1) % 5)
+        fill_stream(mut raw.slice_mut(0, raw_len), mut rng, (trial + 3) % 5)
+        let c_ref = zero_i16_vec(TILE_PIXELS)
+        let c_new = zero_i16_vec(TILE_PIXELS)
+        let s_ref = zero_u8_vec(TILE_PIXELS)
+        let s_new = zero_u8_vec(TILE_PIXELS)
+        fill_pattern_i16(mut c_ref.slice_mut(0, TILE_PIXELS), mut rng, 4)
+        fill_sign_pattern(mut s_ref.slice_mut(0, TILE_PIXELS), mut rng, 5)
+        let _ = std.slice.copy_from(mut c_new.slice_mut(0, TILE_PIXELS), c_ref.view_of())
+        let _ = std.slice.copy_from(mut s_new.slice_mut(0, TILE_PIXELS), s_ref.view_of())
+        // Scale coefficient values down to avoid constant overflow on every band.
+        for i in 0..TILE_PIXELS {
+            c_ref[i] = (c_ref[i].to_i32() / 64).to_i16()
+            c_new[i] = c_ref[i]
+        }
+        let r_ref: Result<(), TileCause> = try {
+            ref_upgrade_component(
+                mut c_ref.slice_mut(0, TILE_PIXELS),
+                mut s_ref.slice_mut(0, TILE_PIXELS),
+                shift, num_bits, srl.view_of(), raw.view_of(),
+            )?
+            .Ok(())
+        } catch { e => .Err(e) }
+        let r_new: Result<(), TileCause> = try {
+            upgrade_component(
+                mut c_new.slice_mut(0, TILE_PIXELS),
+                mut s_new.slice_mut(0, TILE_PIXELS),
+                shift, num_bits, srl.view_of(), raw.view_of(),
+            )?
+            .Ok(())
+        } catch { e => .Err(e) }
+        assert r_ref == r_new
+        if r_ref.is_ok() {
+            assert s_ref.view_of().eq(s_new.view_of())
+            assert c_ref.view_of().eq(c_new.view_of())
+        }
+    }
+}
+
+// ============================================================================
+// Full TILE_FIRST + TILE_UPGRADE parity across num_bits, bands, and densities.
+// ============================================================================
+
+priv fn make_tile_target(kind: u64, seed: u64) -> Vec<i16> {
+    let rng = new_test_rng(seed)
+    let out = zero_i16_vec(TILE_PIXELS)
+    if kind == 0 {
+        return out
+    }
+    for i in 0..TILE_PIXELS {
+        let v = (rng_intn(mut rng, 161).to_i32() - 80).to_i16()
+        if kind == 1 {
+            // All-nonzero dense.
+            out[i] = if v == 0 { 7 } else if v > -3 && v < 3 { 3 } else { v }
+        } else if kind == 2 {
+            // Sparse (1/16 nonzero).
+            out[i] = if (i % 16) == 3 { if v == 0 { -4 } else { v } } else { 0 }
+        } else if kind == 3 {
+            // Dense random incl. zeros.
+            out[i] = v
+        } else {
+            // Zero runs interleaved with dense blocks.
+            out[i] = if ((i / 13) % 2) == 0 { 0 } else { if v == 0 { 5 } else { v } }
+        }
+    }
+    out
+}
+
+priv fn build_single_tile_msg(
+    tile_block: [u8],
+    quants: [codec_rfx.Quant],
+    progs: [ProgQuant],
+    flags: u8,
+) -> Vec<u8> {
+    let rects: [Rect; 1] = [Rect { x: 0, y: 0, width: 64, height: 64 }]
+    let tiles: [Vec<u8>; 1] = [coder_copy_vec(tile_block)]
+    build_message(build_region_block(rects, quants, progs, flags, tiles))
+}
+
+test "TILE_UPGRADE full decode parity across num_bits, bands, and tile densities" {
+    let quants: [codec_rfx.Quant; 1] = [uniform_quant(6)]
+
+    for kind in 0..5u64 {
+        for nb in 1..=10u64 {
+            let target = make_tile_target(kind, 9301 + kind * 100 + nb)
+            let coder = ProgressiveCoder { target, sent: zero_i16_vec(TILE_PIXELS), prev: ZERO_QUANT }
+            let first_stream = coder_first(mut coder, uniform_quant(nb.to_u8()))
+            let (srl, raw) = coder_upgrade(mut coder, uniform_quant(0))
+            let simple_enc = encode_component(coder.target.view_of(), true)
+
+            let simple_progs: [ProgQuant; 0] = []
+            let simple_tile = build_simple_tile([0, 0, 0], 0, 0, 0, simple_enc.view_of(), simple_enc.view_of(), simple_enc.view_of())
+            let simple_msg = build_single_tile_msg(simple_tile.view_of(), quants, simple_progs, FLAG_DWT_REDUCE_EXTRAPOLATE)
+
+            let first_progs: [ProgQuant; 1] = [ProgQuant { quality: 0, q: [uniform_quant(nb.to_u8()); 3] }]
+            let first_tile = build_first_tile([0, 0, 0], 0, 0, 0, 0, first_stream.view_of(), first_stream.view_of(), first_stream.view_of())
+            let first_msg = build_single_tile_msg(first_tile.view_of(), quants, first_progs, FLAG_DWT_REDUCE_EXTRAPOLATE)
+
+            let upg_progs: [ProgQuant; 1] = [ProgQuant { quality: 0, q: [uniform_quant(0); 3] }]
+            let upg_tile = build_upgrade_tile([0, 0, 0], 0, 0, 0, srl.view_of(), raw.view_of(), srl.view_of(), raw.view_of(), srl.view_of(), raw.view_of())
+            let upg_msg = build_single_tile_msg(upg_tile.view_of(), quants, upg_progs, FLAG_DWT_REDUCE_EXTRAPOLATE)
+
+            let ds = Decoder.new()
+            let ok = (try ds.create_surface(0, 64, 64)).is_ok()
+            assert ok
+            let ss = new_surface_buf(64, 64)
+            let oks = (try ds.decompress_into(0, simple_msg, mut ss.pix.slice_mut(0, ss.pix.len()), ss.stride)).is_ok()
+            assert oks
+
+            let dp = Decoder.new()
+            let okp = (try dp.create_surface(0, 64, 64)).is_ok()
+            assert okp
+            let sp = new_surface_buf(64, 64)
+            let okf = (try dp.decompress_into(0, first_msg, mut sp.pix.slice_mut(0, sp.pix.len()), sp.stride)).is_ok()
+            assert okf
+            let oku = (try dp.decompress_into(0, upg_msg, mut sp.pix.slice_mut(0, sp.pix.len()), sp.stride)).is_ok()
+            assert oku
+
+            let .Some(sv) = ds.surface_view(0) else { assert false; return }
+            let .Some(pv) = dp.surface_view(0) else { assert false; return }
+            let .Some(ts) = sv.tile_at(0, 0) else { assert false; return }
+            let .Some(tp) = pv.tile_at(0, 0) else { assert false; return }
+            assert ts.current.view_of().eq(tp.current.view_of())
+            assert ss.pix.view_of().eq(sp.pix.view_of())
+            assert tp.pass == 2
+        }
+    }
+}
+
+// ============================================================================
+// Atomic rollback on truncated/corrupt TILE_UPGRADE streams.
+// ============================================================================
+
+priv struct TileSnap {
+    priv pass: u16
+    priv extrapolate: bool
+    priv bit_pos: [codec_rfx.Quant; 3]
+    priv current: Vec<i16>
+    priv sign: Vec<u8>
+}
+
+priv fn snap_tile(t: TileState) -> TileSnap {
+    let cur = zero_i16_vec(3 * TILE_PIXELS)
+    let _ = std.slice.copy_from(mut cur.slice_mut(0, 3 * TILE_PIXELS), t.current.view_of())
+    let sg = coder_copy_vec(t.sign.view_of())
+    TileSnap { pass: t.pass, extrapolate: t.extrapolate, bit_pos: t.bit_pos, current: cur, sign: sg }
+}
+
+priv fn restore_tile(mut t: TileState, snap: TileSnap) {
+    t.pass = snap.pass
+    t.extrapolate = snap.extrapolate
+    t.bit_pos = snap.bit_pos
+    let _ = std.slice.copy_from(mut t.current.slice_mut(0, 3 * TILE_PIXELS), snap.current.view_of())
+    let _ = std.slice.copy_from(mut t.sign.slice_mut(0, 3 * TILE_PIXELS), snap.sign.view_of())
+}
+
+priv fn tile_matches_snap(t: TileState, snap: TileSnap) -> bool {
+    if t.pass != snap.pass || t.extrapolate != snap.extrapolate {
+        return false
+    }
+    for i in 0..10u64 {
+        if t.bit_pos[0].values[i] != snap.bit_pos[0].values[i]
+            || t.bit_pos[1].values[i] != snap.bit_pos[1].values[i]
+            || t.bit_pos[2].values[i] != snap.bit_pos[2].values[i]
+        {
+            return false
+        }
+    }
+    t.current.view_of().eq(snap.current.view_of()) && t.sign.view_of().eq(snap.sign.view_of())
+}
+
+test "out-of-place extrapolate IDWT matches in-place bit-exactly" {
+    let rng = new_test_rng(9501)
+    for iter in 0..32u64 {
+        let src = zero_i16_vec(TILE_PIXELS)
+        let buf = zero_i16_vec(TILE_PIXELS)
+        let dst = zero_i16_vec(TILE_PIXELS)
+        let tmp_in = zero_i16_vec(TILE_PIXELS)
+        let tmp_out = zero_i16_vec(TILE_PIXELS)
+        for i in 0..TILE_PIXELS {
+            let v = if iter % 4 == 0 {
+                if (i & 1) == 0 { 32767 } else { -32768 }
+            } else if iter % 4 == 1 {
+                if rng_intn(mut rng, 5) == 0 { 0 } else { rng_i16(mut rng) }
+            } else {
+                rng_i16(mut rng)
+            }
+            src[i] = v
+            buf[i] = v
+            dst[i] = rng_i16(mut rng)
+        }
+        inverse_dwt_extrapolate(mut buf.slice_mut(0, TILE_PIXELS), mut tmp_in.slice_mut(0, TILE_PIXELS))
+        inverse_dwt_extrapolate_from(
+            src.view_of(),
+            mut dst.slice_mut(0, TILE_PIXELS),
+            mut tmp_out.slice_mut(0, TILE_PIXELS),
+        )
+        assert buf.view_of().eq(dst.view_of())
+    }
+}
+
+test "TILE_UPGRADE truncated and corrupt streams roll back tile state atomically" {
+    let target = make_tile_target(3, 9401)
+    let coder = ProgressiveCoder { target, sent: zero_i16_vec(TILE_PIXELS), prev: ZERO_QUANT }
+    let first_stream = coder_first(mut coder, uniform_quant(6))
+    let (srl, raw) = coder_upgrade(mut coder, uniform_quant(0))
+    let quants: [codec_rfx.Quant; 1] = [uniform_quant(6)]
+    let first_progs: [ProgQuant; 1] = [ProgQuant { quality: 0, q: [uniform_quant(6); 3] }]
+    let upg_progs: [ProgQuant; 1] = [ProgQuant { quality: 0, q: [uniform_quant(0); 3] }]
+    let first_tile = build_first_tile([0, 0, 0], 0, 0, 0, 0, first_stream.view_of(), first_stream.view_of(), first_stream.view_of())
+    let first_msg = build_single_tile_msg(first_tile.view_of(), quants, first_progs, FLAG_DWT_REDUCE_EXTRAPOLATE)
+
+    let d = Decoder.new()
+    let ok = (try d.create_surface(0, 64, 64)).is_ok()
+    assert ok
+    let s = new_surface_buf(64, 64)
+    let okf = (try d.decompress_into(0, first_msg, mut s.pix.slice_mut(0, s.pix.len()), s.stride)).is_ok()
+    assert okf
+    let .Some(s_idx) = find_surface(d, 0) else { assert false; return }
+    // Stage component 2 near the positive limit with positive signs so the component-2 overflow
+    // test below fails only after components 0 and 1 have decoded successfully.
+    for i in 0..TILE_PIXELS {
+        d.surfaces[s_idx].surface.tiles[0].current[2 * TILE_PIXELS + i] = 32000
+        d.surfaces[s_idx].surface.tiles[0].sign[2 * TILE_PIXELS + i] = SIGN_POS
+    }
+    let snap = snap_tile(d.surfaces[s_idx].surface.tiles[0])
+
+    let errors_seen: u64 = 0
+    let payload_errors: u64 = 0
+    let rng = new_test_rng(9402)
+
+    // 1. Truncate each component's SRL/RAW payload to many prefix lengths.
+    for cut in 0..8u64 {
+        let srl_cut = if cut == 0 { 0 } else if cut >= srl.len() { srl.len() } else { (srl.len() * cut) / 8 }
+        let raw_cut = if cut == 0 { 0 } else if cut >= raw.len() { raw.len() } else { (raw.len() * cut) / 8 }
+        let mut_srl = zero_u8_vec(srl_cut)
+        let mut_raw = zero_u8_vec(raw_cut)
+        if srl_cut > 0 {
+            let _ = std.slice.copy_from(mut mut_srl.slice_mut(0, srl_cut), srl.view_of()[0..srl_cut])
+        }
+        if raw_cut > 0 {
+            let _ = std.slice.copy_from(mut mut_raw.slice_mut(0, raw_cut), raw.view_of()[0..raw_cut])
+        }
+        let t0 = build_upgrade_tile([0, 0, 0], 0, 0, 0, mut_srl.view_of(), mut_raw.view_of(), mut_srl.view_of(), mut_raw.view_of(), mut_srl.view_of(), mut_raw.view_of())
+        let m = build_single_tile_msg(t0.view_of(), quants, upg_progs, FLAG_DWT_REDUCE_EXTRAPOLATE)
+        let res: Result<(), Error> = try {
+            d.decompress_into(0, m, mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        if res.is_err() {
+            errors_seen += 1
+            payload_errors += 1
+            assert tile_matches_snap(d.surfaces[s_idx].surface.tiles[0], snap)
+        } else {
+            restore_tile(mut d.surfaces[s_idx].surface.tiles[0], snap)
+        }
+    }
+
+    // 2. Corrupt raw/srl bytes (deterministic flips and 0x00/0xFF fills).
+    for case in 0..96u64 {
+        let mut_srl = coder_copy_vec(srl.view_of())
+        let mut_raw = coder_copy_vec(raw.view_of())
+        let flips = 1 + rng_intn(mut rng, 6)
+        for _ in 0..flips {
+            let mode = rng_intn(mut rng, 4)
+            if rng_intn(mut rng, 2) == 0 {
+                if mut_srl.len() > 0 {
+                    let p = rng_intn(mut rng, mut_srl.len())
+                    if mode == 0 { mut_srl[p] ^= 1u8 << rng_intn(mut rng, 8).to_u8() }
+                    else if mode == 1 { mut_srl[p] = 0 }
+                    else if mode == 2 { mut_srl[p] = 0xFF }
+                    else { mut_srl[p] = rng_intn(mut rng, 256).to_u8() }
+                }
+            } else {
+                if mut_raw.len() > 0 {
+                    let p = rng_intn(mut rng, mut_raw.len())
+                    if mode == 0 { mut_raw[p] ^= 1u8 << rng_intn(mut rng, 8).to_u8() }
+                    else if mode == 1 { mut_raw[p] = 0 }
+                    else if mode == 2 { mut_raw[p] = 0xFF }
+                    else { mut_raw[p] = rng_intn(mut rng, 256).to_u8() }
+                }
+            }
+        }
+        let t0 = build_upgrade_tile([0, 0, 0], 0, 0, 0, mut_srl.view_of(), mut_raw.view_of(), mut_srl.view_of(), mut_raw.view_of(), mut_srl.view_of(), mut_raw.view_of())
+        let m = build_single_tile_msg(t0.view_of(), quants, upg_progs, FLAG_DWT_REDUCE_EXTRAPOLATE)
+        let res: Result<(), Error> = try {
+            d.decompress_into(0, m, mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        if res.is_err() {
+            errors_seen += 1
+            payload_errors += 1
+            assert tile_matches_snap(d.surfaces[s_idx].surface.tiles[0], snap)
+        } else {
+            restore_tile(mut d.surfaces[s_idx].surface.tiles[0], snap)
+        }
+    }
+    assert payload_errors > 0
+
+    // 3. Prefix truncations of the complete upgrade message itself.
+    let full_tile = build_upgrade_tile([0, 0, 0], 0, 0, 0, srl.view_of(), raw.view_of(), srl.view_of(), raw.view_of(), srl.view_of(), raw.view_of())
+    let full_msg = build_single_tile_msg(full_tile.view_of(), quants, upg_progs, FLAG_DWT_REDUCE_EXTRAPOLATE)
+    for n in 0..full_msg.len() {
+        if n < 96 || n % 23 == 0 || n + 1 == full_msg.len() {
+            let res: Result<(), Error> = try {
+                d.decompress_into(0, full_msg.view_of()[0..n], mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+                .Ok(())
+            } catch { e => .Err(e) }
+            if res.is_err() {
+                errors_seen += 1
+                if res is .Err(.TileDecode { .. }) {
+                    assert tile_matches_snap(d.surfaces[s_idx].surface.tiles[0], snap)
+                } else {
+                    restore_tile(mut d.surfaces[s_idx].surface.tiles[0], snap)
+                }
+            } else {
+                restore_tile(mut d.surfaces[s_idx].surface.tiles[0], snap)
+            }
+        }
+    }
+
+    // 4. Component 2 overflow after components 0 and 1 already decoded successfully.
+    let raw_zero = zero_u8_vec(16)
+    let raw_ones = std.bytes.Bytes.with_capacity(16)
+    for _ in 0..16u64 { raw_ones.push_byte(0xFF) }
+    let bad_tile = build_upgrade_tile([0, 0, 0], 0, 0, 0, raw_zero, raw_zero, raw_zero, raw_zero, raw_zero, raw_ones.view_of())
+    let bad_msg = build_single_tile_msg(bad_tile.view_of(), quants, upg_progs, FLAG_DWT_REDUCE_EXTRAPOLATE)
+    let bad_res: Result<(), Error> = try {
+        d.decompress_into(0, bad_msg, mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert bad_res.is_err()
+    errors_seen += 1
+    assert tile_matches_snap(d.surfaces[s_idx].surface.tiles[0], snap)
+    assert errors_seen > 0
+}

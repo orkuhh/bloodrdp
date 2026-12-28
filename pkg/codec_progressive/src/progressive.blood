@@ -145,6 +145,7 @@ pub struct Decoder {
     priv jobs: Vec<TileJob>
     priv updated: Vec<Rect>
     priv scratch: TileScratch
+    priv clip_fallback: bool
 }
 
 /// Creates a new `Decoder` with no surfaces and preallocated reusable scratch buffers.
@@ -158,6 +159,7 @@ pub fn Decoder.new() -> Decoder {
         jobs: [],
         updated: [],
         scratch: TileScratch.new(),
+        clip_fallback: false,
     }
 }
 
@@ -540,6 +542,42 @@ priv fn decode_region(
 
     let surf_w = d.surfaces[s_idx].surface.width.to_u32()
     let surf_h = d.surfaces[s_idx].surface.height.to_u32()
+    d.clip_fallback = false
+    if d.jobs.len() == 0 {
+        // No blits will occur; avoid any clip-union work on adversarial rect-only regions.
+        d.scratch.clip.out.clear()
+    } else {
+        let min_x: u32 = surf_w
+        let min_y: u32 = surf_h
+        let max_x: u32 = 0
+        let max_y: u32 = 0
+        for ji in 0..d.jobs.len() {
+            let ti = d.jobs[ji].tile_idx.to_u64()
+            let tx = d.surfaces[s_idx].surface.tiles[ti].x
+            let ty = d.surfaces[s_idx].surface.tiles[ti].y
+            if tx < min_x {
+                min_x = tx
+            }
+            if ty < min_y {
+                min_y = ty
+            }
+            let tx1 = min_u32(tx + TILE_SIZE.to_u32(), surf_w)
+            let ty1 = min_u32(ty + TILE_SIZE.to_u32(), surf_h)
+            if tx1 > max_x {
+                max_x = tx1
+            }
+            if ty1 > max_y {
+                max_y = ty1
+            }
+        }
+        let jobs_bbox = Box2D { x0: min_x, y0: min_y, x1: max_x, y1: max_y }
+        d.clip_fallback = build_clip_union(
+            mut d.scratch.clip,
+            mut d.reg.rects,
+            jobs_bbox,
+            d.jobs.len(),
+        )
+    }
     let tile_err: Option<Error> = .None
 
     for ji in 0..d.jobs.len() {
@@ -591,18 +629,32 @@ priv fn decode_region(
             })
         }
         if job_ok {
-            blit_and_record(
-                surf_w,
-                surf_h,
-                tx,
-                ty,
-                d.scratch.rgba.view_of(),
-                d.reg.rects.view_of(),
-                mut d.scratch.clip,
-                mut dst,
-                stride,
-                mut d.updated,
-            )
+            if d.clip_fallback {
+                blit_and_record_fallback(
+                    surf_w,
+                    surf_h,
+                    tx,
+                    ty,
+                    d.scratch.rgba.view_of(),
+                    d.reg.rects.view_of(),
+                    mut d.scratch.clip,
+                    mut dst,
+                    stride,
+                    mut d.updated,
+                )
+            } else {
+                blit_and_record(
+                    surf_w,
+                    surf_h,
+                    tx,
+                    ty,
+                    d.scratch.rgba.view_of(),
+                    d.scratch.clip.out.view_of(),
+                    mut dst,
+                    stride,
+                    mut d.updated,
+                )
+            }
         }
     }
 
@@ -640,7 +692,281 @@ priv fn blit_box(
     updated.push(Rect { x: r.x0, y: r.y0, width: w, height: h })
 }
 
+/// Blits `c = tile ∩ surface` clipped against the precomputed disjoint region union `union_rects`.
+/// `union_rects` must be sorted with non-decreasing `y0` and `y1`, as emitted by `build_clip_union`.
 priv fn blit_and_record(
+    surf_w: u32,
+    surf_h: u32,
+    tx: u32,
+    ty: u32,
+    rgba: [u8],
+    union_rects: [Box2D],
+    mut dst: [u8],
+    stride: u64,
+    mut updated: Vec<Rect>,
+) {
+    let c = Box2D {
+        x0: tx,
+        y0: ty,
+        x1: min_u32(tx + TILE_SIZE.to_u32(), surf_w),
+        y1: min_u32(ty + TILE_SIZE.to_u32(), surf_h),
+    }
+    if c.x0 >= c.x1 || c.y0 >= c.y1 {
+        return
+    }
+    let n = union_rects.len()
+    if n == 0 {
+        return
+    }
+    if n == 1 {
+        let r = union_rects[0]
+        let x0 = max_u32(c.x0, r.x0)
+        let y0 = max_u32(c.y0, r.y0)
+        let x1 = min_u32(c.x1, r.x1)
+        let y1 = min_u32(c.y1, r.y1)
+        if x0 < x1 && y0 < y1 {
+            blit_box(tx, ty, Box2D { x0, y0, x1, y1 }, rgba, mut dst, stride, mut updated)
+        }
+        return
+    }
+    // The union boxes are disjoint and y-slab ordered, so both y0 and y1 are monotonic.
+    // Binary-search the first box whose bottom extends past the tile, then the first box
+    // starting at/after the tile's bottom; only the boxes between them can intersect the tile.
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if union_rects[mid].y1 <= c.y0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let start = lo
+    let lo2: u64 = start
+    let hi2: u64 = n
+    while lo2 < hi2 {
+        let mid = lo2 + ((hi2 - lo2) >> 1)
+        if union_rects[mid].y0 < c.y1 {
+            lo2 = mid + 1
+        } else {
+            hi2 = mid
+        }
+    }
+    let end = lo2
+    let i = start
+    while i < end {
+        let r = union_rects[i]
+        let x0 = max_u32(c.x0, r.x0)
+        let y0 = max_u32(c.y0, r.y0)
+        let x1 = min_u32(c.x1, r.x1)
+        let y1 = min_u32(c.y1, r.y1)
+        if x0 < x1 && y0 < y1 {
+            blit_box(tx, ty, Box2D { x0, y0, x1, y1 }, rgba, mut dst, stride, mut updated)
+        }
+        i += 1
+    }
+}
+
+@inline
+priv fn box_yx_lt(a: Box2D, b: Box2D) -> bool {
+    if a.y0 != b.y0 {
+        return a.y0 < b.y0
+    }
+    if a.y1 != b.y1 {
+        return a.y1 < b.y1
+    }
+    if a.x0 != b.x0 {
+        return a.x0 < b.x0
+    }
+    a.x1 < b.x1
+}
+
+@inline
+priv fn box_x_lt(a: Box2D, b: Box2D) -> bool {
+    if a.x0 != b.x0 {
+        return a.x0 < b.x0
+    }
+    a.x1 < b.x1
+}
+
+@inline
+priv fn sift_boxes_yx(mut a: [Box2D], root_in: u64, len: u64) {
+    let root = root_in
+    while true {
+        let child = root * 2 + 1
+        if child >= len {
+            return
+        }
+        let largest = child
+        if child + 1 < len && box_yx_lt(a[child], a[child + 1]) {
+            largest = child + 1
+        }
+        if box_yx_lt(a[root], a[largest]) {
+            let tmp = a[root]
+            a[root] = a[largest]
+            a[largest] = tmp
+            root = largest
+        } else {
+            return
+        }
+    }
+}
+
+/// In-place zero-allocation sort by `(y0, y1, x0, x1)` (insertion sort <=16, heapsort above).
+priv fn sort_boxes_yx(mut boxes: [Box2D]) {
+    let n = boxes.len()
+    if n <= 1 {
+        return
+    }
+    if n <= 16 {
+        let i: u64 = 1
+        while i < n {
+            let v = boxes[i]
+            let j = i
+            while j > 0 && box_yx_lt(v, boxes[j - 1]) {
+                boxes[j] = boxes[j - 1]
+                j -= 1
+            }
+            boxes[j] = v
+            i += 1
+        }
+        return
+    }
+    let s = n / 2
+    while s > 0 {
+        s -= 1
+        sift_boxes_yx(mut boxes, s, n)
+    }
+    let e = n
+    while e > 1 {
+        e -= 1
+        let tmp = boxes[0]
+        boxes[0] = boxes[e]
+        boxes[e] = tmp
+        sift_boxes_yx(mut boxes, 0, e)
+    }
+}
+
+@inline
+priv fn sift_u32(mut a: [u32], root_in: u64, len: u64) {
+    let root = root_in
+    while true {
+        let child = root * 2 + 1
+        if child >= len {
+            return
+        }
+        let largest = child
+        if child + 1 < len && a[child] < a[child + 1] {
+            largest = child + 1
+        }
+        if a[root] < a[largest] {
+            let tmp = a[root]
+            a[root] = a[largest]
+            a[largest] = tmp
+            root = largest
+        } else {
+            return
+        }
+    }
+}
+
+/// In-place zero-allocation ascending `u32` sort (insertion sort <=16, heapsort above).
+priv fn sort_u32(mut vals: [u32]) {
+    let n = vals.len()
+    if n <= 1 {
+        return
+    }
+    if n <= 16 {
+        let i: u64 = 1
+        while i < n {
+            let v = vals[i]
+            let j = i
+            while j > 0 && v < vals[j - 1] {
+                vals[j] = vals[j - 1]
+                j -= 1
+            }
+            vals[j] = v
+            i += 1
+        }
+        return
+    }
+    let s = n / 2
+    while s > 0 {
+        s -= 1
+        sift_u32(mut vals, s, n)
+    }
+    let e = n
+    while e > 1 {
+        e -= 1
+        let tmp = vals[0]
+        vals[0] = vals[e]
+        vals[e] = tmp
+        sift_u32(mut vals, 0, e)
+    }
+}
+
+@inline
+priv fn sift_boxes_x(mut a: [Box2D], root_in: u64, len: u64) {
+    let root = root_in
+    while true {
+        let child = root * 2 + 1
+        if child >= len {
+            return
+        }
+        let largest = child
+        if child + 1 < len && box_x_lt(a[child], a[child + 1]) {
+            largest = child + 1
+        }
+        if box_x_lt(a[root], a[largest]) {
+            let tmp = a[root]
+            a[root] = a[largest]
+            a[largest] = tmp
+            root = largest
+        } else {
+            return
+        }
+    }
+}
+
+/// In-place zero-allocation sort by `(x0, x1)` (insertion sort <=16, heapsort above).
+priv fn sort_boxes_x(mut spans: [Box2D]) {
+    let n = spans.len()
+    if n <= 1 {
+        return
+    }
+    if n <= 16 {
+        let i: u64 = 1
+        while i < n {
+            let v = spans[i]
+            let j = i
+            while j > 0 && box_x_lt(v, spans[j - 1]) {
+                spans[j] = spans[j - 1]
+                j -= 1
+            }
+            spans[j] = v
+            i += 1
+        }
+        return
+    }
+    let s = n / 2
+    while s > 0 {
+        s -= 1
+        sift_boxes_x(mut spans, s, n)
+    }
+    let e = n
+    while e > 1 {
+        e -= 1
+        let tmp = spans[0]
+        spans[0] = spans[e]
+        spans[e] = tmp
+        sift_boxes_x(mut spans, 0, e)
+    }
+}
+
+/// Fallback blit path used when the precomputed union exceeds the slab work budget: clips the
+/// already `jobs_bbox`-clipped rects to each tile using the baseline sweep-line union.
+priv fn blit_and_record_fallback(
     surf_w: u32,
     surf_h: u32,
     tx: u32,
@@ -705,7 +1031,7 @@ priv fn clip_union(mut cs: ClipScratch, c: Box2D, rects: [Box2D]) {
         cs.ys.push(cs.isect[i].y0)
         cs.ys.push(cs.isect[i].y1)
     }
-    cs.ys.sort()
+    sort_u32(mut cs.ys.slice_mut(0, cs.ys.len()))
     // Deduplicate sorted y coordinates in place.
     let w_idx: u64 = 1
     for r_idx in 1..cs.ys.len() {
@@ -729,15 +1055,7 @@ priv fn clip_union(mut cs: ClipScratch, c: Box2D, rects: [Box2D]) {
         if cs.spans.len() == 0 {
             continue
         }
-        cs.spans.sort_by { a, b =>
-            if a.x0 < b.x0 {
-                .Less
-            } else if a.x0 > b.x0 {
-                .Greater
-            } else {
-                .Equal
-            }
-        }
+        sort_boxes_x(mut cs.spans.slice_mut(0, cs.spans.len()))
         let i: u64 = 0
         while i < cs.spans.len() {
             let x0 = cs.spans[i].x0
@@ -752,4 +1070,149 @@ priv fn clip_union(mut cs: ClipScratch, c: Box2D, rects: [Box2D]) {
             cs.out.push(Box2D { x0, y0: ya, x1, y1: yb })
         }
     }
+}
+
+/// Memory-safety cap for precomputed union output boxes before switching to per-tile fallback.
+priv const MAX_CLIP_UNION_BOXES: u64 = 65_536
+
+/// Switches `build_clip_union` to the per-tile fallback with the deduplicated clipped rects.
+priv fn clip_union_to_fallback(mut cs: ClipScratch, mut rects: Vec<Box2D>, n: u64) -> bool {
+    rects.clear()
+    for i in 0..n {
+        rects.push(cs.isect[i])
+    }
+    cs.out.clear()
+    cs.isect.clear()
+    true
+}
+
+/// Precomputes the disjoint normalized union of `rects` (clipped to `jobs_bbox` and the region
+/// tile bounds) into `cs.out` once per region. Output boxes are disjoint and emitted in ascending
+/// y-slab order (both `y0` and `y1` non-decreasing). Returns `true` when the per-tile fallback is
+/// cheaper or the union box cap is exceeded; in that case `rects` is replaced with the
+/// deduplicated, jobs_bbox-clipped rects and the caller must use `blit_and_record_fallback`.
+priv fn build_clip_union(
+    mut cs: ClipScratch,
+    mut rects: Vec<Box2D>,
+    jobs_bbox: Box2D,
+    job_count: u64,
+) -> bool {
+    cs.isect.clear()
+    cs.out.clear()
+    if job_count == 0 || jobs_bbox.x0 >= jobs_bbox.x1 || jobs_bbox.y0 >= jobs_bbox.y1 {
+        return false
+    }
+    for i in 0..rects.len() {
+        let r = rects[i]
+        let x0 = max_u32(jobs_bbox.x0, r.x0)
+        let y0 = max_u32(jobs_bbox.y0, r.y0)
+        let x1 = min_u32(jobs_bbox.x1, r.x1)
+        let y1 = min_u32(jobs_bbox.y1, r.y1)
+        if x0 < x1 && y0 < y1 {
+            if x0 == jobs_bbox.x0 && y0 == jobs_bbox.y0 && x1 == jobs_bbox.x1 && y1 == jobs_bbox.y1 {
+                // Any single clipped rect covering the whole tile bbox collapses the union immediately.
+                cs.out.push(jobs_bbox)
+                return false
+            }
+            cs.isect.push(Box2D { x0, y0, x1, y1 })
+        }
+    }
+    if cs.isect.len() > 1 {
+        // Sort in place on reused scratch and merge same-(y0, y1) overlapping/touching x spans.
+        sort_boxes_yx(mut cs.isect.slice_mut(0, cs.isect.len()))
+        let w_idx: u64 = 0
+        for r_idx in 0..cs.isect.len() {
+            let r = cs.isect[r_idx]
+            if w_idx > 0 {
+                let prev = cs.isect[w_idx - 1]
+                if prev.y0 == r.y0 && prev.y1 == r.y1 && r.x0 <= prev.x1 {
+                    if r.x1 > prev.x1 {
+                        cs.isect[w_idx - 1] = Box2D { x0: prev.x0, y0: prev.y0, x1: r.x1, y1: prev.y1 }
+                    }
+                    continue
+                }
+            }
+            cs.isect[w_idx] = r
+            w_idx += 1
+        }
+        cs.isect.truncate(w_idx)
+    }
+    let n = cs.isect.len()
+    if n == 0 {
+        return false
+    }
+    if n == 1 {
+        let only = cs.isect[0]
+        if only.x0 == jobs_bbox.x0 && only.y0 == jobs_bbox.y0 && only.x1 == jobs_bbox.x1 && only.y1 == jobs_bbox.y1 {
+            cs.out.push(jobs_bbox)
+        } else {
+            cs.out.push(only)
+        }
+        return false
+    }
+
+    cs.ys.clear()
+    for i in 0..n {
+        cs.ys.push(cs.isect[i].y0)
+        cs.ys.push(cs.isect[i].y1)
+    }
+    sort_u32(mut cs.ys.slice_mut(0, cs.ys.len()))
+    // Deduplicate sorted y coordinates in place.
+    let w_idx: u64 = 1
+    for r_idx in 1..cs.ys.len() {
+        if cs.ys[r_idx] != cs.ys[w_idx - 1] {
+            cs.ys[w_idx] = cs.ys[r_idx]
+            w_idx += 1
+        }
+    }
+    cs.ys.truncate(w_idx)
+
+    // Per-tile fallback scans at most O(job_count * n) rects; global union is allowed to run
+    // only when its unique-y slab count stays within the job count and its tracked work stays
+    // within the same O(job_count * n) scan floor.
+    let u = cs.ys.len()
+    if u > job_count {
+        return clip_union_to_fallback(mut cs, mut rects, n)
+    }
+    // Sorting the merged rects by x makes every y-slab's active span subsequence already
+    // sorted by (x0, x1), eliminating per-slab span sorts entirely.
+    sort_boxes_x(mut cs.isect.slice_mut(0, cs.isect.len()))
+
+    let budget = job_count * n
+    let work: u64 = 0
+    for k in 0..(u - 1) {
+        let ya = cs.ys[k]
+        let yb = cs.ys[k + 1]
+        cs.spans.clear()
+        for i in 0..n {
+            let r = cs.isect[i]
+            if r.y0 <= ya && r.y1 >= yb {
+                cs.spans.push(r)
+            }
+        }
+        work += n
+        if work > budget || cs.out.len() >= MAX_CLIP_UNION_BOXES {
+            return clip_union_to_fallback(mut cs, mut rects, n)
+        }
+        if cs.spans.len() == 0 {
+            continue
+        }
+        let i: u64 = 0
+        while i < cs.spans.len() {
+            let x0 = cs.spans[i].x0
+            let x1 = cs.spans[i].x1
+            i += 1
+            while i < cs.spans.len() && cs.spans[i].x0 <= x1 {
+                if cs.spans[i].x1 > x1 {
+                    x1 = cs.spans[i].x1
+                }
+                i += 1
+            }
+            if cs.out.len() >= MAX_CLIP_UNION_BOXES {
+                return clip_union_to_fallback(mut cs, mut rects, n)
+            }
+            cs.out.push(Box2D { x0, y0: ya, x1, y1: yb })
+        }
+    }
+    false
 }

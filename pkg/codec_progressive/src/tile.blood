@@ -144,6 +144,7 @@ priv fn new_region() -> Region {
 }
 
 /// Reusable rectangle-union clipping scratch buffers.
+/// `out` holds the precomputed disjoint region union shared by every tile in the region.
 priv struct ClipScratch {
     priv isect: Vec<Box2D>
     priv out: Vec<Box2D>
@@ -458,14 +459,10 @@ priv fn decode_upgrade(
             data[s_start..s_end],
             data[r_start..r_end],
         )?
-        copy_i16_simd(
-            mut sc.buf.slice_mut(comp_off, comp_end),
+        inverse_dwt_extrapolate_from(
             sc.current.view_of()[comp_off..comp_end],
-        )
-        inverse_dwt(
             mut sc.buf.slice_mut(comp_off, comp_end),
             mut sc.tmp.slice_mut(0, TILE_PIXELS),
-            extrapolate,
         )
     }
 
@@ -657,6 +654,14 @@ priv fn upgrade_component(
     }
 }
 
+/// Returns a spaced bitmask (`0x01` at each byte lane) marking non-zero sign bytes (values 0, 1, 2).
+@inline(always)
+@overflow(wrap)
+priv fn sign_nonzero_mask_spaced(w: u64) -> u64 {
+    (w | (w >> 1)) & 0x0101010101010101
+}
+
+@overflow(wrap)
 priv fn upgrade_band_ll(
     mut cur: [i16],
     shift: u64,
@@ -666,6 +671,9 @@ priv fn upgrade_band_ll(
     ravail_in: u64,
     rbi_in: u64,
 ) fails { TileCause } {
+    if num_bits == 0 || num_bits > 15 || shift > 15 {
+        fail .Upgrade
+    }
     let n = cur.len()
     let rbuf = rbuf_in
     let ravail = ravail_in
@@ -676,24 +684,32 @@ priv fn upgrade_band_ll(
     let sh32 = shift.to_i32()
     let take_shift = 64 - num_bits
 
-    for i in 0..n {
+    let i: u64 = 0
+    while i < n {
         if ravail < num_bits {
             let (nb, na, nbi) = refill_bits(raw_data, raw_has8, raw_lim, rbi, rbuf, ravail)
             rbuf = nb
             ravail = na
             rbi = nbi
         }
-        let in_val = (rbuf >> take_shift).to_i32()
-        rbuf <<= num_bits
-        ravail -= num_bits
-        let v = cur[i].to_i32() + (in_val << sh32)
-        if v < -32768 || v > 32767 {
-            fail .CoefficientOverflow
+        // Decode every value already covered by the current 64-bit buffer before refilling again.
+        let fit = ravail / num_bits
+        let end = if i + fit < n { i + fit } else { n }
+        while i < end {
+            let in_val = (rbuf >> take_shift).to_i32()
+            rbuf <<= num_bits
+            ravail -= num_bits
+            let v = cur[i].to_i32() + (in_val << sh32)
+            if v < -32768 || v > 32767 {
+                fail .CoefficientOverflow
+            }
+            cur[i] = v.to_i16()
+            i += 1
         }
-        cur[i] = v.to_i16()
     }
 }
 
+@overflow(wrap)
 priv fn upgrade_band_nonll(
     mut cur: [i16],
     mut sign: [u8],
@@ -711,6 +727,9 @@ priv fn upgrade_band_nonll(
     ravail_in: u64,
     rbi_in: u64,
 ) -> (u64, u64, u64, u32, u64, bool, u64, u64, u64) fails { TileCause } {
+    if num_bits == 0 || num_bits > 15 || shift > 15 {
+        fail .Upgrade
+    }
     let n = cur.len()
     if sign.len() < n {
         fail .Upgrade
@@ -735,33 +754,203 @@ priv fn upgrade_band_nonll(
     let sh32 = shift.to_i32()
     let raw_take_shift = 64 - num_bits
     let limit: u32 = if num_bits >= 32 { 0xFFFFFFFF } else { (1u32 << num_bits.to_u32()) - 1 }
+    let rem_mag = (limit - 1).to_u64()
     let i: u64 = 0
 
-    while i < n {
-        while nz >= 8 && i + 8 <= n {
-            let w = std.bytes.load_u64_le(sign, i)
-            if w == 0 {
-                nz -= 8
-                i += 8
-                continue
+    // Phase 1: RAW coefficients (initial sign != SIGN_ZERO) in ascending index order.
+    // Sign bytes are scanned via a spaced SWAR mask (values are only 0, 1, 2), avoiding a
+    // per-coefficient sign-kind branch and batch-refilling the raw accumulator.
+    if n >= 8 {
+        let last = n - 8
+        while i <= last {
+            let base = i
+            let w = std.bytes.load_u64_le(sign, base)
+            let nm = sign_nonzero_mask_spaced(w)
+            if nm != 0 {
+                if nm == 0x0101010101010101 {
+                    let j: u64 = 0
+                    while j < 8 {
+                        if ravail < num_bits {
+                            let (nb, na, nbi) = refill_bits(raw_data, raw_has8, raw_lim, rbi, rbuf, ravail)
+                            rbuf = nb
+                            ravail = na
+                            rbi = nbi
+                        }
+                        let fit = ravail / num_bits
+                        let stop = if j + fit < 8 { j + fit } else { 8 }
+                        while j < stop {
+                            let in_val = (rbuf >> raw_take_shift).to_i32()
+                            rbuf <<= num_bits
+                            ravail -= num_bits
+                            let s = ((w >> (j * 8)) & 0xFF).to_u8()
+                            let iv = if s == SIGN_NEG { -in_val } else { in_val }
+                            let v = cur[base + j].to_i32() + (iv << sh32)
+                            if v < -32768 || v > 32767 {
+                                fail .CoefficientOverflow
+                            }
+                            cur[base + j] = v.to_i16()
+                            j += 1
+                        }
+                    }
+                } else {
+                    let mm = nm
+                    while mm != 0 {
+                        let k = mm.trailing_zeros() >> 3
+                        mm &= mm - 1
+                        if ravail < num_bits {
+                            let (nb, na, nbi) = refill_bits(raw_data, raw_has8, raw_lim, rbi, rbuf, ravail)
+                            rbuf = nb
+                            ravail = na
+                            rbi = nbi
+                        }
+                        let in_val = (rbuf >> raw_take_shift).to_i32()
+                        rbuf <<= num_bits
+                        ravail -= num_bits
+                        let kk = k & 7
+                        let s = ((w >> (kk * 8)) & 0xFF).to_u8()
+                        let iv = if s == SIGN_NEG { -in_val } else { in_val }
+                        let v = cur[base + kk].to_i32() + (iv << sh32)
+                        if v < -32768 || v > 32767 {
+                            fail .CoefficientOverflow
+                        }
+                        cur[base + kk] = v.to_i16()
+                    }
+                }
             }
-            let zbytes = w.trailing_zeros() >> 3
-            nz -= zbytes
-            i += zbytes
-            break
+            i = base + 8
         }
-        if i >= n {
-            break
-        }
+    }
+    // RAW tail (fewer than 8 coefficients remaining in this band).
+    while i < n {
         let s = sign[i]
-        let input: i32 = 0
-        if s == SIGN_ZERO {
+        if s != SIGN_ZERO {
+            if ravail < num_bits {
+                let (nb, na, nbi) = refill_bits(raw_data, raw_has8, raw_lim, rbi, rbuf, ravail)
+                rbuf = nb
+                ravail = na
+                rbi = nbi
+            }
+            let in_val = (rbuf >> raw_take_shift).to_i32()
+            rbuf <<= num_bits
+            ravail -= num_bits
+            let iv = if s == SIGN_NEG { -in_val } else { in_val }
+            let v = cur[i].to_i32() + (iv << sh32)
+            if v < -32768 || v > 32767 {
+                fail .CoefficientOverflow
+            }
+            cur[i] = v.to_i16()
+        }
+        i += 1
+    }
+
+    // Phase 2: SRL coefficients (initial sign == SIGN_ZERO) in ascending index order.
+    // RAW positions are skipped by mask, and zero-run skips cover all zero-sign positions in a word.
+    i = 0
+    if n >= 8 {
+        let last = n - 8
+        while i <= last {
+            let base = i
+            let w = std.bytes.load_u64_le(sign, base)
+            let zm = 0x0101010101010101 ^ sign_nonzero_mask_spaced(w)
+            if zm != 0 {
+                if zm == 0x0101010101010101 && nz >= 8 {
+                    nz -= 8
+                    i = base + 8
+                    continue
+                }
+                let mm = zm
+                while mm != 0 {
+                    let k = mm.trailing_zeros() >> 3
+                    mm &= mm - 1
+                    if nz > 0 {
+                        nz -= 1
+                        continue
+                    }
+                    if savail < 44 {
+                        let (nb, na, nbi) = refill_bits(srl_data, srl_has8, srl_lim, sbi, sbuf, savail)
+                        sbuf = nb
+                        savail = na
+                        sbi = nbi
+                    }
+                    if !mode {
+                        let bit = sbuf >> 63
+                        sbuf <<= 1
+                        savail -= 1
+                        let kbits = (kp >> 3).to_u64()
+                        if bit == 0 {
+                            nz = (1u64 << kbits) - 1
+                            kp += 4
+                            if kp > 80 {
+                                kp = 80
+                            }
+                            continue
+                        }
+                        mode = true
+                        if kbits > 0 {
+                            nz = sbuf >> (64 - kbits)
+                            sbuf <<= kbits
+                            savail -= kbits
+                        }
+                        if nz > 0 {
+                            nz -= 1
+                            continue
+                        }
+                    }
+                    mode = false
+                    kp = if kp < 6 { 0 } else { kp - 6 }
+
+                    let sign_bit = sbuf >> 63
+                    sbuf <<= 1
+                    savail -= 1
+                    let sv: i16 = 0
+                    if num_bits == 1 {
+                        sv = if sign_bit != 0 { -1 } else { 1 }
+                    } else {
+                        let rem_i64 = (srl_len.to_i64() - sbi.to_i64()) * 8 + savail.to_i64()
+                        let z = sbuf.leading_zeros()
+                        if rem_i64 > 0 && z < savail && z < rem_mag && z < rem_i64.to_u64() {
+                            let adv = z + 1
+                            if adv >= 64 {
+                                sbuf = 0
+                            } else {
+                                sbuf <<= adv
+                            }
+                            savail -= adv
+                            let mag = 1u32 + z.to_u32()
+                            if mag > 32767 {
+                                mag = 32767
+                            }
+                            sv = if sign_bit != 0 { -mag.to_i16() } else { mag.to_i16() }
+                        } else {
+                            let (nsv, nsb, nsa, nsbi) =
+                                srl_decode_nonzero_slow(srl_data, sign_bit, num_bits, 1, sbuf, savail, sbi)
+                            sv = nsv
+                            sbuf = nsb
+                            savail = nsa
+                            sbi = nsbi
+                        }
+                    }
+                    let kk = k & 7
+                    sign[base + kk] = if sv > 0 { SIGN_POS } else { SIGN_NEG }
+                    let v = cur[base + kk].to_i32() + (sv.to_i32() << sh32)
+                    if v < -32768 || v > 32767 {
+                        fail .CoefficientOverflow
+                    }
+                    cur[base + kk] = v.to_i16()
+                }
+            }
+            i = base + 8
+        }
+    }
+    // SRL tail (fewer than 8 coefficients remaining in this band).
+    while i < n {
+        if sign[i] == SIGN_ZERO {
             if nz > 0 {
                 nz -= 1
                 i += 1
                 continue
             }
-            if savail < 12 {
+            if savail < 44 {
                 let (nb, na, nbi) = refill_bits(srl_data, srl_has8, srl_lim, sbi, sbuf, savail)
                 sbuf = nb
                 savail = na
@@ -771,9 +960,9 @@ priv fn upgrade_band_nonll(
                 let bit = sbuf >> 63
                 sbuf <<= 1
                 savail -= 1
-                let k = (kp >> 3).to_u64()
+                let kbits = (kp >> 3).to_u64()
                 if bit == 0 {
-                    nz = (1u64 << k) - 1
+                    nz = (1u64 << kbits) - 1
                     kp += 4
                     if kp > 80 {
                         kp = 80
@@ -782,10 +971,10 @@ priv fn upgrade_band_nonll(
                     continue
                 }
                 mode = true
-                if k > 0 {
-                    nz = sbuf >> (64 - k)
-                    sbuf <<= k
-                    savail -= k
+                if kbits > 0 {
+                    nz = sbuf >> (64 - kbits)
+                    sbuf <<= kbits
+                    savail -= kbits
                 }
                 if nz > 0 {
                     nz -= 1
@@ -795,7 +984,6 @@ priv fn upgrade_band_nonll(
             }
             mode = false
             kp = if kp < 6 { 0 } else { kp - 6 }
-
             let sign_bit = sbuf >> 63
             sbuf <<= 1
             savail -= 1
@@ -803,15 +991,8 @@ priv fn upgrade_band_nonll(
             if num_bits == 1 {
                 sv = if sign_bit != 0 { -1 } else { 1 }
             } else {
-                if savail < 32 {
-                    let (nb, na, nbi) = refill_bits(srl_data, srl_has8, srl_lim, sbi, sbuf, savail)
-                    sbuf = nb
-                    savail = na
-                    sbi = nbi
-                }
                 let rem_i64 = (srl_len.to_i64() - sbi.to_i64()) * 8 + savail.to_i64()
                 let z = sbuf.leading_zeros()
-                let rem_mag = (limit - 1).to_u64()
                 if rem_i64 > 0 && z < savail && z < rem_mag && z < rem_i64.to_u64() {
                     let adv = z + 1
                     if adv >= 64 {
@@ -835,31 +1016,12 @@ priv fn upgrade_band_nonll(
                 }
             }
             sign[i] = if sv > 0 { SIGN_POS } else { SIGN_NEG }
-            input = sv.to_i32()
-        } else {
-            if ravail < num_bits {
-                if raw_has8 && rbi <= raw_lim && ravail < 64 {
-                    let (nb, na, nbi) = fast_refill_u64(raw_data, rbi, rbuf, ravail)
-                    rbuf = nb
-                    ravail = na
-                    rbi = nbi
-                } else {
-                    let (nb, na, nbi) = refill_bit_reader_tail(raw_data, rbi, rbuf, ravail)
-                    rbuf = nb
-                    ravail = na
-                    rbi = nbi
-                }
+            let v = cur[i].to_i32() + (sv.to_i32() << sh32)
+            if v < -32768 || v > 32767 {
+                fail .CoefficientOverflow
             }
-            let in_val = (rbuf >> raw_take_shift).to_i32()
-            rbuf <<= num_bits
-            ravail -= num_bits
-            input = if s == SIGN_NEG { -in_val } else { in_val }
+            cur[i] = v.to_i16()
         }
-        let v = cur[i].to_i32() + (input << sh32)
-        if v < -32768 || v > 32767 {
-            fail .CoefficientOverflow
-        }
-        cur[i] = v.to_i16()
         i += 1
     }
     (sbuf, savail, sbi, kp, nz, mode, rbuf, ravail, rbi)

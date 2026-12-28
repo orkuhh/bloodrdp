@@ -68,6 +68,32 @@ pub fn inverse_dwt_extrapolate(mut buf: [i16], mut tmp: [i16])
     idwt_vertical_extrapolate(tmp[0..2112], tmp[2112..4096], mut buf[0..4096], 33, 31, 64)
 }
 
+/// Out-of-place variant of `inverse_dwt_extrapolate`: transforms coefficients from `src` into
+/// pixels in `dst` (which may hold unrelated stale data), leaving `src` untouched. Used by
+/// `TILE_UPGRADE` to avoid copying the refined coefficients into a separate DWT buffer.
+pub fn inverse_dwt_extrapolate_from(
+    src: [i16],
+    mut dst: [i16],
+    mut tmp: [i16],
+)
+    requires src.len() >= TILE_PIXELS && dst.len() >= TILE_PIXELS && tmp.len() >= TILE_PIXELS
+{
+    // Level 3: stage the 289 low-pass results in dst[3807..4096] while reading src.
+    idwt_horiz_ex_8(src[4015..4096], src[3807..3879], mut tmp[0..153], 9)
+    idwt_horiz_ex_8(src[3879..3951], src[3951..4015], mut tmp[153..289], 8)
+    idwt_vertical_extrapolate(tmp[0..153], tmp[153..289], mut dst[3807..4096], 9, 8, 17)
+
+    // Level 2: read the staged level-3 results from dst and level-2 coefficients from src.
+    idwt_horiz_ex_16(dst[3807..4096], src[3007..3279], mut tmp[0..561], 17)
+    idwt_horiz_ex_16(src[3279..3551], src[3551..3807], mut tmp[561..1089], 16)
+    idwt_vertical_extrapolate(tmp[0..561], tmp[561..1089], mut dst[3007..4096], 17, 16, 33)
+
+    // Level 1: read the staged level-2 results from dst and level-1 coefficients from src.
+    idwt_horiz_ex_31(dst[3007..4096], src[0..1023], mut tmp[0..2112], 33)
+    idwt_horiz_ex_31(src[1023..2046], src[2046..3007], mut tmp[2112..4096], 31)
+    idwt_vertical_extrapolate(tmp[0..2112], tmp[2112..4096], mut dst[0..4096], 33, 31, 64)
+}
+
 /// Performs the row-major vertical reduce-extrapolate IDWT pass matching C truncation and clamping.
 pub fn idwt_vertical_extrapolate(
     l: [i16],
