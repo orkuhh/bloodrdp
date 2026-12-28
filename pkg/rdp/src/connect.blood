@@ -123,12 +123,11 @@ pub fn Client.connection_initiation(mut c: Client)
         fail Error.NegotiationFailed { code, msg }
     }
 
-    c.server_negotiation_flags = resp.flags
     let selected = resp.selected_protocol()
     validate_selected_protocol(requested, selected)?
     if c.config.use_nla && !selected.is_hybrid() {
         fail Error.ProtocolDowngrade {
-            msg: "protocol downgrade rejected: NLA requested but server selected 0x${format_hex_u32(selected.bits)}",
+            msg: "protocol downgrade rejected: NLA requested but server selected ${format_hex_u32(selected.bits)}",
         }
     }
     c.selected_protocol = selected
@@ -155,7 +154,12 @@ pub fn Client.connection_initiation(mut c: Client)
 }
 
 priv fn build_tls_config(mut c: Client, version_policy: tls_rdp.VersionPolicy, prefer_tls13: bool) -> tls_rdp.Config {
-    let mode = std.mem.replace(mut c.config.verify_mode, .SystemCa)
+    let mode: tls_rdp.VerifyMode = match c.config.verify_mode {
+        .SystemCa => .SystemCa
+        .CustomVerifier => .CustomVerifier
+        .InsecureSkipVerify => .InsecureSkipVerify
+        .CustomRoots(_) => std.mem.replace(mut c.config.verify_mode, .SystemCa)
+    }
     tls_rdp.Config.new()
         .with_dial_host(c.dial_host)
         .with_server_name(c.config.tls_server_name)
@@ -164,14 +168,13 @@ priv fn build_tls_config(mut c: Client, version_policy: tls_rdp.VersionPolicy, p
         .with_prefer_tls13(prefer_tls13)
 }
 
-/// Upgrades the connection to TLS 1.2 or TLS 1.3 for standard RDP TLS security.
-pub fn Client.start_tls(mut c: Client)
+priv fn Client.start_tls_mode(mut c: Client, version_policy: tls_rdp.VersionPolicy, prefer_tls13: bool)
     needs { wire.Transport, wire.CertVerifier, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
     fails { Error } {
     if c.closed {
         fail Error.Closed
     }
-    let tls_cfg = build_tls_config(mut c, .Tls12Or13, c.config.prefer_tls13)
+    let tls_cfg = build_tls_config(mut c, version_policy, prefer_tls13)
     let session = match (try tls_rdp.connect(move tls_cfg)) {
         .Ok(s) => s
         .Err(err) => fail Error.Tls(err)
@@ -187,40 +190,24 @@ pub fn Client.start_tls(mut c: Client)
         .Tls(old) => old.abort()
         .Plain => ()
     }
+}
+
+/// Upgrades the connection to TLS 1.2 or TLS 1.3 for standard RDP TLS security.
+pub fn Client.start_tls(mut c: Client)
+    needs { wire.Transport, wire.CertVerifier, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+    fails { Error } {
+    c.start_tls_mode(.Tls12Or13, c.config.prefer_tls13)?
 }
 
 /// Upgrades the connection to strict TLS 1.2 for NLA/CredSSP.
 pub fn Client.start_tls_for_nla(mut c: Client)
     needs { wire.Transport, wire.CertVerifier, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
     fails { Error } {
-    if c.closed {
-        fail Error.Closed
-    }
-    let tls_cfg = build_tls_config(mut c, .Tls12Only, false)
-    let session = match (try tls_rdp.connect(move tls_cfg)) {
-        .Ok(s) => s
-        .Err(err) => fail Error.Tls(err)
-    }
-    if c.closed {
-        session.abort()
-        fail Error.Closed
-    }
-    c.rx_plain.clear()
-    c.rx_pos = 0
-    let prev = std.mem.replace(mut c.tls, .Tls(session))
-    match move prev {
-        .Tls(old) => old.abort()
-        .Plain => ()
-    }
+    c.start_tls_mode(.Tls12Only, false)?
 }
 
 priv fn early_graphics_flag(c: Client) -> u16 {
-    if c.graphics is .Some(g) {
-        if g.enabled {
-            return pdu.ECF_SUPPORT_DYNVC_GFX_PROTOCOL
-        }
-    }
-    0
+    if c.graphics.is_some() { pdu.ECF_SUPPORT_DYNVC_GFX_PROTOCOL } else { 0 }
 }
 
 // The Bitmap capability must agree with the requested Core Data color depth.
@@ -383,36 +370,13 @@ pub fn Client.channel_connection(mut c: Client)
     }
     for _ in 0..entries.len() {
         let (j_off, j_end) = c.receive_x224_data_range()?
-        let confirm = match (try mcs.decode_channel_join_confirm(c.recv_buf.view_range(j_off, j_end))) {
-            .Ok(v) => v
-            .Err(err) => fail Error.Mcs(err)
-        }
-        let req_id = confirm.requested
-        if confirm.result != mcs.RT_SUCCESSFUL {
-            let ch_name = match id_to_name.get_view(req_id) {
-                .Some(n) => n.to_owned()
-                .None => "id=$req_id"
-            }
-            fail Error.Mcs(mcs.Error.UnsuccessfulChannelJoin {
-                channel_name: ch_name,
-                channel_id: req_id,
-                result: confirm.result,
-            })
-        }
-        let .Some(name_view) = id_to_name.get_view(req_id) else {
-            fail Error.Mcs(mcs.Error.UnexpectedChannelJoin { channel_id: req_id })
-        }
-        let count: u64 = remaining.get_cloned(req_id) ?? 0
-        if count == 0 {
-            fail Error.Mcs(mcs.Error.DuplicateChannelJoin {
-                channel_name: name_view.to_owned(),
-                channel_id: req_id,
-            })
-        }
-        if count == 1 {
-            let _ = remaining.remove(req_id)
-        } else {
-            remaining.insert(req_id, count - 1)
+        if (try mcs.validate_channel_join_confirm(
+            c.recv_buf.view_range(j_off, j_end),
+            uid,
+            id_to_name,
+            mut remaining,
+        )) is .Err(err) {
+            fail Error.Mcs(err)
         }
     }
 }
@@ -430,8 +394,7 @@ pub fn Client.secure_settings_exchange(mut c: Client)
         info_pdu.info_packet.flags |= pdu.INFO_FLAG_COMPRESSION | (pdu.COMPRESSION_TYPE_64K << 9)
     }
 
-    let use_enhanced = c.selected_protocol.is_ssl() || c.selected_protocol.is_hybrid()
-    let data = info_pdu.serialize(use_enhanced)
+    let data = info_pdu.serialize()
     defer std.mem.volatile_zero(mut data)
     defer c.pkt_buf.zeroize()
     let global_ch = c.global_channel_id()?
@@ -554,7 +517,7 @@ pub fn Client.process_demand_active(mut c: Client, data: [u8])
         match cs {
             .Bitmap(b) => {
                 if b.desktop_width > 0 && b.desktop_height > 0 {
-                    match (try validate_framebuffer_dimensions(b.desktop_width.to_u64(), b.desktop_height.to_u64())) {
+                    match (try wire.validate_framebuffer_dimensions(b.desktop_width.to_u64(), b.desktop_height.to_u64())) {
                         .Ok(_) => {
                             next_w = b.desktop_width
                             next_h = b.desktop_height

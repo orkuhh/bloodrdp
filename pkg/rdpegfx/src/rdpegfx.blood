@@ -211,11 +211,15 @@ priv fn push_point(mut out: std.bytes.Bytes, p: Point) {
 
 /// Appends an `RDPGFX_CAPS_ADVERTISE_PDU` (MS-RDPEGFX 2.2.2.18) to `out`.
 pub fn append_caps_advertise(mut out: std.bytes.Bytes, caps: [CapSet]) {
-    let body_len: u64 = 2
+    assert caps.len() <= std.u16.MAX.to_u64()
+    let total: u64 = HEADER_SIZE + 2
     for c in caps {
-        body_len += 8 + c.data.len()
+        assert c.data.len() <= std.u32.MAX.to_u64()
+        assert 8 + c.data.len() <= std.u32.MAX.to_u64() - total
+        total += 8 + c.data.len()
     }
-    push_header(mut out, CMD_CAPS_ADVERTISE, 0, (HEADER_SIZE + body_len).to_u32())
+    out.reserve(total)
+    push_header(mut out, CMD_CAPS_ADVERTISE, 0, total.to_u32())
     out.push_u16_le(caps.len().to_u16())
     for c in caps {
         out.push_u32_le(c.version)
@@ -226,11 +230,7 @@ pub fn append_caps_advertise(mut out: std.bytes.Bytes, caps: [CapSet]) {
 
 /// Encodes an `RDPGFX_CAPS_ADVERTISE_PDU`.
 pub fn build_caps_advertise(caps: [CapSet]) -> Vec<u8> {
-    let size = HEADER_SIZE + 2
-    for c in caps {
-        size += 8 + c.data.len()
-    }
-    let out = std.bytes.Bytes.with_capacity(size)
+    let out = std.bytes.Bytes.new()
     append_caps_advertise(mut out, caps)
     std.bytes.Bytes.into_vec(move out)
 }
@@ -261,7 +261,9 @@ pub fn build_frame_acknowledge(
 
 /// Encodes an `RDPGFX_CACHE_IMPORT_REPLY_PDU` (MS-RDPEGFX 2.2.2.17).
 pub fn build_cache_import_reply(entries: [u16]) -> Vec<u8> {
+    assert entries.len() <= std.u16.MAX.to_u64()
     let total = HEADER_SIZE + 2 + entries.len() * 2
+    assert total <= std.u32.MAX.to_u64()
     let out = std.bytes.Bytes.with_capacity(total)
     push_header(mut out, CMD_CACHE_IMPORT_REPLY, 0, total.to_u32())
     out.push_u16_le(entries.len().to_u16())
@@ -271,7 +273,7 @@ pub fn build_cache_import_reply(entries: [u16]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// `RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU` (MS-RDPEGFX 2.2.2.20).
+/// `RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU` (MS-RDPEGFX).
 @derive(Copy, Eq, Show)
 pub struct QoeFrameAcknowledgePdu {
     pub frame_id: u32
@@ -422,7 +424,7 @@ pub fn parse_map_surface_to_output(payload: [u8]) -> MapSurfaceToOutputPdu fails
     }
 }
 
-/// `RDPGFX_MAP_SURFACE_TO_SCALED_OUTPUT_PDU` (MS-RDPEGFX 2.2.2.21).
+/// `RDPGFX_MAP_SURFACE_TO_SCALED_OUTPUT_PDU` (MS-RDPEGFX).
 @derive(Copy, Eq, Show)
 pub struct MapSurfaceToScaledOutputPdu {
     pub surface_id: u16
@@ -450,7 +452,7 @@ pub fn parse_map_surface_to_scaled_output(
     }
 }
 
-/// `RDPGFX_MAP_SURFACE_TO_WINDOW_PDU` (MS-RDPEGFX 2.2.2.16).
+/// `RDPGFX_MAP_SURFACE_TO_WINDOW_PDU` (MS-RDPEGFX).
 @derive(Copy, Eq, Show)
 pub struct MapSurfaceToWindowPdu {
     pub surface_id: u16
@@ -472,7 +474,7 @@ pub fn parse_map_surface_to_window(payload: [u8]) -> MapSurfaceToWindowPdu fails
     }
 }
 
-/// `RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU` (MS-RDPEGFX 2.2.2.22).
+/// `RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU` (MS-RDPEGFX).
 @derive(Copy, Eq, Show)
 pub struct MapSurfaceToScaledWindowPdu {
     pub surface_id: u16
@@ -804,6 +806,7 @@ pub fn build_wire_to_surface_1(
     dest_rect: Rect,
     bitmap_data: [u8],
 ) -> Vec<u8> {
+    assert bitmap_data.len() <= std.u32.MAX.to_u64() - (HEADER_SIZE + 17)
     let total = HEADER_SIZE + 17 + bitmap_data.len()
     let out = std.bytes.Bytes.with_capacity(total)
     push_header(mut out, CMD_WIRE_TO_SURFACE_1, 0, total.to_u32())
@@ -881,6 +884,7 @@ pub fn build_wire_to_surface_2(
     pixel_format: u8,
     bitmap_data: [u8],
 ) -> Vec<u8> {
+    assert bitmap_data.len() <= std.u32.MAX.to_u64() - (HEADER_SIZE + 13)
     let total = HEADER_SIZE + 13 + bitmap_data.len()
     let out = std.bytes.Bytes.with_capacity(total)
     push_header(mut out, CMD_WIRE_TO_SURFACE_2, 0, total.to_u32())
@@ -895,7 +899,9 @@ pub fn build_wire_to_surface_2(
 
 /// Encodes an `RDPGFX_SOLIDFILL_PDU` including its 8-byte header.
 pub fn build_solid_fill(surface_id: u16, fill_pixel: Color32, fill_rects: [Rect]) -> Vec<u8> {
+    assert fill_rects.len() <= std.u16.MAX.to_u64()
     let total = HEADER_SIZE + 8 + fill_rects.len() * 8
+    assert total <= std.u32.MAX.to_u64()
     let out = std.bytes.Bytes.with_capacity(total)
     push_header(mut out, CMD_SOLID_FILL, 0, total.to_u32())
     out.push_u16_le(surface_id)
@@ -917,7 +923,9 @@ pub fn build_surface_to_surface(
     rect_src: Rect,
     dest_pts: [Point],
 ) -> Vec<u8> {
+    assert dest_pts.len() <= std.u16.MAX.to_u64()
     let total = HEADER_SIZE + 14 + dest_pts.len() * 4
+    assert total <= std.u32.MAX.to_u64()
     let out = std.bytes.Bytes.with_capacity(total)
     push_header(mut out, CMD_SURFACE_TO_SURFACE, 0, total.to_u32())
     out.push_u16_le(surface_id_src)

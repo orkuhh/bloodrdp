@@ -27,7 +27,7 @@ test "encode_integer der minimal two's complement" {
     assert_der_int(0x80000000, [0x02, 0x05, 0x00, 0x80, 0x00, 0x00, 0x00])
 }
 
-test "parse_integer_strict and parse_uint32_strict canonical checks" {
+test "parse_integer_strict canonical checks" {
     let invalid: [Vec<u8>; 7] = [
         vec_from_slice([0x02, 0x01, 0xFF]),
         vec_from_slice([0x02, 0x01, 0x80]),
@@ -46,25 +46,8 @@ test "parse_integer_strict and parse_uint32_strict canonical checks" {
             Error.MalformedDer { .. } => true,
             e => fail e,
         }
-        let r2 = try {
-            let _ = parse_uint32_strict(raw)?
-            false
-        } catch {
-            Error.MalformedDer { .. } => true,
-            e => fail e,
-        }
-        assert r1 && r2
+        assert r1
     }
-
-    assert parse_uint32_strict([0x02, 0x05, 0x00, 0xC0, 0x00, 0x00, 0x6D])? == 0xC000006D
-    let bad5 = try {
-        let _ = parse_uint32_strict([0x02, 0x05, 0x00, 0x7F, 0xFF, 0xFF, 0xFF])?
-        false
-    } catch {
-        Error.MalformedDer { .. } => true,
-        e => fail e,
-    }
-    assert bad5
 }
 
 test "parse_ntstatus_strict and decode_ts_request error_code" {
@@ -253,7 +236,7 @@ test "credssp v2 v3 v5 v6 round-trip binding nonce and credentials" {
         }
     }
 
-    let plain_enc = encode_ts_request(tokens, auth_info, pub_key_auth)
+    let plain_enc = encode_ts_request_with_version(6, tokens, auth_info, pub_key_auth, b"")
     let plain_dec = decode_ts_request(plain_enc)?
     assert plain_dec.version == 6 && plain_dec.server_nonce.len() == 0
 
@@ -271,7 +254,7 @@ test "credssp v2 v3 v5 v6 round-trip binding nonce and credentials" {
 
     // v5/v6 SHA-256 binding hashes match spec magic constants.
     let pub_key = b"test-pubkey-bytes"
-    let c_auth = compute_client_pub_key_auth(6, pub_key, client_nonce)
+    let c_auth = compute_client_pub_key_auth(6, pub_key, client_nonce)?
     let cs_buf = std.bytes.Bytes.new()
     cs_buf.push_bytes(b"CredSSP Client-To-Server Binding Hash\x00")
     cs_buf.push_bytes(client_nonce)
@@ -365,7 +348,7 @@ test "parse_challenge_message validation and non-aliasing" {
     assert std.bytes.eq(ts_after, ts_before)
 }
 
-test "gss_decrypt sequence verification and permanent poisoning" {
+test "unseal sequence verification and permanent poisoning" {
     let seal_key: [u8; 16] = [0x11; 16]
     let sign_key: [u8; 16] = [0x22; 16]
 
@@ -377,16 +360,16 @@ test "gss_decrypt sequence verification and permanent poisoning" {
     let tok2 = sender.gss_encrypt(b"third")
     let tok3 = sender.gss_encrypt(b"fourth")
 
-    assert std.bytes.eq(receiver.gss_decrypt(tok0)?, b"first")
+    assert std.bytes.eq(receiver.unseal(tok0)?, b"first")
     assert receiver.recv_seq_num() == 1
-    assert std.bytes.eq(receiver.gss_decrypt(tok1)?, b"second")
+    assert std.bytes.eq(receiver.unseal(tok1)?, b"second")
     assert receiver.recv_seq_num() == 2
 
     // Tampered checksum fails, does not advance recv_seq_num, and permanently poisons state.
     let tok2_tampered = tok2.clone()
     tok2_tampered[4] = tok2_tampered[4] ^ 0x01
     let mac_err = try {
-        let _ = receiver.gss_decrypt(tok2_tampered)?
+        let _ = receiver.unseal(tok2_tampered)?
         false
     } catch {
         Error.InvalidChecksum => true,
@@ -394,14 +377,14 @@ test "gss_decrypt sequence verification and permanent poisoning" {
     }
     assert mac_err && receiver.recv_seq_num() == 2 && receiver.is_poisoned()
     let after_tok2 = try {
-        let _ = receiver.gss_decrypt(tok2)?
+        let _ = receiver.unseal(tok2)?
         false
     } catch {
         Error.ContextPoisoned => true,
         e => fail e,
     }
     let after_tok3 = try {
-        let _ = receiver.gss_decrypt(tok3)?
+        let _ = receiver.unseal(tok3)?
         false
     } catch {
         Error.ContextPoisoned => true,
@@ -411,10 +394,10 @@ test "gss_decrypt sequence verification and permanent poisoning" {
 
     // Replay poisons a fresh receiver without advancing seq.
     let recv_replay = NtlmSecurity.new(seal_key, seal_key, sign_key, sign_key)?
-    assert std.bytes.eq(recv_replay.gss_decrypt(tok0)?, b"first")
+    assert std.bytes.eq(recv_replay.unseal(tok0)?, b"first")
     assert recv_replay.recv_seq_num() == 1
     let replay_err = try {
-        let _ = recv_replay.gss_decrypt(tok0)?
+        let _ = recv_replay.unseal(tok0)?
         false
     } catch {
         Error.SequenceMismatch { got, want } => got == 0 && want == 1,
@@ -422,7 +405,7 @@ test "gss_decrypt sequence verification and permanent poisoning" {
     }
     assert replay_err && recv_replay.recv_seq_num() == 1 && recv_replay.is_poisoned()
     let after_replay = try {
-        let _ = recv_replay.gss_decrypt(tok1)?
+        let _ = recv_replay.unseal(tok1)?
         false
     } catch {
         Error.ContextPoisoned => true,
@@ -600,8 +583,10 @@ test "property decode_ts_request and parse_challenge never panic" {
 
 test "property ntlm seal unseal and rc4 symmetry" {
     verify.property(verify.TrialOptions { trials: 64, name: "seal_unseal_rc4_symmetry" }) { mut t =>
-        let key_vec = t.bytes(16)
-        let key = if key_vec.len() == 16 { copy_slice_16(key_vec) } else { [0x5Au8; 16] }
+        let key: [u8; 16] = [0; 16]
+        for i in 0..16 {
+            key[i] = t.draw<u8>()
+        }
         let msg = t.bytes(64)
 
         let rc_res: Result<bool, Error> = try {

@@ -7,8 +7,6 @@ pub enum IoKind {
     Closed
     Timeout
     BrokenPipe
-    Reset
-    Tls
     Invalid
     IoFailed
 }
@@ -34,10 +32,6 @@ pub fn TransportError.timeout(msg: str) -> TransportError {
 
 pub fn TransportError.invalid(msg: str) -> TransportError {
     TransportError { kind: .Invalid, msg: msg.clone() }
-}
-
-pub fn TransportError.tls(msg: str) -> TransportError {
-    TransportError { kind: .Tls, msg: msg.clone() }
 }
 
 pub fn TransportError.io_failed(msg: str) -> TransportError {
@@ -66,8 +60,4 @@ pub struct DimensionError {
 @derive(Eq, Show)
 pub struct FormatError {
     pub msg: str
-}
-
-pub fn FormatError.new(msg: str) -> FormatError {
-    FormatError { msg: msg.clone() }
 }

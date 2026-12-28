@@ -19,13 +19,6 @@ pub enum Version {
     Tls13
 }
 
-pub fn Version.wire_code(v: Version) -> u16 {
-    match v {
-        Version.Tls12 => 0x0303
-        Version.Tls13 => 0x0304
-    }
-}
-
 pub fn Version.name(v: Version) -> str {
     match v {
         Version.Tls12 => "TLS1.2"

@@ -70,8 +70,7 @@ pub fn is_ip_literal(host: str) -> bool {
     parse_canonical_ip(stripped) is .Some(_)
 }
 
-/// Resolves the effective server name for certificate verification and optional SNI.
-/// Matches `rdp/tls.go`'s `resolveTLSServerName`:
+/// Resolves the effective server name for certificate verification and optional SNI:
 /// - Non-empty `explicit_server_name` wins verbatim.
 /// - Otherwise trims whitespace and `[...]` brackets from `dial_host`.
 /// - IPv4/IPv6 literals (with any `%zone` stripped) return their canonical IP text for IP SAN
@@ -100,7 +99,7 @@ pub fn resolve_server_name(explicit_server_name: str, dial_host: str, allow_synt
 
 /// Parses a DER-encoded X.509 `SubjectPublicKeyInfo` and returns only the raw
 /// `subjectPublicKey` BIT STRING payload bytes (excluding the unused-bits prefix),
-/// matching `rdp/nla.go`'s `extractPublicKey` as required by MS-CSSP `pubKeyAuth`.
+/// as required by MS-CSSP `pubKeyAuth`.
 pub fn extract_subject_public_key(spki_der: [u8]) -> Vec<u8> fails { Error } {
     if spki_der.len() == 0 || spki_der.len() > 0xffff_ffffu64 {
         fail Error.PublicKeyExtractFailed { msg: "SubjectPublicKeyInfo length invalid" }
@@ -187,11 +186,6 @@ priv fn parse_leaf_spki_item(leaf_cert_der: [u8]) -> tls.DerItem fails { Error }
 /// from its DER `SubjectPublicKeyInfo` without requiring strict WebPKI profile rules.
 priv fn extract_leaf_signing_key(leaf_cert_der: [u8]) -> LeafKey fails { Error } {
     let spki_item = parse_leaf_spki_item(leaf_cert_der)?
-    let spki_off = spki_item.whole.off.to_u64()
-    let spki_len = spki_item.whole.len.to_u64()
-    if spki_off + spki_len > leaf_cert_der.len() {
-        fail Error.PublicKeyExtractFailed { msg: "certificate SPKI span out of bounds" }
-    }
     try {
         let top = tls.DerReader.new(leaf_cert_der)
         let spki_r = top.enter(spki_item)?
@@ -206,6 +200,11 @@ priv fn extract_leaf_signing_key(leaf_cert_der: [u8]) -> LeafKey fails { Error }
         let alg_oid_sp = tls.der_oid(leaf_cert_der, alg_r.expect(leaf_cert_der, DER_TAG_OID)?)?
         let alg_oid = leaf_cert_der[alg_oid_sp.off.to_u64()..(alg_oid_sp.off.to_u64() + alg_oid_sp.len.to_u64())]
         if std.bytes.eq(alg_oid, OID_RSA_ENCRYPTION) {
+            if !alg_r.done() {
+                let param = alg_r.expect(leaf_cert_der, 0x05)?
+                tls.der_null(leaf_cert_der, param)?
+                alg_r.finish()?
+            }
             let bits_off = bits.bytes.off.to_u64()
             let bits_len = bits.bytes.len.to_u64()
             let key_der = leaf_cert_der[bits_off..(bits_off + bits_len)]

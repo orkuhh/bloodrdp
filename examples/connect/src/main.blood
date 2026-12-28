@@ -6,7 +6,7 @@ priv fn numeric_setting(s: Option<str>, default_val: u64) -> Option<u64> {
     parsed
 }
 
-priv fn parse_bool_env(s: Option<str>, default_val: bool) -> bool {
+priv fn parse_bool_env(name: str, s: Option<str>, default_val: bool) -> bool needs { std.sys.Stdio } {
     if s is .Some(raw) {
         let v = raw.trim()
         if v == "1" || v == "true" || v == "TRUE" || v == "yes" {
@@ -15,6 +15,7 @@ priv fn parse_bool_env(s: Option<str>, default_val: bool) -> bool {
         if v == "0" || v == "false" || v == "FALSE" || v == "no" {
             return false
         }
+        std.sys.Stdio.eprintln("Warning: unrecognized $name value '$v', using default ($default_val)")
     }
     default_val
 }
@@ -44,11 +45,13 @@ priv fn run_session(
         std.Log.warn("Failed to write stdout: ${std.text.show(err)}")
     }
 
+    let loop_err: Option<rdp.Error> = .None
     for _ in 0..max_events {
         let ev = match (try client.next_event()) {
             .Ok(e) => e
             .Err(err) => {
                 std.Log.warn("Event loop ended: ${err.message()}")
+                loop_err = .Some(err)
                 break
             }
         }
@@ -105,6 +108,9 @@ priv fn run_session(
     if (try client.disconnect()) is .Err(err) {
         std.Log.warn("Disconnect warning: ${err.message()}")
     }
+    if loop_err is .Some(err) {
+        fail err
+    }
 }
 
 priv layer StderrLog: std.Log needs { std.sys.Stdio } {
@@ -124,21 +130,26 @@ priv layer StderrLog: std.Log needs { std.sys.Stdio } {
     }
 }
 
-priv fn format_connect_addr(host: str, port_opt: Option<str>) -> str {
+priv fn format_connect_addr(host: str, port_opt: Option<str>) -> Result<str, str> {
     let (norm_addr, bare_host) = rdp.normalize_rdp_addr(host.trim())
     if port_opt is .Some(p) {
         let trimmed_p = p.trim()
         if !trimmed_p.is_empty() {
+            let parsed: Option<u64> = try std.num.parse_u64(trimmed_p)
+            let port = match parsed {
+                .Some(v) if v >= 1 && v <= 65535 => v
+                _ => return .Err("Invalid RDP_PORT '$trimmed_p': must be 1..65535")
+            }
             let joined = if bare_host.contains(":") {
-                "[$bare_host]:$trimmed_p"
+                "[$bare_host]:$port"
             } else {
-                "$bare_host:$trimmed_p"
+                "$bare_host:$port"
             }
             let (with_port, _) = rdp.normalize_rdp_addr(joined)
-            return with_port
+            return .Ok(with_port)
         }
     }
-    norm_addr
+    .Ok(norm_addr)
 }
 
 pub fn main() -> u8 {
@@ -163,7 +174,13 @@ pub fn main() -> u8 {
             return 1u8
         }
 
-        let addr = format_connect_addr(host, std.sys.Env.var("RDP_PORT"))
+        let addr = match format_connect_addr(host, std.sys.Env.var("RDP_PORT")) {
+            .Ok(a) => a
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                return 1u8
+            }
+        }
         let .Some(width) = numeric_setting(std.sys.Env.var("RDP_WIDTH"), 1280) else {
             std.sys.Stdio.eprintln("Invalid RDP_WIDTH")
             return 1u8
@@ -176,10 +193,10 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln(err.msg)
             return 1u8
         }
-        let use_nla = parse_bool_env(std.sys.Env.var("RDP_NLA"), true)
-        let enable_rfx = parse_bool_env(std.sys.Env.var("RDP_RFX"), true)
-        let enable_compression = parse_bool_env(std.sys.Env.var("RDP_COMPRESSION"), true)
-        let insecure = parse_bool_env(std.sys.Env.var("RDP_INSECURE"), false)
+        let use_nla = parse_bool_env("RDP_NLA", std.sys.Env.var("RDP_NLA"), true)
+        let enable_rfx = parse_bool_env("RDP_RFX", std.sys.Env.var("RDP_RFX"), true)
+        let enable_compression = parse_bool_env("RDP_COMPRESSION", std.sys.Env.var("RDP_COMPRESSION"), true)
+        let insecure = parse_bool_env("RDP_INSECURE", std.sys.Env.var("RDP_INSECURE"), false)
         let .Some(max_events) = numeric_setting(std.sys.Env.var("RDP_MAX_EVENTS"), 64) else {
             std.sys.Stdio.eprintln("Invalid RDP_MAX_EVENTS")
             return 1u8
@@ -202,9 +219,8 @@ pub fn main() -> u8 {
             .with_graphics(true)
             .with_audio(true)
 
-        let (dial_addr, _) = rdp.normalize_rdp_addr(addr)
         let conn = try {
-            rdp.TcpConn.connect(dial_addr, 10_000)?
+            rdp.TcpConn.connect(addr, 10_000)?
         } catch {
             err => {
                 std.sys.Stdio.eprintln("connect failed: ${err.msg}")

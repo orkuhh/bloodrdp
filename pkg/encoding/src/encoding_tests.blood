@@ -27,11 +27,6 @@ test "ber integer two's complement round-trip" {
 }
 
 test "ber read and write other primitives and error cases" {
-    let buf = std.bytes.Bytes.new()
-    ber_write_integer16_into(0x1234, mut buf)
-    let r16 = std.bytes.Reader.new(buf.view_of())
-    assert ber_read_integer16(mut r16)? == 0x1234
-
     // Truncated and invalid BER inputs must fail cleanly.
     let r_enum = std.bytes.Reader.new([TAG_ENUMERATED, 0x01])
     assert (try ber_read_enumerated(mut r_enum)) is .Err(.UnexpectedEof)
@@ -42,9 +37,6 @@ test "ber read and write other primitives and error cases" {
     let r_int_zero = std.bytes.Reader.new([TAG_INTEGER, 0x00])
     assert (try ber_read_integer(mut r_int_zero)) is .Err(.InvalidIntegerSize { size: 0 })
 
-    let r_int16 = std.bytes.Reader.new([TAG_INTEGER, 0x02, 0x01])
-    assert (try ber_read_integer16(mut r_int16)) is .Err(.UnexpectedEof)
-
     let r_app = std.bytes.Reader.new([0x00, 0x65])
     assert (try ber_read_application_tag(mut r_app)) is .Err(.InvalidApplicationTag { got: 0x00 })
 
@@ -54,7 +46,7 @@ test "ber read and write other primitives and error cases" {
     let out = std.bytes.Bytes.new()
     assert (try ber_write_length_into(0x10000, mut out)) is .Err(.LengthOverflow { value: 0x10000 })
 
-    buf.clear()
+    let buf = std.bytes.Bytes.new()
     ber_write_application_tag_into(101, 200, mut buf)?
     let rapp = std.bytes.Reader.new(buf.view_of())
     assert ber_read_application_tag(mut rapp)? == 101
@@ -80,11 +72,13 @@ test "per read and write round-trips and error cases" {
     let buf = std.bytes.Bytes.new()
     for want in lens {
         buf.clear()
-        per_write_length_into(want, mut buf)
+        per_write_length_into(want, mut buf)?
         let r = std.bytes.Reader.new(buf.view_of())
         assert per_read_length(mut r)? == want.to_u64()
         assert r.remaining() == 0
     }
+    buf.clear()
+    assert (try per_write_length_into(0x4000, mut buf)) is .Err(.LengthOverflow { value: 0x4000 })
 
     let r_frag1 = std.bytes.Reader.new([0xC0])
     assert (try per_read_length(mut r_frag1)) is .Err(.FragmentedPerLength)
@@ -115,16 +109,16 @@ test "per read and write round-trips and error cases" {
 
     // Numeric string with len < min_value and non-digits must not underflow.
     buf.clear()
-    per_write_numeric_string_into(b"1a!", 5, mut buf)
+    per_write_numeric_string_into(b"1a!", 5, mut buf)?
     assert buf.view_of().eq([0x00, 0x10, 0x00])
 
     // Octet stream with len < min_value writes length 0 + raw bytes.
     buf.clear()
-    per_write_octet_stream_into(b"ab", 4, mut buf)
+    per_write_octet_stream_into(b"ab", 4, mut buf)?
     assert buf.view_of().eq([0x00, 'a', 'b'])
 
     buf.clear()
-    per_write_octet_stream_into(b"McDn", 4, mut buf)
+    per_write_octet_stream_into(b"McDn", 4, mut buf)?
     let ros = std.bytes.Reader.new(buf.view_of())
     assert per_read_octet_stream(b"McDn", 4, mut ros)?
     assert ros.remaining() == 0
@@ -136,18 +130,41 @@ test "per read and write round-trips and error cases" {
     per_write_padding_into(3, mut buf)
     assert buf.view_of().eq([0, 0, 0])
 
-    // OID round-trip.
+    // OID round-trip (including non-zero base-40 first two arcs).
     let oid: [u8; 6] = [0, 0, 20, 124, 0, 1]
     buf.clear()
-    per_write_object_identifier_into(oid, mut buf)
+    per_write_object_identifier_into(oid, mut buf)?
     let roid = std.bytes.Reader.new(buf.view_of())
     assert per_read_object_identifier(oid, mut roid)?
     assert roid.remaining() == 0
+
+    let oid12: [u8; 6] = [1, 2, 20, 124, 0, 1]
+    buf.clear()
+    per_write_object_identifier_into(oid12, mut buf)?
+    assert buf.byte(1) == 42
+    let roid12 = std.bytes.Reader.new(buf.view_of())
+    assert per_read_object_identifier(oid12, mut roid12)?
 
     // Mismatched OID returns false without failing.
     let bad_oid: [u8; 6] = [0, 0, 20, 124, 0, 2]
     let rbad = std.bytes.Reader.new(buf.view_of())
     assert !per_read_object_identifier(bad_oid, mut rbad)?
+
+    // X.690 §8.19.4: single-byte first subidentifier max is 127 (arc 2.47); >= 128 requires VLQ.
+    let oid247: [u8; 6] = [2, 47, 1, 2, 3, 4]
+    buf.clear()
+    per_write_object_identifier_into(oid247, mut buf)?
+    assert buf.byte(1) == 127
+    let roid247 = std.bytes.Reader.new(buf.view_of())
+    assert per_read_object_identifier(oid247, mut roid247)?
+
+    let oid248: [u8; 6] = [2, 48, 1, 2, 3, 4]
+    buf.clear()
+    assert (try per_write_object_identifier_into(oid248, mut buf)) is .Err(.LengthOverflow { value: 128 })
+
+    let vlq_first: [u8; 6] = [0x05, 0x81, 0x01, 20, 124, 0]
+    let rvlq = std.bytes.Reader.new(vlq_first)
+    assert !per_read_object_identifier([2, 49, 1, 20, 124, 0], mut rvlq)?
 
     // Integer16 offset round-trip.
     buf.clear()
@@ -186,10 +203,14 @@ test "property ber and per round-trips" {
     verify.property(verify.TrialOptions { trials: 200, name: "per_length_roundtrip" }) { mut t =>
         let val = t.uint_span(0, 0x3FFF).to_u16()
         let buf = std.bytes.Bytes.new()
-        per_write_length_into(val, mut buf)
-        let r = std.bytes.Reader.new(buf.view_of())
-        match (try per_read_length(mut r)) {
-            .Ok(got) => got == val.to_u64() && r.remaining() == 0,
+        match (try per_write_length_into(val, mut buf)) {
+            .Ok(_) => {
+                let r = std.bytes.Reader.new(buf.view_of())
+                match (try per_read_length(mut r)) {
+                    .Ok(got) => got == val.to_u64() && r.remaining() == 0,
+                    .Err(_) => false,
+                }
+            },
             .Err(_) => false,
         }
     }
@@ -209,14 +230,17 @@ test "property ber and per round-trips" {
         let data = t.bytes(64)
         let min_val = t.uint_span(0, data.len())
         let buf = std.bytes.Bytes.new()
-        per_write_octet_stream_into(data, min_val, mut buf)
-        let r = std.bytes.Reader.new(buf.view_of())
-        match (try per_read_octet_stream(data, min_val, mut r)) {
-            .Ok(eq_ok) => eq_ok && r.remaining() == 0,
+        match (try per_write_octet_stream_into(data, min_val, mut buf)) {
+            .Ok(_) => {
+                let r = std.bytes.Reader.new(buf.view_of())
+                match (try per_read_octet_stream(data, min_val, mut r)) {
+                    .Ok(eq_ok) => eq_ok && r.remaining() == 0,
+                    .Err(_) => false,
+                }
+            },
             .Err(_) => false,
         }
     }
-    assert true
 }
 
 @tag("fuzz", "vm")
@@ -224,12 +248,30 @@ test "fuzz BER and PER decoders on untrusted bytes never trap" (seed: u64, mut t
     let _ = seed
     let raw = t.bytes(64)
     let r1 = std.bytes.Reader.new(raw.view_of())
-    let _ = (try ber_read_length(mut r1)).is_ok()
+    match (try ber_read_length(mut r1)) {
+        .Ok(n) => {
+            assert n <= 0xFFFF && r1.remaining() < raw.len()
+        },
+        .Err(.UnexpectedEof) => {
+            assert r1.remaining() <= 1
+        },
+        .Err(.UnsupportedBerLength { size }) => {
+            assert size == 0 || size > 2
+        },
+        .Err(_) => {
+            assert false
+        },
+    }
     let r2 = std.bytes.Reader.new(raw.view_of())
-    let _ = (try ber_read_integer(mut r2)).is_ok()
+    if (try ber_read_integer(mut r2)) is .Ok(_) {
+        assert r2.remaining() < raw.len()
+    }
     let r3 = std.bytes.Reader.new(raw.view_of())
-    let _ = (try per_read_length(mut r3)).is_ok()
+    if (try per_read_length(mut r3)) is .Ok(n) {
+        assert n <= 0x3FFF && r3.remaining() <= raw.len()
+    }
     let r4 = std.bytes.Reader.new(raw.view_of())
-    let _ = (try per_read_integer(mut r4)).is_ok()
-    assert true
+    if (try per_read_integer(mut r4)) is .Ok(_) {
+        assert r4.remaining() < raw.len()
+    }
 }

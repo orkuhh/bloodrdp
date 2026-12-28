@@ -1,14 +1,10 @@
 namespace codec
 
-/// Sentinel constant indicating the codec package is wired in the workspace.
-pub const READY: bool = true
-
 /// Failure returned by codec decoders and security header helpers.
 @derive(Eq, Show)
 pub enum Error {
     InvalidDimensions { width: u64, height: u64, msg: str }
     InvalidDestination { msg: str }
-    InvalidHeader { msg: str }
     InvalidColorLoss { value: u8 }
     UnsupportedSubsampling
     TruncatedData { msg: str }
@@ -50,24 +46,4 @@ pub fn validate_dst(dst_len: u64, dst_stride: u64, width: u64, height: u64) -> u
         }
     }
     rgba_len
-}
-
-/// Encodes a UTF-8 string into UTF-16LE bytes (delegating to `wire.encode_utf16_le`).
-pub fn encode_utf16_le(s: str) -> Vec<u8> {
-    wire.encode_utf16_le(s)
-}
-
-/// Wraps `data` with a 4-byte RDP Basic Security Header (`flag: u16 LE`, `flagsHi: 0u16 LE`).
-pub fn wrap_security_flag(flag: u16, data: [u8]) -> Vec<u8> {
-    wire.wrap_security_flag(flag, data)
-}
-
-/// Reads and returns `(flag, header_len)` from a 4-byte RDP Basic Security Header.
-pub fn unwrap_security_flag(data: [u8]) -> (u16, u64) fails { Error } {
-    try { wire.unwrap_security_flag(data)? }
-    catch {
-        wire.FormatError { msg } => {
-            fail .Format { msg }
-        }
-    }
 }

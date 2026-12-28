@@ -1,8 +1,5 @@
 namespace codec_clear
 
-/// Sentinel constant indicating the codec_clear package is wired in the workspace.
-pub const READY: bool = true
-
 // Glyph flags (MS-RDPEGFX 2.2.4.1).
 pub const FLAG_GLYPH_INDEX: u8 = 0x01
 pub const FLAG_GLYPH_HIT: u8 = 0x02
@@ -67,7 +64,6 @@ pub struct Decoder {
     priv vbar_cursor: u64
     priv short_vbar_rgba: Vec<u8>
     priv short_vbar_count: Vec<u8>
-    priv short_vbar_size: Vec<u8>
     priv short_cursor: u64
     priv nscodec_scratch: codec.NSCodecScratch
 }
@@ -84,7 +80,6 @@ pub fn Decoder.new() -> Decoder {
         vbar_cursor: 0,
         short_vbar_rgba: [],
         short_vbar_count: [],
-        short_vbar_size: [],
         short_cursor: 0,
         nscodec_scratch: codec.NSCodecScratch.new(),
     }
@@ -107,7 +102,6 @@ pub fn Decoder.reset(mut d: Decoder) {
     }
     if d.short_vbar_count.len() > 0 {
         zero_bytes(mut d.short_vbar_count.slice_mut(0, d.short_vbar_count.len()))
-        zero_bytes(mut d.short_vbar_size.slice_mut(0, d.short_vbar_size.len()))
     }
 }
 
@@ -132,7 +126,6 @@ priv fn ensure_short_vbar_storage(mut d: Decoder) {
     if d.short_vbar_count.len() == 0 {
         d.short_vbar_rgba = std.Vec.zeroed_u8(SHORT_VBAR_STORAGE_SIZE * VBAR_SLOT_BYTES)
         d.short_vbar_count = std.Vec.zeroed_u8(SHORT_VBAR_STORAGE_SIZE)
-        d.short_vbar_size = std.Vec.zeroed_u8(SHORT_VBAR_STORAGE_SIZE)
     }
 }
 
@@ -262,7 +255,7 @@ priv fn fill_rgba32(mut dst: [u8], off: u64, count: u64, px: u32) {
 
 @overflow(wrap)
 priv fn copy_row_force_opaque_inner(mut d_s: [u8], s_s: [u8], row_bytes: u64)
-    requires d_s.len() >= row_bytes && s_s.len() >= row_bytes
+    requires d_s.len() >= row_bytes && s_s.len() >= row_bytes && (row_bytes & 3) == 0
 {
     let i: u64 = 0
     if row_bytes >= 32 {
@@ -290,13 +283,14 @@ priv fn copy_row_force_opaque_inner(mut d_s: [u8], s_s: [u8], row_bytes: u64)
         write_u64_le_slice(mut d_s, i, read_u64_le_slice(s_s, i) | OPAQUE_ALPHA_MASK_64)
         i += 8
     }
-    if i < row_bytes {
+    if i + 4 <= row_bytes {
         write_u32_le_slice(mut d_s, i, read_u32_le_slice(s_s, i) | OPAQUE_ALPHA_MASK_32)
     }
 }
 
-priv fn copy_row_force_opaque(mut dst: [u8], src: [u8], row_bytes: u64)
-    requires dst.len() >= row_bytes && src.len() >= row_bytes
+/// Copies `row_bytes` (must be a multiple of 4 RGBA bytes) from `src` to `dst`, forcing each pixel's alpha to `0xFF`.
+pub fn copy_row_force_opaque(mut dst: [u8], src: [u8], row_bytes: u64)
+    requires dst.len() >= row_bytes && src.len() >= row_bytes && (row_bytes & 3) == 0
 {
     copy_row_force_opaque_inner(mut dst[0..row_bytes], src[0..row_bytes], row_bytes)
 }
@@ -655,9 +649,6 @@ priv fn decode_bands(
                     y += 1
                 }
                 d.short_vbar_count[short_idx] = short_count.to_u8()
-                if short_count.to_u8() > d.short_vbar_size[short_idx] {
-                    d.short_vbar_size[short_idx] = short_count.to_u8()
-                }
                 sp += need_bytes
                 d.short_cursor = (d.short_cursor + 1) & (SHORT_VBAR_STORAGE_SIZE - 1)
                 is_update = true
@@ -675,12 +666,6 @@ priv fn decode_bands(
                     min_u64(short_count, vbar_height - y_on)
                 } else {
                     0
-                }
-                if copy_count > d.short_vbar_count[short_idx].to_u64() {
-                    if nb > 0 {
-                        flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
-                    }
-                    fail .InvalidBand { msg: "short V-bar shorter than requested copy count" }
                 }
                 entry_idx = d.vbar_cursor
                 let entry_base = entry_idx * VBAR_SLOT_BYTES
@@ -752,20 +737,18 @@ priv fn decode_bands(
             }
 
             // Bounds-checked path when the band approaches or exceeds surface edges.
-            if i < width {
-                let count = min_u64(d.vbar_count[entry_idx].to_u64(), height)
-                let x = x_start + i
-                if x >= width {
-                    fail .InvalidBand { msg: "V-bar column $x outside width $width" }
+            let count = min_u64(d.vbar_count[entry_idx].to_u64(), height)
+            let x = x_start + i
+            if x >= width {
+                fail .InvalidBand { msg: "V-bar column $x outside width $width" }
+            }
+            let v_view = d.vbar_rgba.view_of()
+            for y in 0..count {
+                if y_start + y >= height {
+                    fail .InvalidBand { msg: "V-bar row ${y_start + y} outside height $height" }
                 }
-                let v_view = d.vbar_rgba.view_of()
-                for y in 0..count {
-                    if y_start + y >= height {
-                        fail .InvalidBand { msg: "V-bar row ${y_start + y} outside height $height" }
-                    }
-                    let px = read_u32_le_slice(v_view, entry_base + y * 4)
-                    write_u32_le_slice(mut dst, (y_start + y) * dst_stride + x * 4, px)
-                }
+                let px = read_u32_le_slice(v_view, entry_base + y * 4)
+                write_u32_le_slice(mut dst, (y_start + y) * dst_stride + x * 4, px)
             }
         }
         if nb > 0 {
@@ -988,12 +971,6 @@ priv fn decode_subcodecs(
 
         let dst_off = y_start * dst_stride + x_start * 4
         let dst_len = dst.len()
-        if dst_off > dst_len {
-            fail .InvalidSubcodec {
-                id,
-                msg: "subcodec destination offset $dst_off outside $dst_len",
-            }
-        }
         if id == SUBCODEC_RAW {
             let need = rw * rh * 3
             if data_len != need {
@@ -1058,6 +1035,10 @@ pub fn Decoder.decompress_into(
     let seq = src[1]
     let pos: u64 = 2
 
+    if (glyph_flags & FLAG_GLYPH_HIT) != 0 && (glyph_flags & FLAG_GLYPH_INDEX) == 0 {
+        fail .InvalidFlags { flags: glyph_flags }
+    }
+
     if !d.has_seq {
         d.seq_number = seq
         d.has_seq = true
@@ -1070,10 +1051,6 @@ pub fn Decoder.decompress_into(
     if (glyph_flags & FLAG_CACHE_RESET) != 0 {
         d.vbar_cursor = 0
         d.short_cursor = 0
-    }
-
-    if (glyph_flags & FLAG_GLYPH_HIT) != 0 && (glyph_flags & FLAG_GLYPH_INDEX) == 0 {
-        fail .InvalidFlags { flags: glyph_flags }
     }
 
     let row_bytes = width * 4

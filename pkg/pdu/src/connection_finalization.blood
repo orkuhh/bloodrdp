@@ -36,12 +36,6 @@ pub fn SynchronizePDUData.serialize_into(p: SynchronizePDUData, mut out: std.byt
     out.push_u16_le(p.target_user)
 }
 
-pub fn SynchronizePDUData.serialize(p: SynchronizePDUData) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(4)
-    p.serialize_into(mut out)
-    std.bytes.Bytes.into_vec(move out)
-}
-
 pub fn SynchronizePDUData.deserialize(data: [u8]) -> (SynchronizePDUData, u64) fails { Error } {
     check_remaining(data, 0, 4, "SynchronizePDUData")?
     let p = SynchronizePDUData {
@@ -103,12 +97,6 @@ pub fn ControlPDUData.serialize_into(p: ControlPDUData, mut out: std.bytes.Bytes
     out.push_u32_le(p.control_id)
 }
 
-pub fn ControlPDUData.serialize(p: ControlPDUData) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(8)
-    p.serialize_into(mut out)
-    std.bytes.Bytes.into_vec(move out)
-}
-
 pub fn ControlPDUData.deserialize(data: [u8]) -> (ControlPDUData, u64) fails { Error } {
     check_remaining(data, 0, 8, "ControlPDUData")?
     let p = ControlPDUData {
@@ -136,12 +124,6 @@ pub fn FontListPDUData.serialize_into(_p: FontListPDUData, mut out: std.bytes.By
     out.push_u16_le(0x0000) // totalNumFonts
     out.push_u16_le(0x0003) // listFlags = FONTLIST_FIRST | FONTLIST_LAST
     out.push_u16_le(0x0032) // entrySize
-}
-
-pub fn FontListPDUData.serialize(p: FontListPDUData) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(8)
-    p.serialize_into(mut out)
-    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Builds a Client Font List `DataPDU` (MS-RDPBCGR 2.2.1.18).

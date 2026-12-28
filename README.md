@@ -146,7 +146,7 @@ fn decode_frame(
 
 ## Testing
 
-The default suite includes 321 native tests and 9 VM fuzz targets. It covers state machines, SIMD comparisons with scalar implementations, headless UI and input, protocol exchanges over in-memory transports, and steady-state heap allocation budgets.
+The default suite includes 316 native tests and 9 VM fuzz targets. It covers state machines, SIMD comparisons with scalar implementations, headless UI and input, protocol exchanges over in-memory transports, and steady-state heap allocation budgets.
 
 ```sh
 # Default suite (dev native + VM fuzz roots) and lint gate
@@ -209,8 +209,8 @@ The following historical results were measured on Apple M1 (`darwin/arm64`) befo
 | Progressive Extrapolated IDWT | 2,634 ns | 2,454 ns | 3.34 GB/s | **1.07×** |
 | NSCodec 4:4:4 (1080p) | 2,273 µs | 2,216 µs | 3.74 GB/s | **1.03×** |
 | NSCodec 4:2:0 (1080p) | 1,358 µs | 1,329 µs | 6.24 GB/s | **1.02×** |
+| BGRA32 -> RGBA (1080p) | 196.1 µs | 194.8 µs | 42.6 GB/s | **1.01×** |
 | MPPC UI-like (60 KiB) | 19.6 µs | 19.8 µs | 3.03 GB/s | 0.99× |
-| BGRA32 -> RGBA (1080p) | 196.1 µs | 194.8 µs | 42.6 GB/s | 1.01× |
 | RGB565 -> RGBA (1080p) | 327.5 µs | 359.0 µs | 23.1 GB/s | 0.91× |
 | RFX Inverse DWT (64×64) | 638.7 ns | 773.1 ns | 10.6 GB/s | 0.83× |
 | RFX YCbCr -> RGBA (64×64) | 1,450 ns | 1,800 ns | 9.10 GB/s | 0.81× |

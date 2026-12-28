@@ -567,6 +567,9 @@ test "fuzz untrusted MPPC decompression never traps" (seed: u64, mut t: std.Tape
     let raw = t.bytes(128)
     let d = Decompressor.new()
     let out = std.bytes.Bytes.new()
-    let _ = (try d.decompress_into(raw.view_of(), flags, mut out)).is_ok()
-    assert true
+    if (try d.decompress_into(raw.view_of(), flags, mut out)) is .Ok(n) {
+        assert out.len() == n
+    }
+    let hist_cap = if d.is_64k() { HISTORY_64K } else { HISTORY_8K }
+    assert d.pos() <= hist_cap
 }

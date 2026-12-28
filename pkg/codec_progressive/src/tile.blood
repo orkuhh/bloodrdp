@@ -56,12 +56,8 @@ pub struct TileState {
     pub x: u32
     pub y: u32
     pub pass: u16
-    pub flags: u8
+    pub extrapolate: bool
     pub bit_pos: [codec_rfx.Quant; 3]
-    pub y_quant: codec_rfx.Quant
-    pub cb_quant: codec_rfx.Quant
-    pub cr_quant: codec_rfx.Quant
-    pub prog_quant: [codec_rfx.Quant; 3]
     pub sign: Vec<u8>
     pub current: Vec<i16>
 }
@@ -72,12 +68,8 @@ pub fn TileState.new(x: u32, y: u32) -> TileState {
         x,
         y,
         pass: 0,
-        flags: 0,
+        extrapolate: false,
         bit_pos: [ZERO_QUANT; 3],
-        y_quant: ZERO_QUANT,
-        cb_quant: ZERO_QUANT,
-        cr_quant: ZERO_QUANT,
-        prog_quant: [ZERO_QUANT; 3],
         sign: zero_u8_vec(3 * TILE_PIXELS),
         current: zero_i16_vec(3 * TILE_PIXELS),
     }
@@ -307,6 +299,18 @@ priv fn resolve_quants(reg: Region, blk: TileBlock) -> ([codec_rfx.Quant; 3], [c
     (q, pq.q)
 }
 
+priv fn commit_tile_state(mut t: TileState, bit_pos: [codec_rfx.Quant; 3], mut sc: TileScratch) {
+    t.bit_pos = bit_pos
+    sc.sign = std.mem.replace(mut t.sign, move sc.sign)
+    sc.current = std.mem.replace(mut t.current, move sc.current)
+    codec_rfx.ycbcr_to_rgba(
+        sc.buf.view_of()[0..TILE_PIXELS],
+        sc.buf.view_of()[TILE_PIXELS..2 * TILE_PIXELS],
+        sc.buf.view_of()[2 * TILE_PIXELS..3 * TILE_PIXELS],
+        mut sc.rgba.slice_mut(0, TILE_RGBA_SIZE),
+    )
+}
+
 /// Decodes a `TILE_SIMPLE` or `TILE_FIRST` block into `t` and `sc.rgba`.
 /// Stages `sign` and `current` in `sc` so a failure on any component leaves `t` unchanged.
 priv fn decode_first(
@@ -392,20 +396,8 @@ priv fn decode_first(
     }
 
     t.pass = 1
-    t.flags = blk.flags
-    t.y_quant = q[0]
-    t.cb_quant = q[1]
-    t.cr_quant = q[2]
-    t.prog_quant = p
-    t.bit_pos = bit_pos
-    sc.sign = std.mem.replace(mut t.sign, move sc.sign)
-    sc.current = std.mem.replace(mut t.current, move sc.current)
-    codec_rfx.ycbcr_to_rgba(
-        sc.buf.view_of()[0..TILE_PIXELS],
-        sc.buf.view_of()[TILE_PIXELS..2 * TILE_PIXELS],
-        sc.buf.view_of()[2 * TILE_PIXELS..3 * TILE_PIXELS],
-        mut sc.rgba.slice_mut(0, TILE_RGBA_SIZE),
-    )
+    t.extrapolate = extrapolate
+    commit_tile_state(mut t, bit_pos, mut sc)
 }
 
 /// Decodes a `TILE_UPGRADE` block refining `t` and rendering `sc.rgba`.
@@ -419,6 +411,9 @@ priv fn decode_upgrade(
 ) fails { TileCause } {
     let (q, p) = resolve_quants(reg, blk)?
     let extrapolate = (reg.flags & FLAG_DWT_REDUCE_EXTRAPOLATE) != 0
+    if !extrapolate || !t.extrapolate {
+        fail .Upgrade
+    }
 
     let bit_pos: [codec_rfx.Quant; 3] = [ZERO_QUANT; 3]
     let num_bits: [codec_rfx.Quant; 3] = [ZERO_QUANT; 3]
@@ -475,19 +470,7 @@ priv fn decode_upgrade(
     }
 
     t.pass += 1
-    t.bit_pos = bit_pos
-    t.y_quant = q[0]
-    t.cb_quant = q[1]
-    t.cr_quant = q[2]
-    t.prog_quant = p
-    sc.sign = std.mem.replace(mut t.sign, move sc.sign)
-    sc.current = std.mem.replace(mut t.current, move sc.current)
-    codec_rfx.ycbcr_to_rgba(
-        sc.buf.view_of()[0..TILE_PIXELS],
-        sc.buf.view_of()[TILE_PIXELS..2 * TILE_PIXELS],
-        sc.buf.view_of()[2 * TILE_PIXELS..3 * TILE_PIXELS],
-        mut sc.rgba.slice_mut(0, TILE_RGBA_SIZE),
-    )
+    commit_tile_state(mut t, bit_pos, mut sc)
 }
 
 @inline
@@ -538,6 +521,15 @@ priv fn refill_bit_reader_tail(data: [u8], byte_i: u64, buf: u64, avail: u64) ->
     (b, a, bi)
 }
 
+@inline(always)
+priv fn refill_bits(data: [u8], has8: bool, lim: u64, bi: u64, buf: u64, avail: u64) -> (u64, u64, u64) {
+    if has8 && bi <= lim {
+        fast_refill_u64(data, bi, buf, avail)
+    } else {
+        refill_bit_reader_tail(data, bi, buf, avail)
+    }
+}
+
 /// Slow multi-refill / EOF-bounded unary decoder for nonzero SRL coefficients (`num_bits >= 2`).
 @cold
 priv fn srl_decode_nonzero_slow(
@@ -556,7 +548,7 @@ priv fn srl_decode_nonzero_slow(
     let has8 = dlen >= 8
     let lim = if has8 { dlen - 8 } else { 0 }
     let mag: u32 = mag_init
-    let limit: u32 = (1u32 << num_bits.to_u32()) - 1
+    let limit: u32 = if num_bits >= 32 { 0xFFFFFFFF } else { (1u32 << num_bits.to_u32()) - 1 }
     while mag < limit {
         let rem_i64 = (dlen.to_i64() - bi.to_i64()) * 8 + a.to_i64()
         if rem_i64 <= 0 {
@@ -565,17 +557,10 @@ priv fn srl_decode_nonzero_slow(
         }
         let rem_bits = rem_i64.to_u64()
         if a < 32 {
-            if has8 && bi <= lim && a < 64 {
-                let (nb, na, nbi) = fast_refill_u64(data, bi, b, a)
-                b = nb
-                a = na
-                bi = nbi
-            } else {
-                let (nb, na, nbi) = refill_bit_reader_tail(data, bi, b, a)
-                b = nb
-                a = na
-                bi = nbi
-            }
+            let (nb, na, nbi) = refill_bits(data, has8, lim, bi, b, a)
+            b = nb
+            a = na
+            bi = nbi
         }
         let z = b.leading_zeros()
         let rem_mag = (limit - mag).to_u64()
@@ -611,7 +596,7 @@ priv fn srl_decode_nonzero_slow(
 }
 
 /// Applies one component's SRL and RAW refinement streams (always reduce-extrapolate band order).
-pub fn upgrade_component(
+priv fn upgrade_component(
     mut cur: [i16],
     mut sign: [u8],
     shift: codec_rfx.Quant,
@@ -693,17 +678,10 @@ priv fn upgrade_band_ll(
 
     for i in 0..n {
         if ravail < num_bits {
-            if raw_has8 && rbi <= raw_lim && ravail < 64 {
-                let (nb, na, nbi) = fast_refill_u64(raw_data, rbi, rbuf, ravail)
-                rbuf = nb
-                ravail = na
-                rbi = nbi
-            } else {
-                let (nb, na, nbi) = refill_bit_reader_tail(raw_data, rbi, rbuf, ravail)
-                rbuf = nb
-                ravail = na
-                rbi = nbi
-            }
+            let (nb, na, nbi) = refill_bits(raw_data, raw_has8, raw_lim, rbi, rbuf, ravail)
+            rbuf = nb
+            ravail = na
+            rbi = nbi
         }
         let in_val = (rbuf >> take_shift).to_i32()
         rbuf <<= num_bits
@@ -784,17 +762,10 @@ priv fn upgrade_band_nonll(
                 continue
             }
             if savail < 12 {
-                if srl_has8 && sbi <= srl_lim && savail < 64 {
-                    let (nb, na, nbi) = fast_refill_u64(srl_data, sbi, sbuf, savail)
-                    sbuf = nb
-                    savail = na
-                    sbi = nbi
-                } else {
-                    let (nb, na, nbi) = refill_bit_reader_tail(srl_data, sbi, sbuf, savail)
-                    sbuf = nb
-                    savail = na
-                    sbi = nbi
-                }
+                let (nb, na, nbi) = refill_bits(srl_data, srl_has8, srl_lim, sbi, sbuf, savail)
+                sbuf = nb
+                savail = na
+                sbi = nbi
             }
             if !mode {
                 let bit = sbuf >> 63
@@ -833,17 +804,10 @@ priv fn upgrade_band_nonll(
                 sv = if sign_bit != 0 { -1 } else { 1 }
             } else {
                 if savail < 32 {
-                    if srl_has8 && sbi <= srl_lim && savail < 64 {
-                        let (nb, na, nbi) = fast_refill_u64(srl_data, sbi, sbuf, savail)
-                        sbuf = nb
-                        savail = na
-                        sbi = nbi
-                    } else {
-                        let (nb, na, nbi) = refill_bit_reader_tail(srl_data, sbi, sbuf, savail)
-                        sbuf = nb
-                        savail = na
-                        sbi = nbi
-                    }
+                    let (nb, na, nbi) = refill_bits(srl_data, srl_has8, srl_lim, sbi, sbuf, savail)
+                    sbuf = nb
+                    savail = na
+                    sbi = nbi
                 }
                 let rem_i64 = (srl_len.to_i64() - sbi.to_i64()) * 8 + savail.to_i64()
                 let z = sbuf.leading_zeros()

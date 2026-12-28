@@ -116,13 +116,13 @@ priv fn check_vector_both(src: [u8], w: u64, h: u64) fails { Error } {
     let d2 = Decoder.new()
     let img2 = make_image(w, h, 0)
     d2.decompress_into(mut img2.slice_mut(0, img2.len()), w * 4, nul, w, h)?
+    assert img1.view_of().eq(img2.view_of())
 }
 
 test "FreeRDP example2, example3, example4 decode with and without trailing NUL" {
     check_vector_both(EXAMPLE2, 78, 17)?
     check_vector_both(EXAMPLE3, 64, 24)?
     check_vector_both(EXAMPLE4, 7, 15)?
-    assert true
 }
 
 test "example1 glyph hit, replay, and empty cache rejection" {
@@ -494,20 +494,13 @@ test "bad dimensions, strides, and destination buffer sizes rejected" {
     assert (try d.decompress_into(mut buf_ok.slice_mut(0, buf_ok.len()), std.u64.MAX, EXAMPLE2, 2, 2)) is .Err(.InvalidStride { .. })
 }
 
-priv fn log2_floor_test(n: u64) -> u64 {
-    if n <= 1 {
-        0
-    } else {
-        63 - n.leading_zeros()
-    }
-}
-
 test "invariant INV-CODEC-3: exhaustive RLEX index pairs and dataLen confinement" {
     let d = Decoder.new()
     let dst = make_image(1, 1, 0)
     let pkt = std.Vec.zeroed_u8(2 + 12 + 13 + 1 + 127 * 3 + 2)
     for palette_count in 1..=127u64 {
-        let num_bits = log2_floor_test(palette_count - 1) + 1
+        let num_bits = bit_len_nonzero_min1(palette_count - 1)
+        if palette_count == 1 { num_bits = 1 }
         assert num_bits >= 1 && num_bits <= 7
         let stop_mask = (1u64 << num_bits.to_u32()) - 1
         let suite_mask = (1u64 << (8 - num_bits).to_u32()) - 1
@@ -635,7 +628,6 @@ test "truncated prefixes and mutated vectors never trap" {
         shared.has_seq = true
         let _ = try shared.decompress_into(mut dst.slice_mut(0, need), stride, noise.view_of()[0..len], tw, th)
     }
-    assert true
 }
 
 test "property: arbitrary ClearCodec bytes and dimensions never trap" {
@@ -736,8 +728,18 @@ test "fuzz untrusted ClearCodec bytes never trap" (seed: u64, mut t: std.Tape) {
     let w = t.uint_span(1, 16)
     let h = t.uint_span(1, 16)
     let raw = t.bytes(160)
-    let dst = std.Vec.zeroed_u8(w * h * 4)
+    let row_bytes = w * 4
+    let stride = row_bytes + 8
+    let dst = std.Vec.zeroed_u8(stride * h)
+    for i in 0..dst.len() {
+        dst[i] = 0xA5
+    }
     let d = Decoder.new()
-    let _ = (try d.decompress_into(mut dst.slice_mut(0, dst.len()), w * 4, raw.view_of(), w, h)).is_ok()
-    assert dst.len() == w * h * 4
+    let _ = try d.decompress_into(mut dst.slice_mut(0, dst.len()), stride, raw.view_of(), w, h)
+    for y in 0..h {
+        let pad_start = y * stride + row_bytes
+        for x in 0..8u64 {
+            assert dst[pad_start + x] == 0xA5
+        }
+    }
 }

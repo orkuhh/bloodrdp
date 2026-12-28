@@ -103,6 +103,14 @@ pub fn apply_pcm_volume_into(
     true
 }
 
+priv fn copy_bytes_vec(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    if data.len() > 0 {
+        out.push_bytes(data)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
 /// Applies RDPSND per-channel linear gain (`0x0000` muted .. `0xFFFF` unity) to 8-bit
 /// unsigned or 16-bit signed little-endian PCM bytes. Out-of-range `bits_per_sample`
 /// values return `data` copied verbatim; `channels` is clamped to `0..=2`.
@@ -114,11 +122,7 @@ pub fn apply_pcm_volume(
     volume_right: u16,
 ) -> Vec<u8> {
     if bits_per_sample != 8 && bits_per_sample != 16 {
-        let out = std.bytes.Bytes.with_capacity(data.len())
-        if data.len() > 0 {
-            out.push_bytes(data)
-        }
-        return std.bytes.Bytes.into_vec(move out)
+        return copy_bytes_vec(data)
     }
     let ch: u16 = if channels < 0 {
         0
@@ -132,10 +136,6 @@ pub fn apply_pcm_volume(
     if apply_pcm_volume_into(mut dst, data, bits_per_sample.to_u16(), ch, vol) {
         std.bytes.Bytes.into_vec(move dst)
     } else {
-        let out = std.bytes.Bytes.with_capacity(data.len())
-        if data.len() > 0 {
-            out.push_bytes(data)
-        }
-        std.bytes.Bytes.into_vec(move out)
+        copy_bytes_vec(data)
     }
 }

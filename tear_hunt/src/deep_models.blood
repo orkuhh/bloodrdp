@@ -125,15 +125,24 @@ priv fn deep_rfx_act(mut st: DeepRfxState, op: str) {
             st.last_fail_msg = "valid_frame_1 unexpectedly failed to parse"
         }
     } else if op == "fail_frame_2_bad_tile" {
-        // Put frame_idx=2 and a bad tile (or truncated TS_RFX_TILE inside tileset after valid FRAME_BEGIN + REGION)
+        // Flip the first byte of the trailing tileset data so header/extension lengths stay valid
+        // and the error occurs during tile decoding.
         let msg = build_rfx_real_msg(2, 64, 64, true)
-        // Corrupt the last 2 bytes of the tileset to force an error during decode or parse
         let n = msg.len()
-        let cut = msg[0..n - 10]
+        let corrupt = msg.clone()
+        // Corrupt TS_RFX_TILE's y_len (right before the 6 RLGR bytes and 8-byte FRAME_END)
+        // so outer extension/tile lengths stay valid and parsing fails inside tile decoding.
+        if n > 20 {
+            corrupt[n - 20] = 0xFF
+            corrupt[n - 19] = 0xFF
+        }
         let prev_tiles = st.frame.tiles.len()
         let prev_idx = st.frame.frame_idx
-        let res = try codec_rfx.parse_rfx_message_into(cut, mut st.ctx, mut st.frame)
-        if res.is_err() && prev_tiles > 0 && st.frame.frame_idx != prev_idx && st.frame.tiles.len() > 0 {
+        let res = try codec_rfx.parse_rfx_message_into(corrupt.view_of(), mut st.ctx, mut st.frame)
+        if res.is_ok() {
+            st.last_fail_name = "rfx-bad-tile-accepted"
+            st.last_fail_msg = "fail_frame_2_bad_tile unexpectedly succeeded"
+        } else if prev_tiles > 0 && st.frame.frame_idx != prev_idx && st.frame.tiles.len() > 0 {
             st.last_fail_name = "rfx-error-leaves-mixed-frame-state"
             st.last_fail_msg = "parse_rfx_message_into failed: frame_idx updated from $prev_idx to ${st.frame.frame_idx} while frame.tiles kept ${st.frame.tiles.len()} stale tile(s)"
         }
@@ -141,7 +150,10 @@ priv fn deep_rfx_act(mut st: DeepRfxState, op: str) {
         let msg = build_rfx_real_msg(3, 0, 64, false)
         let prev_tiles = st.frame.tiles.len()
         let res = try codec_rfx.parse_rfx_message_into(msg.view_of(), mut st.ctx, mut st.frame)
-        if res.is_err() && prev_tiles > 0 && st.frame.rects.len() == 0 && st.frame.tiles.len() > 0 {
+        if res.is_ok() {
+            st.last_fail_name = "rfx-bad-dims-accepted"
+            st.last_fail_msg = "fail_frame_3_bad_dims unexpectedly succeeded"
+        } else if prev_tiles > 0 && st.frame.rects.len() == 0 && st.frame.tiles.len() > 0 {
             st.last_fail_name = "rfx-error-clears-rects-keeps-tiles"
             st.last_fail_msg = "parse_rfx_message_into failed on bad dims yet cleared rects while leaving ${st.frame.tiles.len()} stale tile(s)"
         }
@@ -150,8 +162,9 @@ priv fn deep_rfx_act(mut st: DeepRfxState, op: str) {
         let b = std.bytes.Bytes.from_vec(move msg)
         b.push_bytes([0xDEu8, 0xAD, 0xBE])
         let res = try codec_rfx.parse_rfx_message_into(b.view_of(), mut st.ctx, mut st.frame)
-        if res.is_ok() {
-            // Document if trailing < 6 bytes are silently ignored
+        if res.is_err() {
+            st.last_fail_name = "rfx-trailing-3b-rejected"
+            st.last_fail_msg = "parse_rfx_message_into rejected 3 trailing padding bytes"
         }
     }
     if st.bug_planted && op == "valid_frame_1" {
@@ -324,13 +337,7 @@ priv fn deep_rdp_choices(st: DeepRdpState) -> str {
         push_choice(mut out, mut first, "static_map_added_late", 1)
     } else if st.mode == "rdpsnd" {
         push_choice(mut out, mut first, "rdpsnd_during_caps_exchange", 1)
-    } else if st.mode == "gfx" {
-        push_choice(mut out, mut first, "gfx_data_first_overwrite", 1)
     } else {
-        push_choice(mut out, mut first, "bw_elapsed_u32_wrap", 2)
-        push_choice(mut out, mut first, "demand_active_65535", 2)
-        push_choice(mut out, mut first, "static_map_added_late", 2)
-        push_choice(mut out, mut first, "rdpsnd_during_caps_exchange", 2)
         push_choice(mut out, mut first, "gfx_data_first_overwrite", 1)
     }
     out.push_str("]}")
@@ -360,7 +367,15 @@ priv fn deep_rdp_act(mut st: DeepRdpState, op: str) {
                 }
             }
         } else if op == "demand_active_65535" {
-            let bmp = (try pdu.CapabilitySet.Bitmap(pdu.BitmapCapabilitySet.new(65535, 65535)).serialize()).ok() ?? []
+            let bmp = match (try pdu.CapabilitySet.Bitmap(pdu.BitmapCapabilitySet.new(65535, 65535)).serialize()) {
+                .Ok(v) => v
+                .Err(_) => {
+                    st.last_fail_name = "deep-rdp-bmp-serialize-failed"
+                    st.last_fail_msg = "failed to serialize BitmapCapabilitySet"
+                    rdp.Client.abort(move c)
+                    return
+                }
+            }
             let b = std.bytes.Bytes.with_capacity(64)
             let source = b"RDP\x00"
             b.push_u16_le(0) // placeholder totalLength
@@ -395,7 +410,13 @@ priv fn deep_rdp_act(mut st: DeepRdpState, op: str) {
             c.channel_id_map.insert(audio.CHANNEL_RDPSND.clone(), 1007)
             c.rebuild_static_by_id()
             // Build an MCS SendDataIndication on channel 1007 wrapping an RDPSND Close PDU.
-            let snd = audio.build_channel_pdu(audio.MSG_CLOSE, b"")
+            let snd = match (try audio.build_channel_pdu(audio.MSG_CLOSE, b"")) {
+                .Ok(v) => v
+                .Err(_) => {
+                    rdp.Client.abort(move c)
+                    return
+                }
+            }
             let mcs_pdu = std.bytes.Bytes.with_capacity(8 + snd.len())
             mcs_pdu.push_byte(mcs.APP_SEND_DATA_INDICATION << 2)
             mcs_pdu.push_u16_be(0)
@@ -791,7 +812,6 @@ priv fn zgfx_make_raw_token_seg(prefix_lit: u8, raw_bytes: [u8]) -> Vec<u8> {
 
 priv struct DeepZgfxRingState {
     priv dec: codec_zgfx.Decompressor
-    priv expected: Vec<u8>
     priv last_fail_name: str
     priv last_fail_msg: str
     priv bug_planted: bool
@@ -800,7 +820,6 @@ priv struct DeepZgfxRingState {
 pub fn DeepZgfxRingState.new(bug: Option<str>) -> DeepZgfxRingState {
     DeepZgfxRingState {
         dec: codec_zgfx.Decompressor.new(),
-        expected: std.Vec.zeroed_u8(0),
         last_fail_name: "",
         last_fail_msg: "",
         bug_planted: bug is .Some("planted-deep-zgfx-ring"),
@@ -838,15 +857,6 @@ priv fn deep_zgfx_ring_act(mut st: DeepZgfxRingState, op: str) {
                 return
             }
         }
-        // Now verify pos wrapped cleanly and a distance=65000 match returns chunk bytes!
-        let mseg = std.bytes.Bytes.with_capacity(32)
-        mseg.push_byte(codec_zgfx.SEGMENTED_SINGLE)
-        mseg.push_byte(codec_zgfx.PACKET_COMPRESSED)
-        let acc: u64 = 0
-        let nb: u64 = 0
-        // Distance 65000: prefix 1 1110000 (8 bits) base 0x14D6? No, just use distance=2 with 2 literals across wrap boundary.
-        let _ = acc
-        let _ = nb
         // Test short overlap match (distance=1, 2, 4, 5) right after ring wrap!
         let lseg = std.bytes.Bytes.with_capacity(32)
         lseg.push_byte(codec_zgfx.SEGMENTED_SINGLE)
@@ -928,19 +938,13 @@ priv const DEEP_PM: [u8; 48] = [
     0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F,
 ]
 
-priv const DEEP_ENC_KEY: [u8; 16] = [
-    0xD2, 0x02, 0x1D, 0xA2, 0xC7, 0x9F, 0x6E, 0x97, 0xFB, 0xD7, 0xAC, 0x93, 0x5D, 0x9D, 0x79, 0xA0,
-]
-
-priv const DEEP_MAC_SALT: [u8; 16] = [
-    0x18, 0x00, 0x41, 0x0B, 0x69, 0x4A, 0xDF, 0xA1, 0xBE, 0xA6, 0xB6, 0xD8, 0xA0, 0xF2, 0x36, 0xC2,
-]
+priv const DEEP_CH_ENC: [u8; 4] = [0x06, 0x3A, 0xC0, 0x4A]
 
 priv const DEEP_CH_MAC: [u8; 16] = [
-    0x30, 0x75, 0x8B, 0xDF, 0x31, 0xC3, 0x27, 0x0D, 0x3A, 0x83, 0x3B, 0xE3, 0x16, 0x25, 0xC3, 0x1C,
+    0x64, 0x39, 0x8A, 0xC3, 0x74, 0x20, 0x1A, 0x72, 0xB5, 0x5A, 0xCB, 0x70, 0x80, 0xFA, 0xBC, 0x48,
 ]
 
-priv fn deep_make_lic_req(bad_cert: bool) -> Vec<u8> {
+priv fn deep_make_lic_req(bad_cert: bool) -> Vec<u8> fails { licensing.Error } {
     let blob = std.bytes.Bytes.with_capacity(84)
     blob.push_u32_le(0x3141_5352) // RSA_MAGIC ("RSA1" LE)
     blob.push_u32_le(64)
@@ -956,7 +960,7 @@ priv fn deep_make_lic_req(bad_cert: bool) -> Vec<u8> {
     cert.push_u32_le(1) // CERT_CHAIN_VERSION_1
     cert.push_u32_le(1)
     cert.push_u32_le(1)
-    cert.push_u16_le(licensing.BB_RANDOM_BLOB)
+    cert.push_u16_le(licensing.BB_RSA_KEY_BLOB)
     cert.push_u16_le(blob.len().to_u16())
     cert.push_bytes(blob.view_of())
 
@@ -971,22 +975,19 @@ priv fn deep_make_lic_req(bad_cert: bool) -> Vec<u8> {
     body.push_u16_le(0x0003)
     body.push_u16_le(cert.len().to_u16())
     body.push_bytes(cert.view_of())
-    (try licensing.encode_licensing_pdu(licensing.LICENSE_REQUEST, body.view_of())).ok() ?? []
+    licensing.encode_licensing_pdu(licensing.LICENSE_REQUEST, body.view_of())?
 }
 
-priv fn deep_make_challenge(tamper: bool) -> Vec<u8> {
-    let ch: [u8; 4] = [0x01, 0x02, 0x03, 0x04]
-    // Encrypt with RC4(DEEP_ENC_KEY) — Wait: just check bad MAC on arbitrary ciphertext if tamper=true,
-    // or use licensing.encode_licensing_pdu with raw challenge test? Without exposing rc4_crypt, we test tamper & check!
+priv fn deep_make_challenge(tamper: bool) -> Vec<u8> fails { licensing.Error } {
     let body = std.bytes.Bytes.with_capacity(32)
     body.push_u32_le(0)
     body.push_u16_le(licensing.BB_ENCRYPTED_DATA_BLOB)
     body.push_u16_le(4)
-    body.push_bytes(ch)
+    body.push_bytes(DEEP_CH_ENC)
     for i in 0..16u64 {
         body.push_byte(if tamper && i == 0 { DEEP_CH_MAC[i] ^ 0xFF } else { DEEP_CH_MAC[i] })
     }
-    (try licensing.encode_licensing_pdu(licensing.LICENSE_PLATFORM_CHALLENGE, body.view_of())).ok() ?? []
+    licensing.encode_licensing_pdu(licensing.LICENSE_PLATFORM_CHALLENGE, body.view_of())?
 }
 
 priv struct DeepLicRsaState {
@@ -1021,7 +1022,14 @@ priv fn deep_lic_rsa_choices() -> str {
 
 priv fn deep_lic_rsa_act(mut st: DeepLicRsaState, op: str) {
     if op == "valid_req" {
-        let pdu = deep_make_lic_req(false)
+        let pdu = match (try deep_make_lic_req(false)) {
+            .Ok(v) => v
+            .Err(_) => {
+                st.last_fail_name = "lic-rsa-encode-req-failed"
+                st.last_fail_msg = "failed to encode valid LICENSE_REQUEST"
+                return
+            }
+        }
         let r = try st.sm.handle_pdu_with_random(pdu.view_of(), "alice", "host", DEEP_CRAND, DEEP_PM)
         if r.is_ok() {
             st.has_keys = true
@@ -1030,24 +1038,56 @@ priv fn deep_lic_rsa_act(mut st: DeepLicRsaState, op: str) {
             st.last_fail_msg = "valid 512-bit RSA LICENSE_REQUEST failed"
         }
     } else if op == "bad_even_mod_req" {
-        let pdu = deep_make_lic_req(true)
+        let pdu = match (try deep_make_lic_req(true)) {
+            .Ok(v) => v
+            .Err(_) => {
+                st.last_fail_name = "lic-rsa-encode-req-failed"
+                st.last_fail_msg = "failed to encode even-mod LICENSE_REQUEST"
+                return
+            }
+        }
         let r = try st.sm.handle_pdu_with_random(pdu.view_of(), "alice", "host", DEEP_CRAND, DEEP_PM)
         if r.is_ok() {
             st.last_fail_name = "lic-rsa-accepted-even-mod"
             st.last_fail_msg = "LICENSE_REQUEST accepted even RSA modulus"
         }
     } else if op == "tampered_challenge" {
-        let pdu = deep_make_challenge(true)
+        let pdu = match (try deep_make_challenge(true)) {
+            .Ok(v) => v
+            .Err(_) => {
+                st.last_fail_name = "lic-rsa-encode-ch-failed"
+                st.last_fail_msg = "failed to encode tampered PLATFORM_CHALLENGE"
+                return
+            }
+        }
+        let had_keys = st.has_keys
         let r = try st.sm.handle_pdu_with_random(pdu.view_of(), "alice", "host", DEEP_CRAND, DEEP_PM)
         if r.is_ok() {
             st.last_fail_name = "lic-rsa-accepted-bad-mac"
             st.last_fail_msg = "PLATFORM_CHALLENGE accepted tampered MAC"
+        } else if had_keys && !(r is .Err(.BadMac)) {
+            st.last_fail_name = "lic-rsa-tampered-wrong-err"
+            st.last_fail_msg = "tampered PLATFORM_CHALLENGE did not fail with BadMac"
         }
     } else if op == "wipe" {
+        let valid_pdu = match (try deep_make_challenge(false)) {
+            .Ok(v) => v
+            .Err(_) => {
+                st.last_fail_name = "lic-rsa-encode-ch-failed"
+                st.last_fail_msg = "failed to encode valid PLATFORM_CHALLENGE"
+                return
+            }
+        }
+        if st.has_keys {
+            let ok_r = try st.sm.handle_pdu_with_random(valid_pdu.view_of(), "alice", "host", DEEP_CRAND, DEEP_PM)
+            if ok_r.is_err() {
+                st.last_fail_name = "lic-rsa-valid-challenge-failed"
+                st.last_fail_msg = "valid PLATFORM_CHALLENGE failed before wipe()"
+            }
+        }
         st.sm.wipe()
         st.has_keys = false
-        let pdu = deep_make_challenge(false)
-        let r = try st.sm.handle_pdu_with_random(pdu.view_of(), "alice", "host", DEEP_CRAND, DEEP_PM)
+        let r = try st.sm.handle_pdu_with_random(valid_pdu.view_of(), "alice", "host", DEEP_CRAND, DEEP_PM)
         if r.is_ok() {
             st.last_fail_name = "lic-rsa-accepted-after-wipe"
             st.last_fail_msg = "PLATFORM_CHALLENGE succeeded after wipe()"

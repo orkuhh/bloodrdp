@@ -48,45 +48,27 @@ priv fn Client.decompress_fastpath_multi(mut c: Client, data: [u8]) -> Vec<u8> f
     let has_out = false
     c.fp_out_buf.clear()
     let fp_dbuf = std.mem.replace(mut c.fp_decomp_buf, std.bytes.Bytes.new())
+    defer { restore_reusable_buf(mut c.fp_decomp_buf, move fp_dbuf, MAX_DECOMPRESS_BUF_RETAIN) }
 
     while pos < data.len() {
         let rem = data[pos..data.len()]
-        let hdr = rem[0]
-        if ((hdr >> 6) & 0x02) == 0 {
-            if rem.len() < 3 {
-                restore_reusable_buf(mut c.fp_decomp_buf, move fp_dbuf, MAX_DECOMPRESS_BUF_RETAIN)
-                fail Error.FastPath(fastpath.Error.Malformed { msg: "short fast-path update" })
-            }
-            let n = 3 + std.bytes.load_u16_le(rem, 1).to_u64()
-            if rem.len() < n {
-                restore_reusable_buf(mut c.fp_decomp_buf, move fp_dbuf, MAX_DECOMPRESS_BUF_RETAIN)
-                fail Error.FastPath(fastpath.Error.Malformed { msg: "short fast-path update" })
-            }
+        let (hdr, p_start, p_end, n) = match (try fastpath.next_update_range(rem)) {
+            .Ok(v) => v
+            .Err(err) => fail Error.FastPath(err)
+        }
+        if (hdr.compression & fastpath.COMPRESSION_USED) == 0 {
             if has_out {
                 c.fp_out_buf.push_bytes(rem[0..n])
             }
             pos += n
             continue
         }
-        if rem.len() < 4 {
-            restore_reusable_buf(mut c.fp_decomp_buf, move fp_dbuf, MAX_DECOMPRESS_BUF_RETAIN)
-            fail Error.FastPath(fastpath.Error.Malformed { msg: "short fast-path update" })
-        }
-        let flags = rem[1]
-        let n = 4 + std.bytes.load_u16_le(rem, 2).to_u64()
-        if rem.len() < n {
-            restore_reusable_buf(mut c.fp_decomp_buf, move fp_dbuf, MAX_DECOMPRESS_BUF_RETAIN)
-            fail Error.FastPath(fastpath.Error.Malformed { msg: "short fast-path update" })
-        }
         fp_dbuf.clear()
-        if (try c.bulk.decompress_into(rem[4..n], flags, mut fp_dbuf)) is .Err(err) {
-            restore_reusable_buf(mut c.fp_decomp_buf, move fp_dbuf, MAX_DECOMPRESS_BUF_RETAIN)
+        if (try c.bulk.decompress_into(rem[p_start..p_end], hdr.compression_flags, mut fp_dbuf)) is .Err(err) {
             fail Error.Mppc(err)
         }
         if fp_dbuf.len() > 0xFFFF {
-            let bad_len = fp_dbuf.len()
-            restore_reusable_buf(mut c.fp_decomp_buf, move fp_dbuf, MAX_DECOMPRESS_BUF_RETAIN)
-            fail Error.FastPath(fastpath.Error.TooBigPacket { length: bad_len })
+            fail Error.FastPath(fastpath.Error.TooBigPacket { length: fp_dbuf.len() })
         }
         if !has_out {
             c.fp_out_buf.reserve(data.len() * 2)
@@ -95,7 +77,7 @@ priv fn Client.decompress_fastpath_multi(mut c: Client, data: [u8]) -> Vec<u8> f
             }
             has_out = true
         }
-        c.fp_out_buf.push_byte(hdr & ~0xC0)
+        c.fp_out_buf.push_byte(rem[0] & ~0xC0)
         c.fp_out_buf.push_u16_le(fp_dbuf.len().to_u16())
         if fp_dbuf.len() > 0 {
             c.fp_out_buf.push_bytes(fp_dbuf.view_of())
@@ -103,7 +85,6 @@ priv fn Client.decompress_fastpath_multi(mut c: Client, data: [u8]) -> Vec<u8> f
         pos += n
     }
 
-    restore_reusable_buf(mut c.fp_decomp_buf, move fp_dbuf, MAX_DECOMPRESS_BUF_RETAIN)
     if !has_out {
         return copy_slice_vec(data)
     }
@@ -133,8 +114,12 @@ pub fn Client.decompress_slowpath(mut c: Client, data: [u8]) -> Vec<u8> fails { 
         .Err(err) => fail Error.Mppc(err)
     }
     let need = SHARE_DATA_HEADER_LEN + decomp_len
-    let capped = if need > 0xFFFF { 0xFFFFu16 } else { need.to_u16() }
-    out.put_u16_le(0, capped)
+    if need > 0xFFFF {
+        fail Error.Pdu(pdu.Error.Overflow {
+            msg: "decompressed slow-path PDU too large: $need bytes",
+        })
+    }
+    out.put_u16_le(0, need.to_u16())
     out.set(15, 0)
     out.put_u16_le(16, 0)
     std.bytes.Bytes.into_vec(move out)
@@ -142,7 +127,7 @@ pub fn Client.decompress_slowpath(mut c: Client, data: [u8]) -> Vec<u8> fails { 
 
 /// Normalizes a slow-path graphics update (`Bitmap`, `Palette`, `Synchronize`) into
 /// fast-path update framing `[code:1][size:2 LE][updateType:2 LE][data...]`.
-pub fn Client.build_slowpath_update(mut c: Client, update_type: u16, update_data: [u8]) -> Option<Vec<u8>>
+priv fn build_slowpath_update(update_type: u16, update_data: [u8]) -> Option<Vec<u8>>
     fails { Error } {
     let fp_code: u8 = match update_type {
         SLOW_PATH_UPDATE_TYPE_BITMAP => FASTPATH_UPDATE_CODE_BITMAP
@@ -179,6 +164,10 @@ pub fn Client.handle_slowpath_data(mut c: Client, channel_id: u16, data: [u8]) -
     if pdu_type.is_deactivate_all() {
         fail Error.Pdu(pdu.Error.DeactivateAll)
     }
+    if !(pdu_type is .Data) {
+        std.Log.debug("Slow-path: ignoring non-data pduType=${pdu_type.to_u16()}")
+        return .None
+    }
     if data.len() < SHARE_DATA_HEADER_LEN {
         fail Error.Pdu(pdu.Error.Truncated {
             need: SHARE_DATA_HEADER_LEN,
@@ -193,7 +182,7 @@ pub fn Client.handle_slowpath_data(mut c: Client, channel_id: u16, data: [u8]) -
             fail Error.Pdu(pdu.Error.Truncated { need: 2, got: body.len(), context: "SlowPathUpdateType" })
         }
         let update_type = std.bytes.load_u16_le(body, 0)
-        if c.build_slowpath_update(update_type, body[2..body.len()])? is .Some(fp_data) {
+        if build_slowpath_update(update_type, body[2..body.len()])? is .Some(fp_data) {
             return .Some(Update { data: fp_data, reactivated: false })
         }
         return .None
@@ -254,12 +243,6 @@ pub fn Client.process_x224_payload(mut c: Client, channel_id: u16, payload: [u8]
     c.handle_slowpath_data(channel_id, decomp)?
 }
 
-/// Decompresses and wraps an inbound Fast-Path update payload (headless/unit-testable entry point).
-pub fn Client.process_fastpath_payload(mut c: Client, data: [u8]) -> Update fails { Error } {
-    let decompressed = c.decompress_fastpath(data)?
-    Update { data: decompressed, reactivated: false }
-}
-
 // Decode one transport frame. Both public receive APIs share this path, including
 // the reactivation handshake and scratch-buffer recovery on early returns.
 priv fn Client.read_one_update(mut c: Client) -> Option<Update>
@@ -270,7 +253,6 @@ priv fn Client.read_one_update(mut c: Client) -> Option<Update>
     c.pdus_read += 1
     let rx = std.mem.replace(mut c.rx_buf, std.bytes.Bytes.new())
     defer { restore_reusable_buf(mut c.rx_buf, move rx, MAX_DECOMPRESS_BUF_RETAIN) }
-    rx.clear()
     if proto.is_x224() {
         let ch_id = c.receive_mcs_into(mut rx)?
         return try {
@@ -284,7 +266,7 @@ priv fn Client.read_one_update(mut c: Client) -> Option<Update>
         }
     }
     c.receive_fastpath_into(mut rx)?
-    .Some(c.process_fastpath_payload(rx.view_of())?)
+    .Some(Update { data: c.decompress_fastpath(rx.view_of())?, reactivated: false })
 }
 
 /// Reads the next screen update from the server, transparently handling virtual channels,

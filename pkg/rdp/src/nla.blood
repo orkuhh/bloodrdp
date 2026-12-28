@@ -1,9 +1,6 @@
 namespace rdp
 
-priv fn decode_ts_req_length(head: [u8; 2], len_bytes: [u8]) -> u64 fails { Error } {
-    if head[0] != 0x30 {
-        fail Error.NlaFailed { msg: "NLA: expected a TSRequest, got ${format_hex_u32(head[0].to_u32())}" }
-    }
+priv fn decode_ts_req_length(head: [u8; 2], len_bytes: [u8]) -> u64 {
     if (head[1] & 0x80) == 0 {
         return head[1].to_u64()
     }
@@ -14,26 +11,32 @@ priv fn decode_ts_req_length(head: [u8; 2], len_bytes: [u8]) -> u64 fails { Erro
     size
 }
 
+priv fn parse_ts_req_head(head: [u8; 2]) -> u64 fails { Error } {
+    if head[0] != 0x30 {
+        fail Error.NlaFailed { msg: "NLA: expected a TSRequest, got ${format_hex_u32(head[0].to_u32())}" }
+    }
+    if (head[1] & 0x80) == 0 {
+        return 0
+    }
+    let n = (head[1] & 0x7F).to_u64()
+    if n == 0 || n > 3 {
+        fail Error.NlaFailed { msg: "NLA: bad TSRequest length" }
+    }
+    n
+}
+
 /// Reads one DER SEQUENCE `TSRequest` over `Client`'s unified plain stream, enforcing `max_size`.
 pub fn Client.read_nla_message(mut c: Client, max_size: u64) -> Vec<u8>
     needs { wire.Transport }
     fails { Error } {
     let head: [u8; 2] = [0; 2]
     c.read_exact_plain_buf(mut head)?
-    if head[0] != 0x30 {
-        fail Error.NlaFailed { msg: "NLA: expected a TSRequest, got ${format_hex_u32(head[0].to_u32())}" }
-    }
+    let len_count = parse_ts_req_head(head)?
     let len_buf: [u8; 4] = [0; 4]
-    let len_count: u64 = 0
-    if (head[1] & 0x80) != 0 {
-        let n = (head[1] & 0x7F).to_u64()
-        if n == 0 || n > 3 {
-            fail Error.NlaFailed { msg: "NLA: bad TSRequest length" }
-        }
-        c.read_exact_plain_buf(mut len_buf[0..n])?
-        len_count = n
+    if len_count > 0 {
+        c.read_exact_plain_buf(mut len_buf[0..len_count])?
     }
-    let size = decode_ts_req_length(head, len_buf[0..len_count])?
+    let size = decode_ts_req_length(head, len_buf[0..len_count])
     if size > max_size {
         fail Error.NlaFailed { msg: "NLA message exceeds max size ($size bytes)" }
     }
@@ -52,21 +55,12 @@ pub fn read_nla_message_from_bytes(src: [u8], max_size: u64) -> (Vec<u8>, u64) f
         fail Error.NlaFailed { msg: "NLA: truncated TSRequest header" }
     }
     let head: [u8; 2] = [src[0], src[1]]
-    if head[0] != 0x30 {
-        fail Error.NlaFailed { msg: "NLA: expected a TSRequest, got ${format_hex_u32(head[0].to_u32())}" }
+    let n = parse_ts_req_head(head)?
+    let pos: u64 = 2 + n
+    if src.len() < pos {
+        fail Error.NlaFailed { msg: "NLA: truncated TSRequest length" }
     }
-    let pos: u64 = 2
-    if (head[1] & 0x80) != 0 {
-        let n = (head[1] & 0x7F).to_u64()
-        if n == 0 || n > 3 {
-            fail Error.NlaFailed { msg: "NLA: bad TSRequest length" }
-        }
-        if src.len() < 2 + n {
-            fail Error.NlaFailed { msg: "NLA: truncated TSRequest length" }
-        }
-        pos = 2 + n
-    }
-    let size = decode_ts_req_length(head, src[2..pos])?
+    let size = decode_ts_req_length(head, src[2..pos])
     if size > max_size {
         fail Error.NlaFailed { msg: "NLA message exceeds max size ($size bytes)" }
     }
@@ -88,7 +82,7 @@ pub fn Client.read_ts_request_error(mut c: Client) -> Error
     }
     let ts = match (try auth.decode_ts_request(msg)) {
         .Ok(v) => v
-        .Err(_) => return Error.NlaFailed { msg: "NLA: the server refused the credentials" }
+        .Err(err) => return Error.NlaFailed { msg: "NLA: the server refused the credentials: ${err.message()}" }
     }
     if ts.error_code == 0 {
         return Error.NlaFailed { msg: "NLA: the server refused the credentials" }
@@ -99,13 +93,7 @@ pub fn Client.read_ts_request_error(mut c: Client) -> Error
 priv fn get_tls_peer_materials(c: Client) -> (Vec<u8>, Vec<u8>) fails { Error } {
     match c.tls {
         .Tls(sess) => {
-            let cert_v = sess.peer_cert_der()
-            let pk_v = sess.peer_public_key()
-            let cert_b = std.bytes.Bytes.with_capacity(cert_v.len())
-            if cert_v.len() > 0 { cert_b.push_bytes(cert_v) }
-            let pk_b = std.bytes.Bytes.with_capacity(pk_v.len())
-            if pk_v.len() > 0 { pk_b.push_bytes(pk_v) }
-            (std.bytes.Bytes.into_vec(move cert_b), std.bytes.Bytes.into_vec(move pk_b))
+            (copy_slice_vec(sess.peer_cert_der()), copy_slice_vec(sess.peer_public_key()))
         }
         .Plain => fail Error.NlaFailed { msg: "NLA: connection is not TLS" }
     }
@@ -196,7 +184,10 @@ pub fn Client.run_credssp_exchange(mut c: Client, peer_cert_der: [u8], pub_key: 
         fail Error.NlaFailed { msg: "NLA: server certificate missing SubjectPublicKey" }
     }
     let pub_key_data = if negotiated_version >= 5 {
-        auth.compute_client_pub_key_auth(negotiated_version, pub_key, binding_nonce)
+        match (try auth.compute_client_pub_key_auth(negotiated_version, pub_key, binding_nonce)) {
+            .Ok(v) => v
+            .Err(err) => fail Error.Auth(err)
+        }
     } else {
         copy_slice_vec(pub_key)
     }

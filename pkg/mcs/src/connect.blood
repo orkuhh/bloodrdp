@@ -9,8 +9,9 @@ pub struct ConnectResponse {
     pub gcc: gcc.ConferenceCreateResponse
 }
 
-/// Encodes an MCS Connect Initial PDU wrapping GCC `user_data` into `out`.
-pub fn encode_connect_initial_into(user_data: [u8], mut out: std.bytes.Bytes) fails { Error } {
+/// Encodes an MCS Connect Initial PDU wrapping GCC `user_data` into a new `Vec<u8>`.
+pub fn encode_connect_initial(user_data: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(112 + user_data.len())
     let body = std.bytes.Bytes.with_capacity(96 + user_data.len())
     let tmp = std.bytes.Bytes.with_capacity(48)
 
@@ -49,12 +50,6 @@ pub fn encode_connect_initial_into(user_data: [u8], mut out: std.bytes.Bytes) fa
         fail .Encoding(e)
     }
     out.push_bytes(body.view_of())
-}
-
-/// Encodes an MCS Connect Initial PDU wrapping GCC `user_data` into a new `Vec<u8>`.
-pub fn encode_connect_initial(user_data: [u8]) -> Vec<u8> fails { Error } {
-    let out = std.bytes.Bytes.with_capacity(112 + user_data.len())
-    encode_connect_initial_into(user_data, mut out)?
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -78,6 +73,7 @@ pub fn decode_connect_response(data: [u8]) -> ConnectResponse fails { Error } {
         }
     }
 
+    let outer_rem_before = r.remaining()
     let result = match (try encoding.ber_read_enumerated(mut r)) {
         .Ok(v) => v,
         .Err(e) => fail .Encoding(e),
@@ -124,9 +120,18 @@ pub fn decode_connect_response(data: [u8]) -> ConnectResponse fails { Error } {
             msg: "mcs: GCC user data length $user_data_len exceeds remaining ${r.remaining()} bytes",
         }
     }
+    let gcc_rem_before = r.remaining()
     let gcc_resp = match (try gcc.decode_conference_create_response_reader(mut r)) {
         .Ok(v) => v,
         .Err(e) => fail .Gcc(e),
+    }
+    let gcc_total = (gcc_rem_before - r.remaining()) + gcc_resp.user_data_len
+    if gcc_total > user_data_len.to_u64() {
+        fail .Malformed { msg: "mcs: GCC user data exceeded declared length $user_data_len" }
+    }
+    let outer_total = (outer_rem_before - r.remaining()) + gcc_resp.user_data_len
+    if outer_total > outer_len.to_u64() {
+        fail .Malformed { msg: "mcs: connect response exceeded declared length $outer_len" }
     }
 
     ConnectResponse {
@@ -148,6 +153,16 @@ pub fn Protocol.send_connect_initial(
     }
 }
 
+priv fn decode_connect_user_data(pkt: [u8]) -> Vec<u8> fails { Error } {
+    let resp = decode_connect_response(pkt)?
+    if resp.result != RT_SUCCESSFUL {
+        fail .UnsuccessfulConnect { result: resp.result }
+    }
+    let off = resp.gcc.user_data_offset
+    let end = off + resp.gcc.user_data_len
+    copy_bytes_to_vec(pkt[off..end])
+}
+
 /// Reads and validates an MCS Connect Response PDU directly from `wire.Transport`,
 /// returning the server GCC user data slice as an owned `Vec<u8>`.
 pub fn Protocol.receive_connect_response(
@@ -157,13 +172,7 @@ pub fn Protocol.receive_connect_response(
         .Ok(v) => v,
         .Err(e) => fail .X224(e),
     }
-    let resp = decode_connect_response(pkt)?
-    if resp.result != RT_SUCCESSFUL {
-        fail .UnsuccessfulConnect { result: resp.result }
-    }
-    let off = resp.gcc.user_data_offset
-    let end = off + resp.gcc.user_data_len
-    copy_bytes_to_vec(pkt[off..end])
+    decode_connect_user_data(pkt)?
 }
 
 /// Reads and validates an MCS Connect Response PDU via `r`, returning the server GCC user data.
@@ -175,22 +184,7 @@ pub fn Protocol.receive_connect_response_with_reader(
         .Ok(v) => v,
         .Err(e) => fail .X224(e),
     }
-    let resp = decode_connect_response(pkt)?
-    if resp.result != RT_SUCCESSFUL {
-        fail .UnsuccessfulConnect { result: resp.result }
-    }
-    let off = resp.gcc.user_data_offset
-    let end = off + resp.gcc.user_data_len
-    copy_bytes_to_vec(pkt[off..end])
-}
-
-/// Sends MCS Connect Initial and receives MCS Connect Response.
-pub fn Protocol.connect(
-    mut p: Protocol,
-    user_data: [u8],
-) -> Vec<u8> needs { wire.Transport } fails { Error } {
-    p.send_connect_initial(user_data)?
-    p.receive_connect_response()?
+    decode_connect_user_data(pkt)?
 }
 
 /// Sends MCS Connect Initial and receives MCS Connect Response via `r`.

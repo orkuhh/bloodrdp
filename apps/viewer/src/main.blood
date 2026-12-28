@@ -244,11 +244,6 @@ priv fn parse_cli_args(args: [str]) -> Result<CliConfig, str> needs { std.sys.En
     })
 }
 
-priv fn parse_cli() -> Result<CliConfig, str> needs { std.sys.Env } {
-    let args = std.os.args()
-    parse_cli_args(args.view_of())
-}
-
 priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("BloodRDP — single-binary native RDP viewer")
     std.sys.Stdio.eprintln("usage: bloodrdp [options]")
@@ -258,12 +253,12 @@ priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  --password <pw>         Password (prefer the GUI or RDP_PASSWORD)")
     std.sys.Stdio.eprintln("  --width <px>            Desktop width 1..8192, default 1280 (env: RDP_WIDTH)")
     std.sys.Stdio.eprintln("  --height <px>           Desktop height 1..8192, default 720 (env: RDP_HEIGHT)")
-    std.sys.Stdio.eprintln("  --nla / --no-nla        Enable or disable NLA/CredSSP (default: on)")
+    std.sys.Stdio.eprintln("  --nla / --no-nla        Enable or disable NLA/CredSSP (default: on; env: RDP_NLA)")
     std.sys.Stdio.eprintln("  --ca-file <path>        Verify with a private PEM CA bundle (env: RDP_CA_FILE)")
-    std.sys.Stdio.eprintln("  --insecure              Disable server identity verification (unsafe)")
-    std.sys.Stdio.eprintln("  --no-rfx                Disable RemoteFX/NSCodec capability")
-    std.sys.Stdio.eprintln("  --no-compression        Disable MPPC bulk compression")
-    std.sys.Stdio.eprintln("  --no-graphics           Disable MS-RDPEGFX pipeline")
+    std.sys.Stdio.eprintln("  --insecure              Disable server identity verification (unsafe; env: RDP_INSECURE)")
+    std.sys.Stdio.eprintln("  --no-rfx                Disable RemoteFX/NSCodec capability (env: RDP_RFX)")
+    std.sys.Stdio.eprintln("  --no-compression        Disable MPPC bulk compression (env: RDP_COMPRESSION)")
+    std.sys.Stdio.eprintln("  --no-graphics           Disable MS-RDPEGFX pipeline (env: RDP_GRAPHICS)")
     std.sys.Stdio.eprintln("  --connect               Auto-connect immediately on launch")
     std.sys.Stdio.eprintln("  --screenshot <out.ppm>  Headless connect, decode frames, save PPM, exit")
     std.sys.Stdio.eprintln("  --max-frames <n>        Capture after N frames (default: wait for a quiet display)")
@@ -751,11 +746,9 @@ priv fn request_connection(mut app: AppState, req_ch: std.sync.Channel<ConnectPa
     // must not be overwritten by a later "Connecting" update from the UI.
     Shared.with_mutex(screen) { mut s =>
         s.error = .None
-        s.status = "Connecting..."
         s.connected = false
         s.finished = false
         s.display_control_ready = false
-        s.rtt_ms = 0
         s.frames_decoded = 0
         s.codec_label = "idle"
     }
@@ -771,7 +764,6 @@ priv fn request_connection(mut app: AppState, req_ch: std.sync.Channel<ConnectPa
             std.Log.warn("connect request channel full")
             app.error_msg = "Connection request queue is busy. Please try again."
             Shared.with_mutex(screen) { mut s =>
-                s.status = "Ready"
                 s.error = .Some(app.error_msg.clone())
             }
         }
@@ -779,7 +771,6 @@ priv fn request_connection(mut app: AppState, req_ch: std.sync.Channel<ConnectPa
             std.Log.error("connect request channel closed")
             app.error_msg = "Background RDP worker stopped"
             Shared.with_mutex(screen) { mut s =>
-                s.status = "Error"
                 s.error = .Some(app.error_msg.clone())
             }
         }
@@ -1028,11 +1019,9 @@ priv fn run_gui(move cli: CliConfig) -> u8
                     if app.connected && app.win_w >= 200.0 && app.win_h >= TOOLBAR_H + 200.0 {
                         let rw = (app.win_w.to_u64() / 2) * 2
                         let rh = ((app.win_h - TOOLBAR_H).to_u64() / 2) * 2
-                        if rw >= 200 && rh >= 200 {
-                            pending_resize_w = rw
-                            pending_resize_h = rh
-                            pending_resize_at = std.sys.Clock.now() + RESIZE_DEBOUNCE_NS
-                        }
+                        pending_resize_w = rw
+                        pending_resize_h = rh
+                        pending_resize_at = std.sys.Clock.now() + RESIZE_DEBOUNCE_NS
                     }
                     if !route_ui_event(mut sh, ev, mut scene, mut app) {
                         alive = false
@@ -1082,7 +1071,8 @@ pub fn main() -> u8 {
         if std.sys.Env.arg(0) is .Some("--tear-host") && std.sys.Env.arg(1).is_none() {
             return tear_main()
         }
-        let cli = match parse_cli() {
+        let args = std.os.args()
+        let cli = match parse_cli_args(args.view_of()) {
             .Ok(c) => move c
             .Err(msg) => {
                 std.sys.Stdio.eprintln("error: $msg")

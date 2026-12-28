@@ -7,8 +7,8 @@ pub const CHANNEL_FLAG_SHOW_PROTOCOL: u32 = 0x00000010
 pub const CHANNEL_FLAG_SUSPEND: u32 = 0x00000020
 pub const CHANNEL_FLAG_RESUME: u32 = 0x00000040
 pub const CHANNEL_FLAG_COMPRESS: u32 = 0x00200000
-pub const CHANNEL_FLAG_PACKET_AT: u32 = 0x00100000
-pub const CHANNEL_FLAG_PACKET_FLUSHED: u32 = 0x00080000
+pub const CHANNEL_FLAG_PACKET_AT: u32 = 0x00400000
+pub const CHANNEL_FLAG_PACKET_FLUSHED: u32 = 0x00800000
 
 /// Maximum allowed size of a reassembled static virtual channel message (16 MiB).
 pub const MAX_CHANNEL_MESSAGE_SIZE: u64 = 16 * 1024 * 1024
@@ -34,14 +34,6 @@ pub fn ChannelPduHeader.is_complete(h: ChannelPduHeader) -> bool {
     h.is_first() && h.is_last()
 }
 
-/// Encodes an 8-byte static virtual channel PDU header.
-pub fn ChannelPduHeader.encode(h: ChannelPduHeader) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(8)
-    out.push_u32_le(h.length)
-    out.push_u32_le(h.flags)
-    std.bytes.Bytes.into_vec(move out)
-}
-
 /// Parses raw static virtual channel bytes into `(header, payload)` without copying.
 pub fn parse_channel_data(data: [u8]) -> (ChannelPduHeader, [u8]) fails { Error } {
     if data.len() < 8 {
@@ -64,7 +56,10 @@ pub fn build_channel_data(data: [u8]) -> Vec<u8> {
 }
 
 /// Wraps an RDPSND message type and body in a complete static virtual channel PDU.
-pub fn build_channel_pdu(msg_type: u8, body: [u8]) -> Vec<u8> {
+pub fn build_channel_pdu(msg_type: u8, body: [u8]) -> Vec<u8> fails { Error } {
+    if body.len() > 0xFFFF {
+        fail .BodyTooLarge { size: body.len() }
+    }
     let pdu_len = 4 + body.len()
     let out = std.bytes.Bytes.with_capacity(8 + pdu_len)
     out.push_u32_le(pdu_len.to_u32())
@@ -204,7 +199,6 @@ pub struct Step {
 pub struct Channel {
     priv enabled: bool
     priv prefer_pcm: bool
-    priv server_formats: Vec<Format>
     priv client_formats: Vec<Format>
     priv selected_format: Option<u64>
     priv volume_left: u16
@@ -219,7 +213,6 @@ pub fn Channel.new() -> Channel {
     Channel {
         enabled: true,
         prefer_pcm: false,
-        server_formats: [],
         client_formats: [],
         selected_format: .None,
         volume_left: 0xFFFF,
@@ -249,6 +242,7 @@ pub fn Channel.volume(c: Channel) -> (u16, u16) {
 /// Sets the negotiated client format table directly (useful for testing or replay).
 pub fn Channel.set_client_formats(mut c: Channel, move formats: Vec<Format>) {
     c.client_formats = formats
+    c.selected_format = .None
 }
 
 /// Returns a cloned copy of the currently selected audio format, if any.
@@ -258,9 +252,6 @@ pub fn Channel.selected_format(c: Channel) -> Option<Format> {
     }
     if idx < c.client_formats.len() {
         return .Some(c.client_formats[idx].clone())
-    }
-    if idx < c.server_formats.len() {
-        return .Some(c.server_formats[idx].clone())
     }
     .None
 }
@@ -291,16 +282,16 @@ priv fn same_format_key(a: Format, b: Format) -> bool {
 
 priv fn build_wave_confirm_pdu(timestamp: u16, block_no: u8) -> Vec<u8> {
     let body = encode_wave_confirm(timestamp, block_no)
-    build_channel_pdu(MSG_WAVE_CONFIRM, body.view_of())
+    match (try build_channel_pdu(MSG_WAVE_CONFIRM, body.view_of())) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
 }
 
 priv fn lookup_format(c: Channel, format_no: u16) -> Option<Format> {
     let idx = format_no.to_u64()
     if idx < c.client_formats.len() {
         return .Some(c.client_formats[idx].clone())
-    }
-    if c.client_formats.len() == 0 && idx < c.server_formats.len() {
-        return .Some(c.server_formats[idx].clone())
     }
     .None
 }
@@ -331,24 +322,14 @@ priv fn build_wave_event(
             vol,
         )
         let out_bytes = if scaled {
-            let v = std.bytes.Bytes.with_capacity(c.vol_buf.len())
-            v.push_bytes(c.vol_buf.view_of())
-            if c.vol_buf.cap() > MAX_REUSED_BUF_BYTES {
-                c.vol_buf = std.bytes.Bytes.new()
-            } else {
-                c.vol_buf.clear()
-            }
-            std.bytes.Bytes.into_vec(move v)
+            let taken = std.mem.replace(mut c.vol_buf, std.bytes.Bytes.new())
+            std.bytes.Bytes.into_vec(move taken)
         } else {
-            let v = std.bytes.Bytes.with_capacity(raw.len())
-            v.push_bytes(raw)
-            std.bytes.Bytes.into_vec(move v)
+            copy_bytes_vec(raw)
         }
         return .WaveData { data: out_bytes, format: fmt, timestamp, block_no }
     }
-    let v = std.bytes.Bytes.with_capacity(raw.len())
-    v.push_bytes(raw)
-    .WaveData { data: std.bytes.Bytes.into_vec(move v), format: fmt, timestamp, block_no }
+    .WaveData { data: copy_bytes_vec(raw), format: fmt, timestamp, block_no }
 }
 
 priv fn handle_server_formats(mut c: Channel, body: [u8]) -> Step fails { Error } {
@@ -388,7 +369,6 @@ priv fn handle_server_formats(mut c: Channel, body: [u8]) -> Step fails { Error 
 
     let .Some(sel_srv) = server_selected else {
         c.selected_format = .None
-        c.server_formats = []
         c.enabled = false
         return Step { event: .NoSupportedFormats, outgoing: [] }
     }
@@ -416,13 +396,6 @@ priv fn handle_server_formats(mut c: Channel, body: [u8]) -> Step fails { Error 
         }
         supported = ordered
     }
-    if supported.len() == 0 {
-        c.selected_format = .None
-        c.server_formats = []
-        c.enabled = false
-        return Step { event: .NoSupportedFormats, outgoing: [] }
-    }
-
     let sel_key = saf.formats[sel_srv].clone()
     let mapped_sel: Option<u64> = .None
     for i in 0..supported.len() {
@@ -431,7 +404,6 @@ priv fn handle_server_formats(mut c: Channel, body: [u8]) -> Step fails { Error 
             break
         }
     }
-    c.server_formats = saf.formats
     c.client_formats = supported.clone()
     c.selected_format = mapped_sel
 
@@ -445,10 +417,10 @@ priv fn handle_server_formats(mut c: Channel, body: [u8]) -> Step fails { Error 
         pad: 0,
         formats: supported.clone(),
     }.encode()
-    let outgoing: Vec<Vec<u8>> = [build_channel_pdu(MSG_FORMATS, reply_body.view_of())]
+    let outgoing: Vec<Vec<u8>> = [build_channel_pdu(MSG_FORMATS, reply_body.view_of())?]
     if saf.version >= 6 {
         let q = encode_quality_mode_padded(QUALITY_MODE_HIGH)
-        outgoing.push(build_channel_pdu(MSG_QUALITY_MODE, q.view_of()))
+        outgoing.push(build_channel_pdu(MSG_QUALITY_MODE, q.view_of())?)
     }
     Step {
         event: .ServerFormats {
@@ -503,7 +475,7 @@ pub fn Channel.handle_channel_data(
         let confirm_body = encode_training_confirm(tr.timestamp, tr.pack_size)
         Step {
             event: .Training { timestamp: tr.timestamp, pack_size: tr.pack_size },
-            outgoing: [build_channel_pdu(MSG_TRAINING, confirm_body.view_of())],
+            outgoing: [build_channel_pdu(MSG_TRAINING, confirm_body.view_of())?],
         }
     } else if mt == MSG_SET_VOLUME {
         let v = parse_volume(body)?

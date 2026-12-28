@@ -1,15 +1,5 @@
 namespace codec
 
-priv fn bench_rng(mut s: u64) -> u64 {
-    let x = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
-    s = x
-    x
-}
-
-priv fn bench_rng_n(mut s: u64, bound: u64) -> u64 {
-    (bench_rng(mut s) >> 32) % bound
-}
-
 priv fn bench_encode_mixed_nsc_rle(plane: [u8]) -> Vec<u8> {
     if plane.len() <= 4 {
         let copy = std.Vec.zeroed_u8(plane.len())
@@ -62,20 +52,20 @@ priv fn bench_ui_plane(mut s: u64, w: u64, h: u64) -> Vec<u8> {
         let row_off = y * w
         let x: u64 = 0
         while x < w {
-            let mode = bench_rng_n(mut s, 10)
+            let mode = ctest_rng_n(mut s, 10)
             if mode < 2 {
-                let raw = 1 + bench_rng_n(mut s, 6)
+                let raw = 1 + ctest_rng_n(mut s, 6)
                 let n = if raw < w - x { raw } else { w - x }
-                for k in 0..n { p[row_off + x + k] = (32 + bench_rng_n(mut s, 192)).to_u8() }
+                for k in 0..n { p[row_off + x + k] = (32 + ctest_rng_n(mut s, 192)).to_u8() }
                 x += n
             } else if mode < 6 {
-                let raw = 3 + bench_rng_n(mut s, 16)
+                let raw = 3 + ctest_rng_n(mut s, 16)
                 let n = if raw < w - x { raw } else { w - x }
-                let v = (0x1E + bench_rng_n(mut s, 4) * 0x30).to_u8()
+                let v = (0x1E + ctest_rng_n(mut s, 4) * 0x30).to_u8()
                 for k in 0..n { p[row_off + x + k] = v }
                 x += n
             } else {
-                let raw = 24 + bench_rng_n(mut s, 140)
+                let raw = 24 + ctest_rng_n(mut s, 140)
                 let n = if raw < w - x { raw } else { w - x }
                 for k in 0..n { p[row_off + x + k] = 0x1E }
                 x += n
@@ -98,19 +88,7 @@ priv fn bench_make_nscodec_stream(seed: u64, w: u64, h: u64, subsampling: bool) 
     let yr = bench_encode_mixed_nsc_rle(yp.view_of())
     let cor = bench_encode_mixed_nsc_rle(cop.view_of())
     let cgr = bench_encode_mixed_nsc_rle(cgp.view_of())
-    let out = std.bytes.Bytes.with_capacity(20 + yr.len() + cor.len() + cgr.len())
-    out.push_u32_le(yr.len().to_u32())
-    out.push_u32_le(cor.len().to_u32())
-    out.push_u32_le(cgr.len().to_u32())
-    out.push_u32_le(0)
-    out.push_byte(1)
-    out.push_byte(if subsampling { 1 } else { 0 })
-    out.push_byte(0)
-    out.push_byte(0)
-    out.push_bytes(yr.view_of())
-    out.push_bytes(cor.view_of())
-    out.push_bytes(cgr.view_of())
-    std.bytes.Bytes.into_vec(move out)
+    make_nsc_stream(1, if subsampling { 1 } else { 0 }, yr.view_of(), cor.view_of(), cgr.view_of(), [])
 }
 
 @overflow(wrap)
@@ -177,10 +155,10 @@ priv fn bench_build_rle_stream(seed: u64, w: u64, h: u64, bpp: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(w * h)
     let rem = w * h
     while rem > 0 {
-        let mode = bench_rng_n(mut s, 9)
+        let mode = ctest_rng_n(mut s, 9)
         if mode < 2 {
             let max_n = if rem < 31 { rem } else { 31 }
-            let n = if max_n < 4 { max_n } else { 4 + bench_rng_n(mut s, max_n - 3) }
+            let n = if max_n < 4 { max_n } else { 4 + ctest_rng_n(mut s, max_n - 3) }
             out.push_byte(n.to_u8())
             rem -= n
         } else if mode < 4 {
@@ -189,9 +167,9 @@ priv fn bench_build_rle_stream(seed: u64, w: u64, h: u64, bpp: u64) -> Vec<u8> {
                 out.push_byte(BLACK.to_u8())
                 rem -= 1
             } else {
-                let nb = if max_b < 4 { 1 + bench_rng_n(mut s, max_b) } else { 1 + bench_rng_n(mut s, 4) }
+                let nb = if max_b < 4 { 1 + ctest_rng_n(mut s, max_b) } else { 1 + ctest_rng_n(mut s, 4) }
                 out.push_byte((0x40 | nb).to_u8())
-                for _ in 0..nb { out.push_byte((bench_rng(mut s) >> 32).to_u8()) }
+                for _ in 0..nb { out.push_byte((ctest_rng(mut s) >> 32).to_u8()) }
                 rem -= nb * 8
             }
         } else if mode == 4 {
@@ -200,33 +178,33 @@ priv fn bench_build_rle_stream(seed: u64, w: u64, h: u64, bpp: u64) -> Vec<u8> {
                 out.push_byte(WHITE.to_u8())
                 rem -= 1
             } else {
-                let nb = if max_b < 3 { 1 + bench_rng_n(mut s, max_b) } else { 1 + bench_rng_n(mut s, 3) }
+                let nb = if max_b < 3 { 1 + ctest_rng_n(mut s, max_b) } else { 1 + ctest_rng_n(mut s, 3) }
                 out.push_byte((0xD0 | nb).to_u8())
-                for _ in 0..bpp { out.push_byte((bench_rng(mut s) >> 32).to_u8()) }
-                for _ in 0..nb { out.push_byte((bench_rng(mut s) >> 32).to_u8()) }
+                for _ in 0..bpp { out.push_byte((ctest_rng(mut s) >> 32).to_u8()) }
+                for _ in 0..nb { out.push_byte((ctest_rng(mut s) >> 32).to_u8()) }
                 rem -= nb * 8
             }
         } else if mode == 5 {
             if rem >= 8 {
-                out.push_byte(if bench_rng_n(mut s, 2) == 0 { SPECIAL_FG_BG1.to_u8() } else { SPECIAL_FG_BG2.to_u8() })
+                out.push_byte(if ctest_rng_n(mut s, 2) == 0 { SPECIAL_FG_BG1.to_u8() } else { SPECIAL_FG_BG2.to_u8() })
                 rem -= 8
             } else {
                 out.push_byte(WHITE.to_u8())
                 rem -= 1
             }
         } else if mode == 6 {
-            if rem >= 120 && bench_rng_n(mut s, 3) == 0 {
+            if rem >= 120 && ctest_rng_n(mut s, 3) == 0 {
                 let max_n = if rem < 320 { rem } else { 320 }
-                let n = 120 + bench_rng_n(mut s, max_n - 119)
+                let n = 120 + ctest_rng_n(mut s, max_n - 119)
                 out.push_byte(MEGA_MEGA_COLOR_RUN.to_u8())
                 out.push_u16_le(n.to_u16())
-                for _ in 0..bpp { out.push_byte((bench_rng(mut s) >> 32).to_u8()) }
+                for _ in 0..bpp { out.push_byte((ctest_rng(mut s) >> 32).to_u8()) }
                 rem -= n
             } else {
                 let max_n = if rem < 21 { rem } else { 21 }
-                let n = if max_n < 2 { max_n } else { 2 + bench_rng_n(mut s, max_n - 1) }
+                let n = if max_n < 2 { max_n } else { 2 + ctest_rng_n(mut s, max_n - 1) }
                 out.push_byte((0x60 | n).to_u8())
-                for _ in 0..bpp { out.push_byte((bench_rng(mut s) >> 32).to_u8()) }
+                for _ in 0..bpp { out.push_byte((ctest_rng(mut s) >> 32).to_u8()) }
                 rem -= n
             }
         } else if mode == 7 {
@@ -236,16 +214,16 @@ priv fn bench_build_rle_stream(seed: u64, w: u64, h: u64, bpp: u64) -> Vec<u8> {
                 rem -= 1
             } else {
                 let cap_p = if max_p < 11 { max_p } else { 11 }
-                let pairs = if cap_p < 2 { 1 } else { 2 + bench_rng_n(mut s, cap_p - 1) }
+                let pairs = if cap_p < 2 { 1 } else { 2 + ctest_rng_n(mut s, cap_p - 1) }
                 out.push_byte((0xE0 | pairs).to_u8())
-                for _ in 0..(bpp * 2) { out.push_byte((bench_rng(mut s) >> 32).to_u8()) }
+                for _ in 0..(bpp * 2) { out.push_byte((ctest_rng(mut s) >> 32).to_u8()) }
                 rem -= pairs * 2
             }
         } else {
             let max_n = if rem < 13 { rem } else { 13 }
-            let n = if max_n < 2 { max_n } else { 2 + bench_rng_n(mut s, max_n - 1) }
+            let n = if max_n < 2 { max_n } else { 2 + ctest_rng_n(mut s, max_n - 1) }
             out.push_byte((0x80 | n).to_u8())
-            for _ in 0..(n * bpp) { out.push_byte((bench_rng(mut s) >> 32).to_u8()) }
+            for _ in 0..(n * bpp) { out.push_byte((ctest_rng(mut s) >> 32).to_u8()) }
             rem -= n
         }
     }

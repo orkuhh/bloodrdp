@@ -34,7 +34,6 @@ pub enum InputCmd {
     MouseButton { x: u16, y: u16, button: u8, down: bool }
     MouseWheel { x: u16, y: u16, delta: i16, horizontal: bool }
     Key { scancode: u8, extended: bool, down: bool }
-    Unicode { code_point: u16, down: bool }
     Text { scalar: u32 }
     Commit(str)
     ModSync { shift: bool, ctrl: bool, alt: bool, win: bool }
@@ -52,12 +51,10 @@ pub struct SharedScreen {
     pub frame_rev: u64
     pub frames_decoded: u64
     pub codec_label: str
-    pub status: str
     pub error: Option<str>
     pub connected: bool
     pub finished: bool
     pub display_control_ready: bool
-    pub rtt_ms: u64
     pub waker: Option<std.sys.Waker>
 }
 
@@ -71,12 +68,10 @@ pub fn SharedScreen.new(width: u64, height: u64) -> SharedScreen {
         frame_rev: 0,
         frames_decoded: 0,
         codec_label: "idle",
-        status: "Connecting...",
         error: .None,
         connected: false,
         finished: false,
         display_control_ready: false,
-        rtt_ms: 0,
         waker: .None,
     }
 }
@@ -114,6 +109,8 @@ priv fn format_host_addr(host: str, port: u64) -> str {
     if h.starts_with("[") {
         if h.ends_with("]") {
             "$h:$port"
+        } else if h.ends_with("]:") {
+            "$h$port"
         } else {
             h.clone()
         }
@@ -125,7 +122,7 @@ priv fn format_host_addr(host: str, port: u64) -> str {
         if colons > 1 {
             "[$h]:$port"
         } else if colons == 1 {
-            h.clone()
+            if h.ends_with(":") { "$h$port" } else { h.clone() }
         } else {
             "$h:$port"
         }
@@ -275,10 +272,6 @@ priv fn apply_input_cmd(mut client: rdp.Client, mut mods: RemoteInput, cmd: Inpu
                     }
                 }
             }
-            true
-        }
-        .Unicode { code_point, down } => {
-            client.send_unicode(code_point, !down)?
             true
         }
         .Text { scalar } => {
@@ -469,8 +462,8 @@ priv fn handle_session_event(
 ) needs { wire.Transport, std.Log } fails { rdp.Error } {
     if ev is .DisplayControlReady {
         Shared.with_mutex(screen) { mut s => s.display_control_ready = true }
-    } else if ev is .NetMetricsUpdated(m) {
-        Shared.with_mutex(screen) { mut s => s.rtt_ms = m.rtt_ns / 1_000_000 }
+    } else if ev is .NetMetricsUpdated(_) {
+        ()
     } else if process_frame_event(mut client, mut fb, move ev, mut replies)? is .Presented {
         publisher.pending = true
     }
@@ -479,7 +472,6 @@ priv fn handle_session_event(
 priv fn set_worker_error(screen: Shared<Mutex<SharedScreen>>, msg: str) {
     Shared.with_mutex(screen) { mut s =>
         s.error = .Some(msg.clone())
-        s.status = "Error"
         s.connected = false
         s.finished = true
     }
@@ -501,7 +493,6 @@ priv fn run_connected_loop(
         s.height = fb.height
         s.rgba.clear()
         s.connected = true
-        s.status = "Connected"
     }
 
     let poller = match (try std.sys.Poll.open()) {
@@ -643,7 +634,6 @@ priv fn run_connected_loop(
     }
     Shared.with_mutex(screen) { mut s =>
         s.connected = false
-        s.status = "Disconnected"
         s.finished = true
     }
 }
@@ -685,8 +675,7 @@ priv fn run_single_session(
             return
         }
     }
-    let (dial_addr, _) = rdp.normalize_rdp_addr(config.addr)
-    let conn = match (try rdp.TcpConn.connect(dial_addr, 10_000)) {
+    let conn = match (try rdp.TcpConn.connect(config.addr, 10_000)) {
         .Ok(c) => c
         .Err(err) => {
             set_worker_error(screen, "TCP connect failed: ${err.msg}")
@@ -847,24 +836,11 @@ priv fn run_screenshot_session(
     0u8
 }
 
-/// Connects headlessly, decodes up to `max_frames` frames, and writes a binary PPM screenshot.
-pub fn run_headless_screenshot(
-    move params: ConnectParams,
-    out_path: str,
-    max_frames: u64,
-) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.Log } {
-    capture_screenshot(move params, out_path, .Some(max_frames))
-}
-
 priv fn capture_screenshot(
     move params: ConnectParams,
     out_path: str,
     target: Option<u64>,
 ) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.Log } {
-    if target == .Some(0) {
-        std.sys.Stdio.eprintln("screenshot failed: max_frames must be >= 1")
-        return 1u8
-    }
     let config = match (try build_client_config(params)) {
         .Ok(cfg) => move cfg
         .Err(err) => {
@@ -872,8 +848,7 @@ priv fn capture_screenshot(
             return 1u8
         }
     }
-    let (dial_addr, _) = rdp.normalize_rdp_addr(config.addr)
-    let conn = match (try rdp.TcpConn.connect(dial_addr, 10_000)) {
+    let conn = match (try rdp.TcpConn.connect(config.addr, 10_000)) {
         .Ok(c) => c
         .Err(err) => {
             std.sys.Stdio.eprintln("connect failed: ${err.msg}")

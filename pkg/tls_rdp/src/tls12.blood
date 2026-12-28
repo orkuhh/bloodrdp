@@ -22,7 +22,6 @@ priv const TLS12_GCM_OVERHEAD: u64 = 24
 priv const TLS12_MAX_HS_BUF: u64 = 131072
 priv const TLS12_MAX_CERT_CHAIN: u64 = 16
 priv const TLS12_VERIFY_DATA_LEN: u64 = 12
-priv const TLS12_MASTER_SECRET_LEN: u64 = 48
 
 priv const TLS12_GROUP_SECP256R1: u16 = 0x0017
 priv const TLS12_GROUP_SECP384R1: u16 = 0x0018
@@ -349,12 +348,7 @@ pub fn Tls12Session.open(mut s: Tls12Session, mut rx: std.bytes.Bytes, mut plain
     let nonce = tls12_build_nonce(s.server_iv, explicit)
     let aad = tls12_build_aad(s.rx_seq, content_type, plain_len)
     let before = plain_out.len()
-    let sealed_len = plain_len + TLS12_GCM_TAG_LEN
     let sealed_buf = rx.view_range(TLS12_RECORD_HEADER_LEN + 8, total)
-    if sealed_buf.len() != sealed_len {
-        s.wipe()
-        fail Error.BadRecord { msg: "TLS 1.2 record framing mismatch" }
-    }
     try {
         s.server_key.open(nonce, aad, sealed_buf, mut plain_out)?
     } catch {
@@ -417,12 +411,6 @@ pub struct Tls12CertChain {
     pub spans: Vec<std.bytes.Span>
 }
 
-pub fn Tls12CertChain.leaf_der(c: Tls12CertChain) -> [u8] {
-    let sp = c.spans[0]
-    let off = sp.off.to_u64()
-    c.raw_buf.view_range(off, off + sp.len.to_u64())
-}
-
 pub fn Tls12CertChain.into_chain_vecs(c: Tls12CertChain) -> Vec<Vec<u8>> {
     let out = Vec.with_capacity<Vec<u8>>(c.spans.len())
     for i in 0..c.spans.len() {
@@ -467,7 +455,6 @@ pub struct Tls12Client {
     priv hs_pos: u64
     priv leaf_der: Vec<u8>
     priv leaf_pub_key: Vec<u8>
-    priv selected_group: u16
     priv client_pub_share: Vec<u8>
     priv premaster: Vec<u8>
     priv master_secret: [u8; 48]
@@ -506,7 +493,6 @@ pub fn Tls12Client.new(
         hs_pos: 0,
         leaf_der: [],
         leaf_pub_key: [],
-        selected_group: 0,
         client_pub_share: [],
         premaster: [],
         master_secret: [0; 48],
@@ -639,10 +625,6 @@ priv fn tls12_pump_hs_record(mut c: Tls12Client, mut rx: std.bytes.Bytes) -> boo
         }
         if rtype != TLS12_REC_HANDSHAKE {
             fail Error.UnexpectedMessage { msg: "expected TLS 1.2 handshake record, got type $rtype" }
-        }
-        if c.hs_pos > 0 && c.hs_pos == c.hs_buf.len() {
-            c.hs_buf.clear()
-            c.hs_pos = 0
         }
         if c.hs_buf.len() - c.hs_pos + rlen > TLS12_MAX_HS_BUF {
             fail Error.BadRecord { msg: "TLS 1.2 handshake buffer exceeded $TLS12_MAX_HS_BUF bytes" }
@@ -794,9 +776,6 @@ priv fn tls12_parse_certificate(mut c: Tls12Client, body: [u8]) -> Tls12CertChai
         spans.push(std.bytes.Span { off: off.to_u32(), len: clen.to_u32() })
         pos += clen
     }
-    if spans.len() == 0 {
-        fail Error.CertVerifyFailed { msg: "server sent empty certificate chain" }
-    }
     let leaf_sp = spans[0]
     let leaf_off = leaf_sp.off.to_u64()
     let leaf_len = leaf_sp.len.to_u64()
@@ -895,7 +874,6 @@ priv fn tls12_verify_ske_sig(
             match scheme {
                 0x0804 => tls12_verify_rsa_sig(n, e, .Sha256, true, "RSA-PSS-SHA256", signed_msg, sig, mut digest_buf)?
                 0x0805 => tls12_verify_rsa_sig(n, e, .Sha384, true, "RSA-PSS-SHA384", signed_msg, sig, mut digest_buf)?
-                0x0806 => tls12_verify_rsa_sig(n, e, .Sha512, true, "RSA-PSS-SHA512", signed_msg, sig, mut digest_buf)?
                 0x0401 => tls12_verify_rsa_sig(n, e, .Sha256, false, "RSA-PKCS1-SHA256", signed_msg, sig, mut digest_buf)?
                 0x0501 => tls12_verify_rsa_sig(n, e, .Sha384, false, "RSA-PKCS1-SHA384", signed_msg, sig, mut digest_buf)?
                 0x0601 => tls12_verify_rsa_sig(n, e, .Sha512, false, "RSA-PKCS1-SHA512", signed_msg, sig, mut digest_buf)?
@@ -935,7 +913,6 @@ priv fn tls12_parse_and_kex_ske(mut c: Tls12Client, body: [u8]) fails { Error } 
     signed_msg.push_bytes(ec_params)
     tls12_verify_ske_sig(c.leaf_der.view_of(), c.suite.auth, sig_scheme, signed_msg.view_of(), sig)?
 
-    c.selected_group = group
     c.client_pub_share.clear()
     c.premaster.clear()
 

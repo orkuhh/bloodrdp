@@ -1,18 +1,18 @@
 namespace rdp
 
-priv fn wrap_tpkt_frame(payload: [u8]) -> Vec<u8> {
+priv fn wrap_tpkt_frame(payload: [u8]) -> Vec<u8> needs { std.test.Asserts } {
     let out = std.bytes.Bytes.with_capacity(4 + payload.len())
-    let _ = try tpkt.encode_into(payload, mut out)
+    assert (try tpkt.encode_into(payload, mut out)).is_ok()
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn wrap_x224_data_frame(payload: [u8]) -> Vec<u8> {
+priv fn wrap_x224_data_frame(payload: [u8]) -> Vec<u8> needs { std.test.Asserts } {
     let out = std.bytes.Bytes.with_capacity(7 + payload.len())
-    let _ = try tpkt.encode_chunks_into(x224.DATA_HEADER_BYTES, payload, mut out)
+    assert (try tpkt.encode_chunks_into(x224.DATA_HEADER_BYTES, payload, mut out)).is_ok()
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn wrap_mcs_indication(ch_id: u16, payload: [u8]) -> Vec<u8> {
+priv fn wrap_mcs_indication(ch_id: u16, payload: [u8]) -> Vec<u8> needs { std.test.Asserts } {
     let mcs_pkt = std.bytes.Bytes.with_capacity(8 + payload.len())
     mcs_pkt.push_byte(mcs.APP_SEND_DATA_INDICATION << 2)
     mcs_pkt.push_u16_be(0) // initiator - 1001
@@ -29,7 +29,7 @@ priv fn wrap_mcs_indication(ch_id: u16, payload: [u8]) -> Vec<u8> {
     wrap_x224_data_frame(mcs_pkt.view_of())
 }
 
-priv fn build_x224_cc_neg_rsp(flags: u8, proto: u32) -> Vec<u8> {
+priv fn build_x224_cc_neg_rsp(flags: u8, proto: u32) -> Vec<u8> needs { std.test.Asserts } {
     let cc = std.bytes.Bytes.with_capacity(15)
     cc.push_bytes([0x0E, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00])
     cc.push_byte(0x02) // TYPE_RDP_NEG_RSP
@@ -39,7 +39,7 @@ priv fn build_x224_cc_neg_rsp(flags: u8, proto: u32) -> Vec<u8> {
     wrap_tpkt_frame(cc.view_of())
 }
 
-priv fn build_x224_cc_neg_fail(code: u32) -> Vec<u8> {
+priv fn build_x224_cc_neg_fail(code: u32) -> Vec<u8> needs { std.test.Asserts } {
     let cc = std.bytes.Bytes.with_capacity(15)
     cc.push_bytes([0x0E, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00])
     cc.push_byte(0x03) // TYPE_RDP_NEG_FAILURE
@@ -73,7 +73,7 @@ priv fn build_server_user_data_wire(early_caps: u32, channel_ids: [u16]) -> Vec<
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn build_mcs_connect_response_wire(user_data: [u8]) -> Vec<u8> {
+priv fn build_mcs_connect_response_wire(user_data: [u8]) -> Vec<u8> needs { std.test.Asserts } {
     let connect_data = std.bytes.Bytes.new()
     encoding.per_write_choice_into(0x14, mut connect_data)
     encoding.per_write_integer16_into(1001, 1001, mut connect_data)
@@ -81,14 +81,14 @@ priv fn build_mcs_connect_response_wire(user_data: [u8]) -> Vec<u8> {
     connect_data.push_byte(0x01) // result enum
     encoding.per_write_number_of_set_into(1, mut connect_data)
     encoding.per_write_choice_into(0xC0, mut connect_data)
-    encoding.per_write_octet_stream_into(gcc.H221_SC_KEY, 4, mut connect_data)
-    encoding.per_write_length_into(user_data.len().to_u16(), mut connect_data)
+    assert (try encoding.per_write_octet_stream_into(gcc.H221_SC_KEY, 4, mut connect_data)).is_ok()
+    assert (try encoding.per_write_length_into(user_data.len().to_u16(), mut connect_data)).is_ok()
     connect_data.push_bytes(user_data)
 
     let full_gcc = std.bytes.Bytes.new()
     encoding.per_write_choice_into(0x00, mut full_gcc)
-    encoding.per_write_object_identifier_into(gcc.T124_02_98_OID, mut full_gcc)
-    encoding.per_write_length_into(connect_data.len().to_u16(), mut full_gcc)
+    assert (try encoding.per_write_object_identifier_into(gcc.T124_02_98_OID, mut full_gcc)).is_ok()
+    assert (try encoding.per_write_length_into(connect_data.len().to_u16(), mut full_gcc)).is_ok()
     full_gcc.push_bytes(connect_data.view_of())
 
     let mcs_body = std.bytes.Bytes.new()
@@ -96,16 +96,16 @@ priv fn build_mcs_connect_response_wire(user_data: [u8]) -> Vec<u8> {
     encoding.ber_write_integer_into(0, mut mcs_body)
     let dp = std.bytes.Bytes.new()
     mcs.DomainParameters.target_default().encode_into(mut dp)
-    let _ = try encoding.ber_write_sequence_into(dp.view_of(), mut mcs_body)
-    let _ = try encoding.ber_write_octet_string_into(full_gcc.view_of(), mut mcs_body)
+    assert (try encoding.ber_write_sequence_into(dp.view_of(), mut mcs_body)).is_ok()
+    assert (try encoding.ber_write_octet_string_into(full_gcc.view_of(), mut mcs_body)).is_ok()
 
     let out = std.bytes.Bytes.new()
-    let _ = try encoding.ber_write_application_tag_into(mcs.CONNECT_RESPONSE, mcs_body.len(), mut out)
+    assert (try encoding.ber_write_application_tag_into(mcs.CONNECT_RESPONSE, mcs_body.len(), mut out)).is_ok()
     out.push_bytes(mcs_body.view_of())
     wrap_x224_data_frame(out.view_of())
 }
 
-priv fn build_attach_user_confirm_wire(user_id: u16) -> Vec<u8> {
+priv fn build_attach_user_confirm_wire(user_id: u16) -> Vec<u8> needs { std.test.Asserts } {
     let out = std.bytes.Bytes.new()
     encoding.per_write_choice_into(mcs.APP_ATTACH_USER_CONFIRM << 2, mut out)
     out.push_byte(mcs.RT_SUCCESSFUL)
@@ -113,7 +113,7 @@ priv fn build_attach_user_confirm_wire(user_id: u16) -> Vec<u8> {
     wrap_x224_data_frame(out.view_of())
 }
 
-priv fn build_channel_join_confirm_wire(user_id: u16, ch_id: u16) -> Vec<u8> {
+priv fn build_channel_join_confirm_wire(user_id: u16, ch_id: u16) -> Vec<u8> needs { std.test.Asserts } {
     let out = std.bytes.Bytes.new()
     encoding.per_write_choice_into(mcs.APP_CHANNEL_JOIN_CONFIRM << 2, mut out)
     out.push_byte(mcs.RT_SUCCESSFUL)
@@ -123,22 +123,23 @@ priv fn build_channel_join_confirm_wire(user_id: u16, ch_id: u16) -> Vec<u8> {
     wrap_x224_data_frame(out.view_of())
 }
 
-priv fn build_demand_active_wire(share_id: u32, w: u16, h: u16, vc_chunk: u32, suppress: u8, input: Option<u16> = .None) -> Vec<u8> {
+priv fn build_demand_active_wire(share_id: u32, w: u16, h: u16, vc_chunk: u32, suppress: u8, input: Option<u16> = .None, refresh: u8 = 0) -> Vec<u8> needs { std.test.Asserts } {
     let gen = pdu.GeneralCapabilitySet.default_client()
     gen.suppress_output_support = suppress
+    gen.refresh_rect_support = refresh
     let bmp = pdu.BitmapCapabilitySet.new(w, h)
     let vc = pdu.VirtualChannelCapabilitySet { flags: 0, vc_chunk_size: vc_chunk }
     let caps_buf = std.bytes.Bytes.new()
-    let _ = try pdu.CapabilitySet.General(gen).serialize_into(mut caps_buf)
-    let _ = try pdu.CapabilitySet.Bitmap(bmp).serialize_into(mut caps_buf)
-    let _ = try pdu.CapabilitySet.VirtualChannel(vc).serialize_into(mut caps_buf)
+    assert (try pdu.CapabilitySet.General(gen).serialize_into(mut caps_buf)).is_ok()
+    assert (try pdu.CapabilitySet.Bitmap(bmp).serialize_into(mut caps_buf)).is_ok()
+    assert (try pdu.CapabilitySet.VirtualChannel(vc).serialize_into(mut caps_buf)).is_ok()
     if input is .Some(flags) {
-        let _ = try pdu.CapabilitySet.Input(pdu.InputCapabilitySet { input_flags: flags }).serialize_into(mut caps_buf)
+        assert (try pdu.CapabilitySet.Input(pdu.InputCapabilitySet { input_flags: flags }).serialize_into(mut caps_buf)).is_ok()
     }
     let src_desc = b"RDP\x00"
     let out = std.bytes.Bytes.new()
     pdu.ShareControlHeader {
-        total_length: (18 + src_desc.len() + caps_buf.len()).to_u16(),
+        total_length: (22 + src_desc.len() + caps_buf.len()).to_u16(),
         pdu_type: .DemandActive,
         pdu_source: 1002,
     }.serialize_into(mut out)
@@ -153,21 +154,21 @@ priv fn build_demand_active_wire(share_id: u32, w: u16, h: u16, vc_chunk: u32, s
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn build_finalization_replies(share_id: u32) -> Vec<u8> {
+priv fn build_finalization_replies(share_id: u32) -> Vec<u8> needs { std.test.Asserts } fails { pdu.Error } {
     let out = std.bytes.Bytes.new()
-    let sync = pdu.new_synchronize_pdu(share_id, 1002).serialize() ?? []
+    let sync = pdu.new_synchronize_pdu(share_id, 1002).serialize()?
     out.push_bytes(wrap_mcs_indication(1003, sync))
-    let coop = pdu.new_control_pdu(share_id, 1002, .Cooperate).serialize() ?? []
+    let coop = pdu.new_control_pdu(share_id, 1002, .Cooperate).serialize()?
     out.push_bytes(wrap_mcs_indication(1003, coop))
-    let grant = pdu.new_control_pdu(share_id, 1002, .GrantedControl).serialize() ?? []
+    let grant = pdu.new_control_pdu(share_id, 1002, .GrantedControl).serialize()?
     out.push_bytes(wrap_mcs_indication(1003, grant))
     let fm_body: [u8; 8] = [0; 8]
-    let fm = pdu.wrap_share_data_pdu(share_id, 1002, .FontMap, fm_body) ?? []
+    let fm = pdu.wrap_share_data_pdu(share_id, 1002, .FontMap, fm_body)?
     out.push_bytes(wrap_mcs_indication(1003, fm))
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn build_deactivate_all_wire(share_id: u32) -> Vec<u8> {
+priv fn build_deactivate_all_wire(share_id: u32) -> Vec<u8> needs { std.test.Asserts } {
     let out = std.bytes.Bytes.with_capacity(12)
     pdu.ShareControlHeader { total_length: 12, pdu_type: .DeactivateAll, pdu_source: 1002 }.serialize_into(mut out)
     out.push_u32_le(share_id)
@@ -278,6 +279,19 @@ test "skip channel join negotiation skips or runs pipelined joins" {
             // ErectDomain + AttachUserRequest + 3 ChannelJoinRequests.
             assert frames.len() == 5
         }
+
+        // Case 3: ChannelJoinConfirm with wrong initiator must be rejected.
+        let rx_bad_init = std.bytes.Bytes.new()
+        rx_bad_init.push_bytes(build_attach_user_confirm_wire(1007))
+        rx_bad_init.push_bytes(build_channel_join_confirm_wire(1099, 1003))
+        let pipe_bad_init = Shared.new(Mutex.new(wire.MemPipe.from_rx(rx_bad_init.view_of())))
+        defer Shared.release_mutex(move pipe_bad_init)
+        provide { wire.Transport.Memory(pipe_bad_init.share()) } {
+            let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32))
+            defer Client.close(move c)
+            c.read_server_user_data(build_server_user_data_wire(0x00000001, []))?
+            assert (try c.channel_connection()) is .Err(.Mcs(.Malformed { .. }))
+        }
     }
 }
 
@@ -320,7 +334,7 @@ test "licensing, finalization, error info, reactivation, next_event, disconnect,
         let lic_pdu = licensing.encode_licensing_pdu(licensing.LICENSE_ERROR_ALERT, alert_body.view_of())?
         rx.push_bytes(wrap_mcs_indication(1003, lic_pdu))
         rx.push_bytes(wrap_mcs_indication(1003, build_demand_active_wire(0x000103EA, 1280, 720, 8192, 1)))
-        rx.push_bytes(build_finalization_replies(0x000103EA))
+        rx.push_bytes(build_finalization_replies(0x000103EA)?)
         // Inbound FastPath bitmap update.
         let fp_payload: [u8; 5] = [0x01, 0x02, 0x00, 0x01, 0x00]
         rx.push_bytes(build_fastpath_frame(fp_payload))
@@ -331,7 +345,7 @@ test "licensing, finalization, error info, reactivation, next_event, disconnect,
         // DeactivateAll -> client reactivates at new size 1920x1080, share 0x00020001.
         rx.push_bytes(build_deactivate_all_wire(0x000103EA))
         rx.push_bytes(wrap_mcs_indication(1003, build_demand_active_wire(0x00020001, 1920, 1080, 16256, 1)))
-        rx.push_bytes(build_finalization_replies(0x00020001))
+        rx.push_bytes(build_finalization_replies(0x00020001)?)
         // Slow-path bitmap update normalized to fast-path format.
         let slow_upd_body: [u8; 4] = [0x01, 0x00, 0xAA, 0xBB]
         let slow_upd = pdu.wrap_share_data_pdu(0x00020001, 1002, .Update, slow_upd_body)?
@@ -414,10 +428,7 @@ test "read_nla_message handles split reads, oversized rejection, and ServerNonce
     let oversized: [u8; 5] = [0x30, 0x83, 0x02, 0x00, 0x00]
     assert (try read_nla_message_from_bytes(oversized, MAX_NLA_MESSAGE_SIZE)).is_err()
 
-    // Server-side 0x30 TSRequest credential refusal mapped via read_ts_request_error.
-    let bad_cred = auth.encode_ts_request_with_version(6, [], b"", b"", b"")
     // Manually construct minimal DER TSRequest { [4] errorCode = 0xC000006D }.
-    let _ = bad_cred
     let err_ts: [u8; 10] = [0x30, 0x08, 0xA4, 0x06, 0x02, 0x04, 0xC0, 0x00, 0x00, 0x6D]
     let pipe_err = Shared.new(Mutex.new(wire.MemPipe.from_rx(err_ts)))
     provide { wire.Transport.Memory(move pipe_err) } {
@@ -429,9 +440,9 @@ test "read_nla_message handles split reads, oversized rejection, and ServerNonce
 
     // ServerNonce overrides clientNonce in CredSSP v5+.
     let cn: [u8; 4] = [1, 2, 3, 4]
-    let ts_sn = auth.TsRequest { version: 6, nego_tokens: [], auth_info: [], pub_key_auth: [], error_code: 0, client_nonce: [], server_nonce: [9, 8, 7, 6] }
+    let ts_sn = auth.TsRequest { version: 6, nego_tokens: [], auth_info: [], pub_key_auth: [], error_code: 0, server_nonce: [9, 8, 7, 6] }
     assert auth.credssp_binding_nonce(ts_sn, cn) == [9, 8, 7, 6]
-    let ts_empty = auth.TsRequest { version: 6, nego_tokens: [], auth_info: [], pub_key_auth: [], error_code: 0, client_nonce: [], server_nonce: [] }
+    let ts_empty = auth.TsRequest { version: 6, nego_tokens: [], auth_info: [], pub_key_auth: [], error_code: 0, server_nonce: [] }
     assert auth.credssp_binding_nonce(ts_empty, cn) == [1, 2, 3, 4]
 }
 
@@ -586,12 +597,6 @@ priv struct CredSspSrvState {
     priv srv_sec: auth.NtlmSecurity
 }
 
-priv fn make_credssp_server_nonce() -> [u8; 32] {
-    let n: [u8; 32] = [0; 32]
-    for i in 0..32 { n[i] = (0xA0 + i).to_u8() }
-    n
-}
-
 priv fn md5_key_with_magic(key: [u8; 16], magic: [u8]) -> [u8; 16] {
     let buf = std.bytes.Bytes.with_capacity(16 + magic.len())
     buf.push_bytes(key)
@@ -599,7 +604,7 @@ priv fn md5_key_with_magic(key: [u8; 16], magic: [u8]) -> [u8; 16] {
     std.crypto.md5(buf)
 }
 
-priv fn derive_test_server_sec(_challenge: [u8]) -> auth.NtlmSecurity fails { Error } {
+priv fn derive_test_server_sec() -> auth.NtlmSecurity fails { Error } {
     // Under `std.sys.Random.Fixed`, `NtlmContext.authenticate_message` draws 24 bytes
     // and slices `[8..24]` as the exported session key. Swap client/server keys for the server side.
     let exp_vec = std.rand.stream_bytes(0, 24)
@@ -625,12 +630,6 @@ priv fn server_pub_key_auth_hash(pub_key: [u8], nonce: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(32)
     out.push_bytes(digest)
     std.bytes.Bytes.into_vec(move out)
-}
-
-priv fn credssp_step2_with_nonce(ver: u32, tok: [u8], server_nonce: [u8]) -> Vec<u8> {
-    let tok_vec = std.bytes.Bytes.with_capacity(tok.len())
-    tok_vec.push_bytes(tok)
-    auth.encode_ts_request_with_version(ver, [std.bytes.Bytes.into_vec(move tok_vec)], b"", b"", server_nonce)
 }
 
 priv layer CredSspMockTransport(move st: Shared<Mutex<CredSspSrvState>>): wire.Transport {
@@ -664,14 +663,16 @@ priv layer CredSspMockTransport(move st: Shared<Mutex<CredSspSrvState>>): wire.T
                 if s.step == 0 {
                     // Reply with Step 2 NTLM Challenge + serverNonce (CredSSP v6).
                     s.step = 1
-                    let rsp2 = credssp_step2_with_nonce(6, s.challenge, s.server_nonce)
+                    let tok_vec = std.bytes.Bytes.with_capacity(s.challenge.len())
+                    tok_vec.push_bytes(s.challenge)
+                    let rsp2 = auth.encode_ts_request_with_version(6, [std.bytes.Bytes.into_vec(move tok_vec)], b"", b"", s.server_nonce)
                     s.tx_buf.push_bytes(rsp2)
                 } else if s.step == 1 {
                     s.step = 2
-                    let expected_cli = auth.compute_client_pub_key_auth(6, s.pub_key, s.server_nonce)
+                    let expected_cli = try auth.compute_client_pub_key_auth(6, s.pub_key, s.server_nonce)
                     let dec = try s.srv_sec.unseal(req.pub_key_auth)
-                    if dec is .Ok(plain_pka) {
-                        s.pka_ok = plain_pka == expected_cli
+                    if dec is .Ok(plain_pka) && expected_cli is .Ok(exp_pka) {
+                        s.pka_ok = plain_pka == exp_pka
                     }
                     let rsp4 = if s.step4_override is .Some(ov) {
                         ov.clone()
@@ -703,12 +704,14 @@ priv layer CredSspMockTransport(move st: Shared<Mutex<CredSspSrvState>>): wire.T
 
 priv fn new_credssp_state(move override4: Option<Vec<u8>>) -> Shared<Mutex<CredSspSrvState>> fails { Error } {
     let ch = make_ntlm_challenge_msg([1, 2, 3, 4, 5, 6, 7, 8])
-    let srv_sec = derive_test_server_sec(ch)?
+    let srv_sec = derive_test_server_sec()?
+    let server_nonce: [u8; 32] = [0; 32]
+    for i in 0..32 { server_nonce[i] = (0xA0 + i).to_u8() }
     let st = CredSspSrvState {
         step: 0,
         challenge: ch,
         pub_key: [0x04, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE],
-        server_nonce: make_credssp_server_nonce(),
+        server_nonce,
         step4_override: override4,
         rx_buf: std.bytes.Bytes.new(),
         tx_buf: std.bytes.Bytes.new(),
@@ -843,7 +846,7 @@ test "read_event_once returns after one control PDU and preserves queued events 
     }
 }
 
-test "reusable rx and bulk decompression buffers handle repeated fastpath and slowpath frames" {
+test "reusable rx and bulk decompression buffers handle repeated fastpath frames with MPPC history" {
     provide { std.sys.Clock.Fixed, std.Log.Null } {
         let rx = std.bytes.Bytes.new()
         let comp_fp: [u8; 7] = [0x0B | 0x80, 0x20 | 0x40 | 0x01, 3, 0, 'a', 'b', 'c']
@@ -852,11 +855,15 @@ test "reusable rx and bulk decompression buffers handle repeated fastpath and sl
         rx.push_bytes(build_fastpath_frame(plain_fp))
         let comp_fp2: [u8; 7] = [0x0B | 0x80, 0x20 | 0x01, 3, 0, 'd', 'e', 'f']
         rx.push_bytes(build_fastpath_frame(comp_fp2))
+        // Slow-path DataPDU carrying a 2-byte bitmap update.
+        let sp_body = pdu.wrap_share_data_pdu(0x000103EA, 1002, .Update, [0x01, 0x00, 0xAA, 0xBB])?
+        rx.push_bytes(wrap_mcs_indication(1003, sp_body))
 
         let pipe = Shared.new(Mutex.new(wire.MemPipe.from_rx(rx.view_of())))
         provide { wire.Transport.Memory(move pipe) } {
             let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
             defer Client.close(move c)
+            c.channel_id_map.insert("global", 1003)
 
             let u1 = c.read_update()?
             assert u1.data == [0x0B, 3, 0, 'a', 'b', 'c']
@@ -864,6 +871,8 @@ test "reusable rx and bulk decompression buffers handle repeated fastpath and sl
             assert u2 == Event.DisplayUpdate([0x01, 2, 0, 'x', 'y'])
             let u3 = c.next_event()?
             assert u3 == Event.DisplayUpdate([0x0B, 3, 0, 'd', 'e', 'f'])
+            let u4 = c.next_event()?
+            assert u4 == Event.DisplayUpdate([0x01, 0x04, 0x00, 0x01, 0x00, 0xAA, 0xBB])
         }
     }
 }

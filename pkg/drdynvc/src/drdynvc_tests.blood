@@ -6,22 +6,10 @@ test "caps pdu deserialize validates command" {
     assert got.version == CAPS_VERSION_2
 
     let bad: [u8; 4] = [CMD_CREATE << 4, 0x00, 0x02, 0x00]
-    let res: Option<Error> = try {
-        let _ = parse_caps(bad)?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert res == .Some(.UnexpectedCommand { expected: CMD_CAPS, got: CMD_CREATE })
+    assert (try parse_caps(bad)) == .Err(.UnexpectedCommand { expected: CMD_CAPS, got: CMD_CREATE })
 
     let short: [u8; 3] = [CMD_CAPS << 4, 0x00, 0x02]
-    let short_err: Option<Error> = try {
-        let _ = parse_caps(short)?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert short_err == .Some(.TooShort)
+    assert (try parse_caps(short)) == .Err(.TooShort)
 }
 
 test "create response pdu serialize width selection and promotion" {
@@ -64,30 +52,11 @@ test "create request parsing strips NUL terminator" {
 
 test "data pdu, data first header, close, and parse errors" {
     let empty: [u8; 0] = []
-    let empty_err: Option<Error> = try {
-        let _ = parse_pdu(empty)?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert empty_err == .Some(.TooShort)
+    assert (try parse_pdu(empty)) == .Err(.TooShort)
 
     let four: [u8; 4] = [0x01, 0x02, 0x03, 0x04]
-    let sel_err: Option<Error> = try {
-        let _ = read_channel_id(four, 3)?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert sel_err == .Some(.InvalidChannelIdSelector { selector: 3 })
-
-    let len_sel_err: Option<Error> = try {
-        let _ = read_length(four, 3)?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert len_sel_err == .Some(.InvalidLengthSelector { selector: 3 })
+    assert (try read_channel_id(four, 3)) == .Err(.InvalidChannelIdSelector { selector: 3 })
+    assert (try read_length(four, 3)) == .Err(.InvalidLengthSelector { selector: 3 })
 
     let raw = encode_data(0x010203, b"hi")
     let (hdr, rem) = parse_pdu(raw)?
@@ -119,42 +88,6 @@ test "data pdu, data first header, close, and parse errors" {
     assert ctail.len() == 0
 }
 
-test "soft sync request and response round trip and validation" {
-    let req_buf = std.bytes.Bytes.new()
-    req_buf.push_byte(Header { cb_ch_id: 0, sp: 0, cmd: CMD_SOFT_SYNC_REQUEST }.encode())
-    req_buf.push_byte(0)
-    req_buf.push_u32_le(12)
-    req_buf.push_u16_le(0x0002)
-    req_buf.push_u16_le(1)
-    req_buf.push_u32_le(0x00000001)
-    req_buf.push_u16_le(42)
-    let req = parse_soft_sync_request(req_buf)?
-    assert req.flags == 0x0002
-    assert req.channel_list.len() == 1
-    assert req.channel_list[0].tunnel_type == 1
-    assert req.channel_list[0].channel_ids == 42
-
-    let bad_req = std.bytes.Bytes.new()
-    bad_req.push_byte(Header { cb_ch_id: 0, sp: 0, cmd: CMD_SOFT_SYNC_REQUEST }.encode())
-    bad_req.push_byte(0)
-    bad_req.push_u32_le(100)
-    bad_req.push_u16_le(0x0002)
-    let bad_err: Option<Error> = try {
-        let _ = parse_soft_sync_request(bad_req)?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert bad_err == .Some(.InvalidSoftSync)
-
-    let resp = SoftSyncResponsePdu { tunnels_to_switch: [1, 3] }.encode()
-    assert resp.len() == 16
-    assert Header.decode(resp[0]).cmd == CMD_SOFT_SYNC_RESPONSE
-    assert std.bytes.load_u32_le(resp, 4) == 2
-    assert std.bytes.load_u32_le(resp, 8) == 1
-    assert std.bytes.load_u32_le(resp, 12) == 3
-}
-
 test "reassembler enforces max size, trims single-chunk padding, and drops overflow" {
     let r = Reassembler.new(64)
 
@@ -181,13 +114,7 @@ test "reassembler enforces max size, trims single-chunk padding, and drops overf
     // Declared total above max_message_size is rejected and clears partial state.
     let huge = std.bytes.Bytes.new()
     huge.push_u32_le(65)
-    let huge_err: Option<Error> = try {
-        let _ = r.push_first(7, 2, huge)?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert huge_err == .Some(.MessageTooLarge { size: 65, limit: 64 })
+    assert (try r.push_first(7, 2, huge)) == .Err(.MessageTooLarge { size: 65, limit: 64 })
     assert !r.is_active(7)
 
     // Overflow on continuation chunk fails and evicts partial state.
@@ -195,13 +122,7 @@ test "reassembler enforces max size, trims single-chunk padding, and drops overf
     start.push_byte(60)
     start.push_bytes([0xAAu8; 40])
     assert r.push_first(8, 0, start)?.is_none()
-    let ovf_err: Option<Error> = try {
-        let _ = r.push_data(8, [0xBBu8; 30])?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert ovf_err is .Some(.MessageTooLarge { .. })
+    assert (try r.push_data(8, [0xBBu8; 30])) is .Err(.MessageTooLarge { .. })
     assert !r.is_active(8)
 }
 
@@ -249,13 +170,7 @@ test "reassembler and channel table cap concurrent partial messages and open cha
     // Replacing an existing channel's partial message is still allowed.
     assert r.push_first(1, 1, partial)?.is_none()
     // A new channel past MAX_PARTIAL_MESSAGES must be rejected.
-    let overflow_err: Option<Error> = try {
-        let _ = r.push_first(MAX_PARTIAL_MESSAGES.to_u32() + 1, 1, partial)?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert overflow_err == .Some(.TooManyPartialMessages {
+    assert (try r.push_first(MAX_PARTIAL_MESSAGES.to_u32() + 1, 1, partial)) == .Err(.TooManyPartialMessages {
         count: MAX_PARTIAL_MESSAGES,
         limit: MAX_PARTIAL_MESSAGES,
     })

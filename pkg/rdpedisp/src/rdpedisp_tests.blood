@@ -31,29 +31,9 @@ test "caps pdu parse saturates overflow and validates type and length" {
     let ovf = parse_caps(build_caps(PDU_TYPE_CAPS, 20, max_u32, max_u32, max_u32))?
     assert ovf.max_monitor_area_size == max_u32
 
-    let short_len_err: Option<DispError> = try {
-        let _ = parse_caps(build_caps(PDU_TYPE_CAPS, 19, 1, 100, 100))?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert short_len_err == .Some(.InvalidLength { length: 19 })
-
-    let bad_type_err: Option<DispError> = try {
-        let _ = parse_caps(build_caps(PDU_TYPE_MONITOR_LAYOUT, 20, 1, 100, 100))?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert bad_type_err == .Some(.UnexpectedPduType { expected: PDU_TYPE_CAPS, got: PDU_TYPE_MONITOR_LAYOUT })
-
-    let trunc_err: Option<DispError> = try {
-        let _ = parse_caps([0u8; 19])?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert trunc_err is .Some(.TooShort { .. })
+    assert (try parse_caps(build_caps(PDU_TYPE_CAPS, 19, 1, 100, 100))) == .Err(.InvalidLength { length: 19 })
+    assert (try parse_caps(build_caps(PDU_TYPE_MONITOR_LAYOUT, 20, 1, 100, 100))) == .Err(.UnexpectedPduType { expected: PDU_TYPE_CAPS, got: PDU_TYPE_MONITOR_LAYOUT })
+    assert (try parse_caps([0u8; 19])) is .Err(.TooShort { .. })
 }
 
 test "monitor layout clamping and parse pdu type" {
@@ -71,13 +51,7 @@ test "monitor layout clamping and parse pdu type" {
     assert parsed.monitors[0].desktop_scale_factor == 100
     assert parsed.monitors[0].device_scale_factor == 100
 
-    let short_err: Option<DispError> = try {
-        let _ = parse_pdu_type([1, 2, 3])?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert short_err is .Some(.TooShort { .. })
+    assert (try parse_pdu_type([1, 2, 3])) is .Err(.TooShort { .. })
 }
 
 test "monitor count must account for the entire declared layout payload" {
@@ -118,7 +92,7 @@ test "multi monitor layout encodes negative coords and validates bounds" {
         desktop_scale_factor: 150,
         device_scale_factor: 140,
     }
-    let raw = MonitorLayoutPdu.new([m1, m2]).encode()
+    let raw = MonitorLayoutPdu { monitors: [m1, m2] }.encode()
     let want_len = 16 + 2 * MONITOR_LAYOUT_SIZE
     assert raw.len() == want_len
     assert std.bytes.load_u32_le(raw, 4).to_u64() == want_len
@@ -144,11 +118,5 @@ test "multi monitor layout encodes negative coords and validates bounds" {
     bad.push_u32_le(16)
     bad.push_u32_le(MONITOR_LAYOUT_SIZE.to_u32())
     bad.push_u32_le(10)
-    let bad_err: Option<DispError> = try {
-        let _ = parse_monitor_layout(bad)?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert bad_err == .Some(.ExcessiveMonitorCount { count: 10, remaining: 0 })
+    assert (try parse_monitor_layout(bad)) == .Err(.ExcessiveMonitorCount { count: 10, remaining: 0 })
 }

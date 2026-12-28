@@ -30,10 +30,7 @@ pub fn Type.from_u16(v: u16) -> Type {
     }
 }
 
-pub fn Type.is_demand_active(t: Type) -> bool { t is .DemandActive }
-pub fn Type.is_confirm_active(t: Type) -> bool { t is .ConfirmActive }
 pub fn Type.is_deactivate_all(t: Type) -> bool { t is .DeactivateAll }
-pub fn Type.is_data(t: Type) -> bool { t is .Data }
 
 /// `TS_SHARECONTROLHEADER` (6 bytes, MS-RDPBCGR 2.2.8.1.1.1.1).
 @derive(Copy, Eq, Show)
@@ -125,14 +122,7 @@ pub fn Type2.from_u8(v: u8) -> Type2 {
 
 pub fn Type2.is_update(t: Type2) -> bool { t is .Update }
 pub fn Type2.is_control(t: Type2) -> bool { t is .Control }
-pub fn Type2.is_pointer(t: Type2) -> bool { t is .Pointer }
-pub fn Type2.is_input(t: Type2) -> bool { t is .Input }
 pub fn Type2.is_synchronize(t: Type2) -> bool { t is .Synchronize }
-pub fn Type2.is_refresh_rect(t: Type2) -> bool { t is .RefreshRect }
-pub fn Type2.is_suppress_output(t: Type2) -> bool { t is .SuppressOutput }
-pub fn Type2.is_shutdown_request(t: Type2) -> bool { t is .ShutdownRequest }
-pub fn Type2.is_save_session_info(t: Type2) -> bool { t is .SaveSessionInfo }
-pub fn Type2.is_font_list(t: Type2) -> bool { t is .FontList }
 pub fn Type2.is_font_map(t: Type2) -> bool { t is .FontMap }
 pub fn Type2.is_error_info(t: Type2) -> bool { t is .ErrorInfo }
 
@@ -216,7 +206,7 @@ pub fn wrap_share_data_pdu(share_id: u32, pdu_source: u16, pdu_type2: Type2, bod
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Exclusive 16-bit rectangle (`TS_RECTANGLE16`).
+/// Inclusive 16-bit rectangle (`TS_RECTANGLE16`).
 @derive(Copy, Eq, Show)
 pub struct Rect16 {
     pub left: u16 = 0
@@ -232,22 +222,18 @@ pub fn Rect16.serialize_into(r: Rect16, mut out: std.bytes.Bytes) {
     out.push_u16_le(r.bottom)
 }
 
+priv fn clamp_inclusive_u16(dim: u64) -> u16 {
+    if dim == 0 {
+        0
+    } else if dim - 1 > std.u16.MAX.to_u64() {
+        std.u16.MAX
+    } else {
+        (dim - 1).to_u16()
+    }
+}
+
 pub fn Rect16.from_dimensions(width: u64, height: u64) -> Rect16 {
-    let right: u16 = if width == 0 {
-        0
-    } else if width - 1 > std.u16.MAX.to_u64() {
-        std.u16.MAX
-    } else {
-        (width - 1).to_u16()
-    }
-    let bottom: u16 = if height == 0 {
-        0
-    } else if height - 1 > std.u16.MAX.to_u64() {
-        std.u16.MAX
-    } else {
-        (height - 1).to_u16()
-    }
-    Rect16 { left: 0, top: 0, right, bottom }
+    Rect16 { left: 0, top: 0, right: clamp_inclusive_u16(width), bottom: clamp_inclusive_u16(height) }
 }
 
 /// Client Refresh Rect PDU (`PDUTYPE2_REFRESH_RECT`, MS-RDPBCGR 2.2.11.2).
@@ -352,11 +338,11 @@ pub fn DataPDU.serialize(pdu: DataPDU) -> Vec<u8> fails { Error } {
             .Synchronize(s) => s.serialize_into(mut body),
             .Control(c) => c.serialize_into(mut body),
             .FontList(fl) => fl.serialize_into(mut body),
-            .FontMap(_) => (),
+            .FontMap(_) => fail Error.Unsupported { msg: "FontMap serialization unsupported" },
             .ErrorInfo(ei) => ei.serialize_into(mut body),
-            .SaveSessionInfo => (),
-            .Update => (),
-            .Pointer => (),
+            .SaveSessionInfo => fail Error.Unsupported { msg: "SaveSessionInfo serialization unsupported" },
+            .Update => fail Error.Unsupported { msg: "Update serialization unsupported" },
+            .Pointer => fail Error.Unsupported { msg: "Pointer serialization unsupported" },
         }
     }
     wrap_share_data_pdu(

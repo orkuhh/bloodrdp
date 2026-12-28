@@ -41,8 +41,6 @@ priv fn rng_i16(mut r: TestRng) -> i16 {
 }
 
 priv struct SurfaceBuf {
-    priv w: u64
-    priv h: u64
     priv stride: u64
     priv pix: Vec<u8>
 }
@@ -57,7 +55,7 @@ priv fn new_surface_buf(w: u64, h: u64) -> SurfaceBuf {
         b.push_byte(3)
         b.push_byte(4)
     }
-    SurfaceBuf { w, h, stride, pix: std.bytes.Bytes.into_vec(move b) }
+    SurfaceBuf { stride, pix: std.bytes.Bytes.into_vec(move b) }
 }
 
 priv fn pixel_eq(s: SurfaceBuf, x: u64, y: u64, r: u8, g: u8, b: u8, a: u8) -> bool {
@@ -251,18 +249,6 @@ priv fn build_message(region_bytes: [u8]) -> Vec<u8> {
     build_context_block(mut out, FLAG_SUBBAND_DIFFING)
     build_frame_begin_block(mut out, 1, 1)
     out.push_bytes(region_bytes)
-    build_frame_end_block(mut out)
-    std.bytes.Bytes.into_vec(move out)
-}
-
-priv fn build_message_regions(regions: [Vec<u8>]) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    build_sync_block(mut out)
-    build_context_block(mut out, FLAG_SUBBAND_DIFFING)
-    build_frame_begin_block(mut out, 1, regions.len().to_u16())
-    for i in 0..regions.len() {
-        out.push_bytes(regions[i].view_of())
-    }
     build_frame_end_block(mut out)
     std.bytes.Bytes.into_vec(move out)
 }
@@ -622,9 +608,6 @@ priv struct UpgradeSequence {
     priv progs: Vec<ProgQuant>
     priv simple: Vec<u8>
     priv passes: Vec<Vec<u8>>
-    priv x: u16
-    priv y: u16
-    priv flags: u8
 }
 
 priv fn new_upgrade_sequence(mut rng: TestRng, x: u16, y: u16, flags: u8) -> UpgradeSequence {
@@ -680,7 +663,7 @@ priv fn new_upgrade_sequence(mut rng: TestRng, x: u16, y: u16, flags: u8) -> Upg
         passes.push(build_upgrade_tile(qi, x, y, quality, u0_s, u0_r, u1_s, u1_r, u2_s, u2_r))
     }
 
-    UpgradeSequence { quants, progs, simple, passes, x, y, flags }
+    UpgradeSequence { quants, progs, simple, passes }
 }
 
 priv fn coder_copy_vec(xs: [u8]) -> Vec<u8> {

@@ -32,7 +32,7 @@ test "viewport aspect fit and pointer coordinate mapping clamp strictly inside d
 
 test "framebuffer applies Fast-Path raw 32bpp bitmap update and fragmented reassembly" {
     let fb = Framebuffer.new(8, 8)
-    // Build a 2x2 raw BGRA32 bitmap rect at (2, 1)..(3, 2) with bright red (B=0, G=0, R=255, A=0).
+    // Build a 2x2 raw BGRA32 bitmap rect at (2, 1)..(3, 2) with (B=0x10, G=0x20, R=0xE0, A=0x00).
     let bm_payload = std.bytes.Bytes.new()
     bm_payload.push_u16_le(fastpath.UPDATE_TYPE_BITMAP)
     bm_payload.push_u16_le(1) // 1 rect
@@ -52,15 +52,8 @@ test "framebuffer applies Fast-Path raw 32bpp bitmap update and fragmented reass
 
     // Split across FRAGMENT_FIRST and FRAGMENT_LAST to test reassembly.
     let split = body.len() / 2
-    let p1 = std.bytes.Bytes.new()
-    p1.push_byte(fastpath.UpdateCode.Bitmap.to_u8() | (fastpath.FRAGMENT_FIRST << 4))
-    p1.push_u16_le(split.to_u16())
-    p1.push_bytes(body[0..split])
-
-    let p2 = std.bytes.Bytes.new()
-    p2.push_byte(fastpath.UpdateCode.Bitmap.to_u8() | (fastpath.FRAGMENT_LAST << 4))
-    p2.push_u16_le((body.len() - split).to_u16())
-    p2.push_bytes(body[split..body.len()])
+    let p1 = wrap_fp_unit(fastpath.UpdateCode.Bitmap.to_u8(), fastpath.FRAGMENT_FIRST, body[0..split])
+    let p2 = wrap_fp_unit(fastpath.UpdateCode.Bitmap.to_u8(), fastpath.FRAGMENT_LAST, body[split..body.len()])
 
     provide { std.Log.Null } {
         assert !fb.apply_display_update(p1.view_of())
@@ -80,24 +73,7 @@ test "framebuffer applies Fast-Path raw 32bpp bitmap update and fragmented reass
 test "framebuffer applies MS-RDPEGFX CreateSurface, MapSurfaceToOutput, SolidFill, and EndFrame" {
     let fb = Framebuffer.new(16, 16)
     let stream = std.bytes.Bytes.new()
-
-    // CreateSurface (id=1, 16x16, XRGB_8888)
-    stream.push_u16_le(rdpegfx.CMD_CREATE_SURFACE)
-    stream.push_u16_le(0)
-    stream.push_u32_le(15)
-    stream.push_u16_le(1)
-    stream.push_u16_le(16)
-    stream.push_u16_le(16)
-    stream.push_byte(rdpegfx.PIXEL_FORMAT_XRGB8888)
-
-    // MapSurfaceToOutput (id=1, origin 0,0)
-    stream.push_u16_le(rdpegfx.CMD_MAP_SURFACE_TO_OUTPUT)
-    stream.push_u16_le(0)
-    stream.push_u32_le(20)
-    stream.push_u16_le(1)
-    stream.push_u16_le(0)
-    stream.push_u32_le(0)
-    stream.push_u32_le(0)
+    push_egfx_create_and_map(mut stream, 1, 16, 16)
 
     // SolidFill on surface 1: rect (4, 4, 8, 8) with crimson (R=0xDC, G=0x1F, B=0x3A)
     let fill = rdpegfx.build_solid_fill(
@@ -106,12 +82,7 @@ test "framebuffer applies MS-RDPEGFX CreateSurface, MapSurfaceToOutput, SolidFil
         [rdpegfx.Rect { left: 4, top: 4, right: 8, bottom: 8 }],
     )
     stream.push_bytes(fill.view_of())
-
-    // EndFrame (frame_id=42)
-    stream.push_u16_le(rdpegfx.CMD_END_FRAME)
-    stream.push_u16_le(0)
-    stream.push_u32_le(12)
-    stream.push_u32_le(42)
+    push_egfx_end_frame(mut stream, 42)
 
     let (changed, acks) = provide { std.Log.Null } {
         fb.apply_graphics_pdus(stream.view_of())
@@ -263,21 +234,8 @@ test "fuzz framebuffer untrusted DisplayUpdate and EGFX bytes never trap" (seed:
 }
 
 priv fn push_egfx_create_and_map(mut out: std.bytes.Bytes, sid: u16, w: u16, h: u16) {
-    out.push_u16_le(rdpegfx.CMD_CREATE_SURFACE)
-    out.push_u16_le(0)
-    out.push_u32_le(15)
-    out.push_u16_le(sid)
-    out.push_u16_le(w)
-    out.push_u16_le(h)
-    out.push_byte(rdpegfx.PIXEL_FORMAT_XRGB8888)
-
-    out.push_u16_le(rdpegfx.CMD_MAP_SURFACE_TO_OUTPUT)
-    out.push_u16_le(0)
-    out.push_u32_le(20)
-    out.push_u16_le(sid)
-    out.push_u16_le(0)
-    out.push_u32_le(0)
-    out.push_u32_le(0)
+    vtear_push_create(mut out, sid, w, h)
+    vtear_push_map(mut out, sid)
 }
 
 priv fn push_egfx_w2s1(
@@ -306,10 +264,7 @@ priv fn push_egfx_w2s1(
 }
 
 priv fn push_egfx_end_frame(mut out: std.bytes.Bytes, frame_id: u32) {
-    out.push_u16_le(rdpegfx.CMD_END_FRAME)
-    out.push_u16_le(0)
-    out.push_u32_le(12)
-    out.push_u32_le(frame_id)
+    vtear_push_end_frame(mut out, frame_id)
 }
 
 priv fn make_raw_bitmap_update(w: u16, h: u16, b: u8, g: u8, r: u8) -> Vec<u8> {
@@ -437,6 +392,7 @@ test "parse_cli_args preserves defaults, env vars, all 17 flags, and rejects inv
         assert parse_cli_args(["--port", "70000"]) is .Err(_)
         assert parse_cli_args(["--width", "0"]) is .Err(_)
         assert parse_cli_args(["--height", "9000"]) is .Err(_)
+        assert parse_cli_args(["--max-frames", "0"]) is .Err(_)
         assert parse_cli_args(["--max-frames", "nope"]) is .Err(_)
     }
 
@@ -526,15 +482,7 @@ test "CMD_RESET_GRAPHICS clears fb.rgba even when dimensions are unchanged" {
     push_egfx_end_frame(mut draw, 1)
 
     let reset = std.bytes.Bytes.new()
-    reset.push_u16_le(rdpegfx.CMD_RESET_GRAPHICS)
-    reset.push_u16_le(0)
-    reset.push_u32_le(340)
-    reset.push_u32_le(16)
-    reset.push_u32_le(16)
-    reset.push_u32_le(0)
-    for _ in 0..320 {
-        reset.push_byte(0)
-    }
+    vtear_push_reset(mut reset, 16, 16)
 
     provide { std.Log.Null } {
         let (c1, _) = fb.apply_graphics_pdus(draw.view_of())
@@ -906,10 +854,4 @@ test "SharedScreen double-buffer swap and UI scroll/ModSync coalescing work clea
     assert c6 is .Ok(.Key { scancode: 0x1Eu8, extended: false, down: true })
     assert c7 is .Ok(.Key { scancode: 0x30u8, extended: false, down: true })
     assert cmd_ch.try_recv() is .Err(.Empty)
-}
-
-test "parse_cli_args rejects out-of-range --max-frames 0" {
-    provide { std.sys.Env.Empty } {
-        assert parse_cli_args(["--max-frames", "0"]) is .Err(_)
-    }
 }

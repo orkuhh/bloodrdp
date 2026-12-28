@@ -31,30 +31,6 @@ priv fn gz_read_bits(mut br: GzBitReader, src: [u8], n: u32) -> u32 fails { Erro
     val
 }
 
-priv fn gz_align_byte(mut br: GzBitReader) {
-    let drop = br.nbits & 7
-    if drop > 0 {
-        br.buf >>= drop
-        br.nbits -= drop
-    }
-}
-
-priv fn gz_read_byte_aligned(mut br: GzBitReader, src: [u8]) -> u8 fails { Error } {
-    gz_align_byte(mut br)
-    if br.nbits >= 8 {
-        let b = (br.buf & 0xFF).to_u8()
-        br.buf >>= 8
-        br.nbits -= 8
-        return b
-    }
-    if br.pos >= src.len() {
-        fail .TruncatedData { msg: "gzip: unexpected EOF reading byte" }
-    }
-    let b = src[br.pos]
-    br.pos += 1
-    b
-}
-
 priv struct GzHuff {
     pub counts: [u32; 16]
     pub syms: [u16; 320]
@@ -170,41 +146,14 @@ priv fn gz_inflate_codes(mut br: GzBitReader, src: [u8], lit: GzHuff, dist: GzHu
 
 priv fn gz_inflate(src: [u8]) -> Vec<u8> fails { Error } {
     if src.len() < 18 || src[0] != 0x1F || src[1] != 0x8B || src[2] != 8 {
-        fail .InvalidHeader { msg: "gzip: bad header" }
+        fail .Format { msg: "gzip: bad header" }
     }
-    let flg = src[3]
-    let pos: u64 = 10
-    if (flg & 0x04) != 0 {
-        if src.len() - pos < 2 { fail .TruncatedData { msg: "gzip: extra" } }
-        let xlen = read_u16_le_slice(src, pos).to_u64()
-        pos += 2 + xlen
-    }
-    if (flg & 0x08) != 0 {
-        while pos < src.len() && src[pos] != 0 { pos += 1 }
-        pos += 1
-    }
-    if (flg & 0x10) != 0 {
-        while pos < src.len() && src[pos] != 0 { pos += 1 }
-        pos += 1
-    }
-    if (flg & 0x02) != 0 { pos += 2 }
-    if pos >= src.len() { fail .TruncatedData { msg: "gzip: truncated header" } }
-
-    let br = GzBitReader { buf: 0, nbits: 0, pos }
+    let br = GzBitReader { buf: 0, nbits: 0, pos: 10 }
     let out: Vec<u8> = []
     loop {
         let bfinal = gz_read_bits(mut br, src, 1)?
         let btype = gz_read_bits(mut br, src, 2)?
-        if btype == 0 {
-            let l0 = gz_read_byte_aligned(mut br, src)?.to_u64()
-            let l1 = gz_read_byte_aligned(mut br, src)?.to_u64()
-            let _n0 = gz_read_byte_aligned(mut br, src)?
-            let _n1 = gz_read_byte_aligned(mut br, src)?
-            let n = l0 | (l1 << 8)
-            for _ in 0..n {
-                out.push(gz_read_byte_aligned(mut br, src)?)
-            }
-        } else if btype == 1 {
+        if btype == 1 {
             let lit = gz_fixed_lit()?
             let dist = gz_fixed_dist()?
             gz_inflate_codes(mut br, src, lit, dist, mut out)?
@@ -220,37 +169,25 @@ priv fn gz_inflate(src: [u8]) -> Vec<u8> fails { Error } {
             let lens: [u8; 320] = [0; 320]
             let idx: u64 = 0
             let total = hlit + hdist
-            if total > 320 { fail .CorruptStream { msg: "gzip: too many symbols" } }
             while idx < total {
                 let sym = gz_huff_decode(mut br, src, ch)?
                 if sym < 16 {
                     lens[idx] = sym.to_u8()
                     idx += 1
-                } else if sym == 16 {
-                    if idx == 0 { fail .CorruptStream { msg: "gzip: bad repeat" } }
-                    let rep = gz_read_bits(mut br, src, 2)?.to_u64() + 3
-                    let v = lens[idx - 1]
+                } else {
+                    let (v, rep): (u8, u64) = if sym == 16 {
+                        if idx == 0 { fail .CorruptStream { msg: "gzip: bad repeat" } }
+                        (lens[idx - 1], gz_read_bits(mut br, src, 2)?.to_u64() + 3)
+                    } else if sym == 17 {
+                        (0u8, gz_read_bits(mut br, src, 3)?.to_u64() + 3)
+                    } else {
+                        (0u8, gz_read_bits(mut br, src, 7)?.to_u64() + 11)
+                    }
                     for _ in 0..rep {
                         if idx >= total { fail .CorruptStream { msg: "gzip: overflow" } }
                         lens[idx] = v
                         idx += 1
                     }
-                } else if sym == 17 {
-                    let rep = gz_read_bits(mut br, src, 3)?.to_u64() + 3
-                    for _ in 0..rep {
-                        if idx >= total { fail .CorruptStream { msg: "gzip: overflow" } }
-                        lens[idx] = 0
-                        idx += 1
-                    }
-                } else if sym == 18 {
-                    let rep = gz_read_bits(mut br, src, 7)?.to_u64() + 11
-                    for _ in 0..rep {
-                        if idx >= total { fail .CorruptStream { msg: "gzip: overflow" } }
-                        lens[idx] = 0
-                        idx += 1
-                    }
-                } else {
-                    fail .CorruptStream { msg: "gzip: invalid clen symbol" }
                 }
             }
             let lit = gz_huff_build(lens, hlit)?
@@ -312,7 +249,9 @@ test "FreeRDP planar RGBX32 vectors decode identically via decompress, decode, a
         }
 
         // Bitmap update path (bottom-up stream -> top-down output)
-        assert decompress_planar(enc.view_of(), w, h) is .Some(d) && d.view_of().eq(want.view_of())
+        let d = std.Vec.zeroed_u8(w * h * 4)
+        decode_planar_into(mut d.slice_mut(0, w * h * 4), w * 4, enc.view_of(), w, h, true)?
+        assert d.view_of().eq(want.view_of())
 
         // Stream order (graphics pipeline): bottom-up compared to flipped want
         let got = decode_planar(enc.view_of(), w, h)?
@@ -335,10 +274,12 @@ test "FreeRDP planar 16bpp vector decodes identically" {
         let r = (c >> 11) & 0x1F
         let g = (c >> 5) & 0x3F
         let b = c & 0x1F
-        want[4 * i] = clamp_byte_i32(((r << 3) + (r / 4)).to_i32())
+        want[4 * i] = ((r << 3) + (r / 4)).to_u8()
         want[4 * i + 1] = clamp_byte_i32(((g << 2) + (g / 8)).to_i32())
-        want[4 * i + 2] = clamp_byte_i32(((b << 3) + (b / 4)).to_i32())
+        want[4 * i + 2] = ((b << 3) + (b / 4)).to_u8()
         want[4 * i + 3] = 0xFF
     }
-    assert decompress_planar(enc.view_of(), w, h) is .Some(got) && got.view_of().eq(want.view_of())
+    let got = std.Vec.zeroed_u8(w * h * 4)
+    decode_planar_into(mut got.slice_mut(0, w * h * 4), w * 4, enc.view_of(), w, h, true)?
+    assert got.view_of().eq(want.view_of())
 }

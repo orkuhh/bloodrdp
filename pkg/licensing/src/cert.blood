@@ -79,7 +79,7 @@ pub fn parse_rsa_public_key_blob(b: [u8]) -> RsaPublicKey fails { Error } {
 }
 
 /// Parses an X.509 certificate DER buffer to extract and validate an RSA public key
-/// with Wave 1 bounds (512..=16384 bits, odd modulus, odd exponent >= 3).
+/// (512..=16384 bits, odd modulus, odd exponent >= 3).
 /// Uses `tls.DerReader` directly so valid 512/1024-bit and legacy-exponent certs work
 /// even though `tls.Cert.parse` enforces a 2048-bit / `e >= 65537` TLS peer profile.
 priv fn parse_x509_rsa_key(der: [u8]) -> RsaPublicKey fails { Error } {
@@ -87,7 +87,6 @@ priv fn parse_x509_rsa_key(der: [u8]) -> RsaPublicKey fails { Error } {
         fail .BadCertificate
     }
     let key_bits_span: std.bytes.Span = std.bytes.Span { off: 0, len: 0 }
-    let has_null_or_absent = false
 
     let top = tls.DerReader.new(der)
     try {
@@ -147,21 +146,15 @@ priv fn parse_x509_rsa_key(der: [u8]) -> RsaPublicKey fails { Error } {
             }
             fail .NoRsaKey
         }
-        if alg_r.done() {
-            has_null_or_absent = true
-        } else {
+        if !alg_r.done() {
             let param = alg_r.expect(der, DER_NULL)?
             tls.der_null(der, param)?
             alg_r.finish()?
-            has_null_or_absent = true
         }
         key_bits_span = pk_bits.bytes
     } catch {
         tls.BadDer { .. } => fail .BadCertificate,
         _ => ?,
-    }
-    if !has_null_or_absent {
-        fail .BadRsaKey
     }
 
     let key_der = span_slice(der, key_bits_span)
@@ -209,8 +202,11 @@ pub fn parse_server_certificate(cert: [u8]) -> RsaPublicKey fails { Error } {
     let version = raw_version & 0x7FFF_FFFF
     match version {
         CERT_CHAIN_VERSION_1 => {
-            // Skip dwVersion (4), dwSigAlgId (4), dwKeyAlgId (4), and wPublicKeyBlobType (2).
+            // dwVersion (4), dwSigAlgId (4), dwKeyAlgId (4), wPublicKeyBlobType (2), wPublicKeyBlobLen (2).
             if cert.len() < 16 {
+                fail .BadCertificate
+            }
+            if read_u16_le_checked(cert, 12)? != BB_RSA_KEY_BLOB {
                 fail .BadCertificate
             }
             let blob_len = read_u16_le_checked(cert, 14)?.to_u64()

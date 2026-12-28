@@ -16,34 +16,8 @@ pub fn NSCodecScratch.with_capacity(cap: u64) -> NSCodecScratch {
 }
 
 priv fn round_up_to_multiple(n: u64, m: u64) -> u64 {
-    if m == 0 { return n }
     let r = n % m
     if r != 0 { n + m - r } else { n }
-}
-
-@overflow(wrap)
-priv fn fill_bytes_ff(mut p: [u8]) {
-    let n = p.len()
-    let k: u64 = 0
-    if n >= 32 {
-        let v32 = std.simd.u8x32.splat(0xFF)
-        while k + 32 <= n {
-            std.simd.u8x32.store(v32, mut p, k)
-            k += 32
-        }
-    }
-    if k + 16 <= n {
-        std.simd.u8x16.store(std.simd.u8x16.splat(0xFF), mut p, k)
-        k += 16
-    }
-    while k + 8 <= n {
-        write_u64_le_slice(mut p, k, std.u64.MAX)
-        k += 8
-    }
-    while k < n {
-        p[k] = 0xFF
-        k += 1
-    }
 }
 
 @overflow(wrap)
@@ -192,24 +166,6 @@ pub fn nscodec_rle_into(mut out: [u8], data: [u8]) -> bool {
     true
 }
 
-/// Decompresses an MS-RDPNSC RLE plane to `expected_size` bytes, or `.None` if malformed.
-pub fn nscodec_rle_decompress(data: [u8], expected_size: u64) -> Option<Vec<u8>> {
-    if expected_size == 0 { return .None }
-    if data.len() >= expected_size {
-        let out = std.Vec.zeroed_u8(expected_size)
-        let dst = out.slice_mut(0, expected_size)
-        let _ = std.slice.copy_bytes(mut dst, data[0..expected_size])
-        return .Some(out)
-    }
-    if expected_size < 4 { return .None }
-    let out = std.Vec.zeroed_u8(expected_size)
-    let dst = out.slice_mut(0, expected_size)
-    if !nscodec_rle_into(mut dst, data) {
-        return .None
-    }
-    .Some(out)
-}
-
 priv fn nscodec_render_with_alpha(
     y_plane: [u8],
     co_plane: [u8],
@@ -238,7 +194,6 @@ priv fn nscodec_render_with_alpha(
         shift,
         subsampling,
         flip,
-        false,
     )
 }
 
@@ -310,15 +265,12 @@ pub fn decode_nscodec_into_with_scratch(
         if n == 0 {
             if i < 3 {
                 let p = scratch.slab.slice_mut(slab_off, slab_off + sz)
-                fill_bytes_ff(mut p)
+                fill_bytes_val(mut p, 0xFF)
                 in_src[i] = false
                 offs[i] = slab_off
                 slab_off += sz
             }
         } else if n >= sz {
-            if sz == 0 {
-                fail .InvalidDimensions { width, height, msg: "nscodec: zero plane size" }
-            }
             in_src[i] = true
             offs[i] = src_off
         } else {
@@ -364,7 +316,6 @@ pub fn decode_nscodec_into_with_scratch(
 }
 
 /// Decodes an MS-RDPNSC bitmap stream directly into `dst` (RGBA32, row stride `dst_stride`).
-/// Public contract used by `pkg/codec_clear`.
 pub fn decode_nscodec_into(
     mut dst: [u8],
     dst_stride: u64,

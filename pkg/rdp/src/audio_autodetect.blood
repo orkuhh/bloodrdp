@@ -49,18 +49,6 @@ pub fn Client.handle_rdpsnd(mut c: Client, data: [u8])
     }
 }
 
-/// Applies RDPSND per-channel linear gain (`0x0000` muted .. `0xFFFF` unity) to
-/// 8-bit unsigned or 16-bit signed little-endian PCM bytes.
-pub fn apply_pcm_volume(
-    data: [u8],
-    channels: i64,
-    bits_per_sample: i64,
-    volume_left: u16,
-    volume_right: u16,
-) -> Vec<u8> {
-    audio.apply_pcm_volume(data, channels, bits_per_sample, volume_left, volume_right)
-}
-
 /// Reports whether a slow-path I/O-channel PDU begins with a `SEC_AUTODETECT_REQ` header.
 pub fn is_autodetect(data: [u8]) -> bool {
     pdu.is_autodetect(data)
@@ -71,10 +59,6 @@ pub fn is_autodetect(data: [u8]) -> bool {
 pub fn Client.handle_autodetect(mut c: Client, req: [u8])
     needs { wire.Transport, std.sys.Clock, std.Log }
     fails { Error } {
-    if req.len() < 6 {
-        std.Log.debug("Auto-detect: truncated request (${req.len()} bytes, need >= 6)")
-        return
-    }
     let parsed = match (try pdu.parse_autodetect_request(req)) {
         .Ok(r) => r
         .Err(err) => {
@@ -227,25 +211,14 @@ pub fn Client.handle_autodetect(mut c: Client, req: [u8])
 priv fn Client.send_autodetect(mut c: Client, seq: u16, rsp_type: u16, body: [u8])
     needs { wire.Transport }
     fails { Error } {
-    if body.len() > 22 {
-        fail Error.InvalidInput { msg: "autodetect response body too large: ${body.len()} bytes" }
-    }
     let target_ch = if c.msg_channel_id != 0 {
         c.msg_channel_id
     } else {
         c.global_channel_id()?
     }
-    if body.len() <= 8 {
-        let (fixed, n) = match (try pdu.encode_autodetect_response_fixed(seq, rsp_type, body)) {
-            .Ok(pair) => pair
-            .Err(err) => fail Error.Pdu(err)
-        }
-        c.send_mcs(target_ch, fixed[0..n])?
-        return
+    let (fixed, n) = match (try pdu.encode_autodetect_response_fixed(seq, rsp_type, body)) {
+        .Ok(pair) => pair
+        .Err(err) => fail Error.Pdu(err)
     }
-    let buf = std.bytes.Bytes.with_capacity(10 + body.len())
-    if (try pdu.encode_autodetect_response_into(seq, rsp_type, body, mut buf)) is .Err(err) {
-        fail Error.Pdu(err)
-    }
-    c.send_mcs(target_ch, buf.view_of())?
+    c.send_mcs(target_ch, fixed[0..n])?
 }

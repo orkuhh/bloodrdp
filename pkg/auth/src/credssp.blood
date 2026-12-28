@@ -13,7 +13,6 @@ pub struct TsRequest {
     pub auth_info: Vec<u8>
     pub pub_key_auth: Vec<u8>
     pub error_code: u32
-    pub client_nonce: Vec<u8>
     pub server_nonce: Vec<u8>
 }
 
@@ -40,9 +39,12 @@ pub fn credssp_binding_nonce(resp: TsRequest, client_nonce: [u8]) -> Vec<u8> {
 
 /// Computes the client-to-server CredSSP `pubKeyAuth` value.
 /// For v2..=v4 returns an owned copy of `pub_key`.
-/// For v5+ with a non-empty `nonce`, returns SHA-256(magic || nonce || pub_key).
-pub fn compute_client_pub_key_auth(version: u32, pub_key: [u8], nonce: [u8]) -> Vec<u8> {
-    if version >= 5 && nonce.len() > 0 {
+/// For v5+ requires a non-empty `nonce` and returns SHA-256(magic || nonce || pub_key).
+pub fn compute_client_pub_key_auth(version: u32, pub_key: [u8], nonce: [u8]) -> Vec<u8> fails { Error } {
+    if version >= 5 {
+        if nonce.len() == 0 {
+            fail .MalformedDer { msg: "CredSSP v5+ requires a non-empty binding nonce" }
+        }
         let buf = std.bytes.Bytes.with_capacity(CLIENT_SERVER_HASH_MAGIC.len() + nonce.len() + pub_key.len())
         buf.push_bytes(CLIENT_SERVER_HASH_MAGIC)
         buf.push_bytes(nonce)
@@ -80,11 +82,6 @@ pub fn verify_server_pub_key_auth(version: u32, decrypted: [u8], pub_key: [u8], 
     let expected = vec_from_slice(pub_key)
     expected[0] = inc_u8_wrap(expected[0])
     std.crypto.ct_eq(decrypted, expected)
-}
-
-/// Encodes a CredSSP `TSRequest` using version 6 and no nonce.
-pub fn encode_ts_request(nego_tokens: [Vec<u8>], auth_info: [u8], pub_key_auth: [u8]) -> Vec<u8> {
-    encode_ts_request_with_version(6, nego_tokens, auth_info, pub_key_auth, b"")
 }
 
 /// Encodes a CredSSP `TSRequest` using version 6 and an optional `client_nonce`.
@@ -214,7 +211,6 @@ pub fn decode_ts_request(data: [u8]) -> TsRequest fails { Error } {
         auth_info,
         pub_key_auth,
         error_code,
-        client_nonce: [],
         server_nonce,
     }
 }
@@ -406,26 +402,6 @@ priv fn parse_integer_strict(data: [u8]) -> u32 fails { Error } {
         result = (result << 8) | b.to_u32()
     }
     result
-}
-
-priv fn parse_uint32_strict(data: [u8]) -> u32 fails { Error } {
-    let (tag, v_start, v_end, step) = parse_tag_exact(data)?
-    let value = data[v_start..v_end]
-    if step != data.len() || tag != 0x02 || value.len() == 0 || value.len() > 5 {
-        fail .MalformedDer { msg: "DER: invalid INTEGER" }
-    }
-    validate_canonical_der_integer(value)?
-    if (value[0] & 0x80) != 0 {
-        fail .MalformedDer { msg: "DER: negative INTEGER" }
-    }
-    if value.len() == 5 && value[0] != 0 {
-        fail .MalformedDer { msg: "DER: INTEGER overflows uint32" }
-    }
-    let result: u64 = 0
-    for b in value {
-        result = (result << 8) | b.to_u64()
-    }
-    result.to_u32()
 }
 
 /// Parses a CredSSP `errorCode` (NTSTATUS / LONG) from DER.

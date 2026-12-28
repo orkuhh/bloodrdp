@@ -107,12 +107,8 @@ pub fn ClientCoreData.new(selected_protocol: u32, desktop_width: u16, desktop_he
         },
         8 => {
             high_color_depth = HIGH_COLOR_8BPP
-            supported_color_depths = RNS_UD_16BPP_SUPPORT
         },
-        _ => {
-            high_color_depth = HIGH_COLOR_16BPP
-            supported_color_depths = RNS_UD_16BPP_SUPPORT
-        },
+        _ => (),
     }
 
     let name_utf16 = wire.encode_utf16_le(PROJECT_NAME)
@@ -194,12 +190,6 @@ pub fn ClientSecurityData.serialize_into(d: ClientSecurityData, mut out: std.byt
     out.push_u32_le(d.ext_encryption_methods)
 }
 
-pub fn ClientSecurityData.serialize(d: ClientSecurityData) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(12)
-    d.serialize_into(mut out)
-    std.bytes.Bytes.into_vec(move out)
-}
-
 /// Static virtual channel definition (`CHANNEL_DEF`, MS-RDPBCGR 2.2.1.3.4.1).
 @derive(Copy, Eq, Show)
 pub struct ChannelDef {
@@ -221,12 +211,6 @@ pub fn ChannelDef.serialize_into(c: ChannelDef, mut out: std.bytes.Bytes) {
     out.push_u32_le(c.options)
 }
 
-pub fn ChannelDef.serialize(c: ChannelDef) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(12)
-    c.serialize_into(mut out)
-    std.bytes.Bytes.into_vec(move out)
-}
-
 /// Returns the default static virtual channel options opened by the client.
 pub fn channel_options(name: str) -> u32 {
     let opts = CHANNEL_OPTION_INITIALIZED | CHANNEL_OPTION_ENCRYPT_RDP
@@ -245,7 +229,6 @@ pub fn shows_protocol(options: u32) -> bool {
 /// Client Network Data (`TS_UD_CS_NET`, MS-RDPBCGR 2.2.1.3.4).
 @derive(Eq, Show)
 pub struct ClientNetworkData {
-    pub channel_count: u32 = 0
     pub channel_defs: Vec<ChannelDef> = []
 }
 
@@ -254,10 +237,7 @@ pub fn ClientNetworkData.new(channel_names: Vec<str>) -> ClientNetworkData {
     for name in channel_names {
         defs.push(ChannelDef.from_name(name, channel_options(name)))
     }
-    ClientNetworkData {
-        channel_count: defs.len().to_u32(),
-        channel_defs: defs,
-    }
+    ClientNetworkData { channel_defs: defs }
 }
 
 pub fn ClientNetworkData.serialize_into(d: ClientNetworkData, mut out: std.bytes.Bytes) fails { Error } {
@@ -292,12 +272,6 @@ pub fn ClientClusterData.serialize_into(d: ClientClusterData, mut out: std.bytes
     out.push_u16_le(12)
     out.push_u32_le(d.flags)
     out.push_u32_le(d.redirected_session_id)
-}
-
-pub fn ClientClusterData.serialize(d: ClientClusterData) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(12)
-    d.serialize_into(mut out)
-    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Monitor definition (`MONITOR_DEF`, MS-RDPBCGR 2.2.1.3.6.1).
@@ -401,7 +375,6 @@ pub struct ServerCoreData {
     pub version: u32 = 0
     pub client_requested_protocols: u32 = 0
     pub early_capability_flags: u32 = 0
-    pub data_len: u16 = 0
 }
 
 pub fn ServerCoreData.deserialize(data: [u8], data_len: u16) -> ServerCoreData fails { Error } {
@@ -416,7 +389,6 @@ pub fn ServerCoreData.deserialize(data: [u8], data_len: u16) -> ServerCoreData f
         version,
         client_requested_protocols,
         early_capability_flags,
-        data_len,
     }
 }
 
@@ -434,9 +406,6 @@ pub fn ServerSecurityData.deserialize(data: [u8]) -> ServerSecurityData fails { 
     let encryption_method = std.bytes.load_u32_le(data, 0)
     let encryption_level = std.bytes.load_u32_le(data, 4)
     if encryption_method == 0 && encryption_level == 0 {
-        return ServerSecurityData { encryption_method, encryption_level, server_random: [], server_cert: [] }
-    }
-    if data.len() == 8 {
         return ServerSecurityData { encryption_method, encryption_level, server_random: [], server_cert: [] }
     }
     check_remaining(data, 8, 8, "ServerSecurityData lengths")?
@@ -524,9 +493,8 @@ pub fn ServerUserData.deserialize(data: [u8]) -> ServerUserData fails { Error } 
                 out.network = .Some(ServerNetworkData.deserialize(block)?)
             },
             SC_MCS_MSGCHANNEL => {
-                if block.len() >= 2 {
-                    out.message_channel_id = std.bytes.load_u16_le(block, 0)
-                }
+                check_remaining(block, 0, 2, "ServerMessageChannelData")?
+                out.message_channel_id = std.bytes.load_u16_le(block, 0)
             },
             _ => (),
         }

@@ -192,7 +192,7 @@ priv fn wrap_v1_cert(version: u32, blob: [u8]) -> Vec<u8> {
     out.push_u32_le(version)
     out.push_u32_le(1)
     out.push_u32_le(1)
-    out.push_u16_le(BB_RANDOM_BLOB)
+    out.push_u16_le(BB_RSA_KEY_BLOB)
     out.push_u16_le(blob.len().to_u16())
     out.push_bytes(blob)
     std.bytes.Bytes.into_vec(move out)
@@ -433,7 +433,7 @@ test "rsa_encrypt_le matches OpenSSL/Python vectors for 512(e=65537/e=3), 1024, 
     check_rsa_encrypt_vector(MOD_2048_65537, 65537, CIPHER_LE_2048_65537)?
 }
 
-test "parse_rsa_public_key_blob validation mirrors Wave 1 bounds" {
+test "parse_rsa_public_key_blob validation bounds" {
     let valid = make_rsa_blob(128, 1024, 65537, MOD_1024_65537)
     let key = parse_rsa_public_key_blob(valid)?
     assert std.bytes.eq(key.modulus_be, MOD_1024_65537)
@@ -502,7 +502,7 @@ test "parse_server_certificate handles v1 proprietary and v2 X.509 RSA certs and
     }
     assert (try parse_server_certificate(wrap_v2_chain(many))) is .Err(.BadCertificate)
 
-    // Wave 1 bounds on v2 X.509 RSA certs.
+    // Bounds on v2 X.509 RSA certs.
     let bad_small = make_synthetic_rsa_x509(make_modulus_of_bits(256, true), [0x01, 0x00, 0x01])
     let bad_huge = make_synthetic_rsa_x509(make_modulus_of_bits(16392, true), [0x01, 0x00, 0x01])
     let bad_even_exp = make_synthetic_rsa_x509(MOD_1024_65537, [0x01, 0x00, 0x00])
@@ -686,7 +686,14 @@ test "run_exchange handles STATUS_VALID_CLIENT, full exchange, disconnect, and T
         run_exchange(mut mcs_p, mut reader, 1007, 1003, "alice", "")?
     }
     let tx2 = Shared.with_mutex(pipe2) { mut p => p.take_tx() }
-    assert tx2.len() > 0
+    let mcs_hdr2: u64 = if tx2.len() > 13 && (tx2[13] & 0x80) != 0 { 15 } else { 14 }
+    let tx2_msg = tx2.view_of()
+    assert tx2_msg.len() > mcs_hdr2 + 8
+    assert std.bytes.load_u16_le(tx2_msg, mcs_hdr2) == SEC_LICENSE_PKT
+    assert tx2_msg[mcs_hdr2 + 4] == LICENSE_NEW_LICENSE_REQUEST
+    assert std.bytes.eq(tx2_msg[tx2_msg.len() - 9..tx2_msg.len()], b"bloodrdp\x00")
+    assert std.bytes.load_u16_le(tx2_msg, tx2_msg.len() - 13) == BB_CLIENT_MACHINE_NAME_BLOB
+    assert std.bytes.load_u16_le(tx2_msg, tx2_msg.len() - 11) == 9
 
     // 3) Exceeding MAX_LICENSING_PDUS returns TooManyPdus.
     let pipe3 = Shared.new_mutex(wire.MemPipe.new())

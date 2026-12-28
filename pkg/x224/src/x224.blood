@@ -124,11 +124,6 @@ pub fn decode_connection_confirm(data: [u8]) -> (ConnectionConfirm, u64) fails {
     (ConnectionConfirm { li, cc_cdt, dst_ref, src_ref, class_option }, 7)
 }
 
-/// Appends the 3-byte X.224 Data TPDU header into `out`.
-pub fn encode_data_header_into(mut out: std.bytes.Bytes) {
-    out.push_bytes(DATA_HEADER_BYTES)
-}
-
 /// Appends an X.224 Data TPDU header followed by `user_data` into `out`.
 pub fn encode_data_into(user_data: [u8], mut out: std.bytes.Bytes) {
     out.push_bytes(DATA_HEADER_BYTES)
@@ -161,11 +156,6 @@ pub struct Protocol {
 /// Creates a new X.224 protocol handler with a fresh `tpkt.Protocol`.
 pub fn Protocol.new() -> Protocol {
     Protocol { tpkt: tpkt.Protocol.new() }
-}
-
-/// Wraps an existing `tpkt.Protocol`.
-pub fn Protocol.from_tpkt(move t: tpkt.Protocol) -> Protocol {
-    Protocol { tpkt: t }
 }
 
 priv fn copy_slice_to_vec(src: [u8]) -> Vec<u8> {
@@ -275,7 +265,7 @@ pub fn Protocol.send_chunks(
         p.tpkt.tx_buf.push_bytes(payload)
     }
     if (try wire.Transport.send_all(p.tpkt.tx_buf.view_of())) is .Err(e) {
-        fail .Transport(e)
+        fail .Tpkt(tpkt.Error.Transport(e))
     }
 }
 

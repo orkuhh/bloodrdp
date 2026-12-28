@@ -1,5 +1,4 @@
 Package {
     name: "rdpedisp"
     caps: []
-    test_deps: [Dep { name: "verify", source: .Blood }]
 }

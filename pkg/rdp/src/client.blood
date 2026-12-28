@@ -9,15 +9,9 @@ pub enum SessionSlot {
 
 /// Reassembly state for one registered static virtual channel.
 pub struct StaticChannelState {
-    pub name: str
     pub buf: std.bytes.Bytes
     pub total: u64 = 0
     pub active: bool = false
-}
-
-priv struct PartialDynamicMessage {
-    priv buf: std.bytes.Bytes
-    priv total: u64
 }
 
 /// State for DRDYNVC dynamic virtual channels (MS-RDPEDISP, MS-RDPEGFX, and custom channels).
@@ -38,7 +32,7 @@ pub struct DisplayControlState {
     pub custom_registered: Set<str>
     pub custom_by_id: Map<u32, str>
     pub custom_by_name: Map<str, u32>
-    priv partial: Map<u32, PartialDynamicMessage>
+    priv reassembler: drdynvc.Reassembler
 }
 
 pub fn DisplayControlState.new() -> DisplayControlState {
@@ -47,15 +41,13 @@ pub fn DisplayControlState.new() -> DisplayControlState {
         custom_registered: Set.new(),
         custom_by_id: Map.new(),
         custom_by_name: Map.new(),
-        partial: Map.new(),
+        reassembler: drdynvc.Reassembler.new(MAX_DYNAMIC_MESSAGE),
     }
 }
 
 /// State for the MS-RDPEGFX graphics pipeline and its ZGFX decompression history.
 pub struct GraphicsState {
-    pub enabled: bool = false
     pub zgfx: codec_zgfx.Decompressor
-    pub out_buf: std.bytes.Bytes
     pub buf_pool: Vec<Vec<u8>>
 }
 
@@ -95,7 +87,6 @@ pub struct Client {
     pub desktop_height: u16 = 0
     pub color_depth: u64 = 32
     pub selected_protocol: pdu.NegotiationProtocol = pdu.NegotiationProtocol.ssl()
-    pub server_negotiation_flags: pdu.NegotiationResponseFlag = pdu.NegotiationResponseFlag { bits: 0 }
     pub server_capability_sets: Vec<pdu.CapabilitySet> = []
     // Keep the low-level Fast-Path API available until the first Demand Active.
     priv slow_input: bool = false
@@ -118,8 +109,6 @@ pub struct Client {
     pub bulk: mppc.Decompressor
     pub channel_bulk: mppc.Decompressor
     pub fp_out_buf: std.bytes.Bytes
-    pub slow_out_buf: std.bytes.Bytes
-    pub slow_fp_buf: std.bytes.Bytes
     priv fp_decomp_buf: std.bytes.Bytes
     priv svc_decomp_buf: std.bytes.Bytes
 
@@ -134,15 +123,6 @@ pub struct Client {
     // Closure-free FIFO event queue (`events_pos` avoids O(n) front shifts).
     pub events: Vec<Event> = []
     pub events_pos: u64 = 0
-}
-
-priv fn add_unique_channel(mut list: Vec<str>, name: str) {
-    for existing in list {
-        if existing == name {
-            return
-        }
-    }
-    list.push(name.clone())
 }
 
 /// Creates a new `Client` from `config` without dialing or performing network I/O.
@@ -161,7 +141,7 @@ pub fn Client.new(move config: ClientConfig) -> Client {
 
     let desktop_width: u16 = 0
     let desktop_height: u16 = 0
-    match (try validate_framebuffer_dimensions(config.width, config.height)) {
+    match (try wire.validate_framebuffer_dimensions(config.width, config.height)) {
         .Ok(_) => {
             desktop_width = config.width.to_u16()
             desktop_height = config.height.to_u16()
@@ -176,9 +156,8 @@ pub fn Client.new(move config: ClientConfig) -> Client {
     let channels: Vec<str> = []
     let static_channels: Map<str, StaticChannelState> = Map.new()
     for ch in config.static_channels {
-        add_unique_channel(mut channels, ch)
+        push_unique_str(mut channels, ch)
         static_channels.insert(ch.clone(), StaticChannelState {
-            name: ch.clone(),
             buf: std.bytes.Bytes.new(),
         })
     }
@@ -200,20 +179,18 @@ pub fn Client.new(move config: ClientConfig) -> Client {
 
     if config.enable_display_control || config.enable_graphics || config.dynamic_channels.len() > 0 {
         dc.enabled = true
-        add_unique_channel(mut channels, drdynvc.CHANNEL_NAME)
+        push_unique_str(mut channels, drdynvc.CHANNEL_NAME)
         if !static_channels.contains(drdynvc.CHANNEL_NAME) {
             static_channels.insert(drdynvc.CHANNEL_NAME.clone(), StaticChannelState {
-                name: drdynvc.CHANNEL_NAME.clone(),
                 buf: std.bytes.Bytes.new(),
             })
         }
     }
 
     let audio_slot: Option<audio.Channel> = if config.enable_audio {
-        add_unique_channel(mut channels, audio.CHANNEL_RDPSND)
+        push_unique_str(mut channels, audio.CHANNEL_RDPSND)
         let ch = audio.Channel.new()
         ch.set_prefer_pcm(config.audio_prefer_pcm)
-        ch.set_enabled(true)
         .Some(ch)
     } else {
         .None
@@ -221,9 +198,7 @@ pub fn Client.new(move config: ClientConfig) -> Client {
 
     let graphics_slot: Option<GraphicsState> = if config.enable_graphics {
         .Some(GraphicsState {
-            enabled: true,
             zgfx: codec_zgfx.Decompressor.new(),
-            out_buf: std.bytes.Bytes.new(),
             buf_pool: [],
         })
     } else {
@@ -259,8 +234,6 @@ pub fn Client.new(move config: ClientConfig) -> Client {
         bulk: mppc.Decompressor.new(),
         channel_bulk: mppc.Decompressor.new(),
         fp_out_buf: std.bytes.Bytes.new(),
-        slow_out_buf: std.bytes.Bytes.new(),
-        slow_fp_buf: std.bytes.Bytes.new(),
         fp_decomp_buf: std.bytes.Bytes.new(),
         svc_decomp_buf: std.bytes.Bytes.new(),
         static_channels,
@@ -293,13 +266,10 @@ pub fn Client.is_closed(c: Client) -> bool {
 
 /// Returns the effective static virtual channel chunk size clamped to `1600..=MAX_VC_CHUNK_SIZE`.
 pub fn Client.vc_chunk_size(c: Client) -> u64 {
-    if c.server_vc_chunk_size < CHANNEL_CHUNK_LENGTH {
-        CHANNEL_CHUNK_LENGTH
-    } else if c.server_vc_chunk_size > pdu.MAX_VC_CHUNK_SIZE.to_u64() {
-        pdu.MAX_VC_CHUNK_SIZE.to_u64()
-    } else {
-        c.server_vc_chunk_size
+    if c.server_vc_chunk_size > pdu.MAX_VC_CHUNK_SIZE.to_u64() {
+        return pdu.MAX_VC_CHUNK_SIZE.to_u64()
     }
+    clamp_vc_chunk_size(c.server_vc_chunk_size.to_u32())
 }
 
 /// Returns the currently selected RDPSND audio format, if audio is enabled and negotiated.
@@ -315,24 +285,6 @@ pub fn Client.audio_volume(c: Client) -> (u16, u16) {
 /// Reports whether RDPSND audio redirection is currently enabled.
 pub fn Client.audio_enabled(c: Client) -> bool {
     if c.audio is .Some(ch) { ch.is_enabled() } else { false }
-}
-
-/// Sets whether RDPSND prefers PCM-only formats over compressed AAC/MP3.
-pub fn Client.set_audio_prefer_pcm(mut c: Client, prefer: bool) {
-    let slot = std.mem.replace(mut c.audio, .None)
-    if move slot is .Some(ch) {
-        ch.set_prefer_pcm(prefer)
-        c.audio = .Some(ch)
-    }
-}
-
-/// Enables or disables the RDPSND audio handler.
-pub fn Client.set_audio_enabled(mut c: Client, enabled: bool) {
-    let slot = std.mem.replace(mut c.audio, .None)
-    if move slot is .Some(ch) {
-        ch.set_enabled(enabled)
-        c.audio = .Some(ch)
-    }
 }
 
 /// Reports whether MS-RDPEDISP display control has received server capabilities and is ready.

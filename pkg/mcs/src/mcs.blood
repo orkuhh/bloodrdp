@@ -3,11 +3,8 @@ namespace mcs
 // MCS Connect PDU application tags (T.125).
 pub const CONNECT_INITIAL: u8 = 101
 pub const CONNECT_RESPONSE: u8 = 102
-pub const CONNECT_ADDITIONAL: u8 = 103
-pub const CONNECT_RESULT: u8 = 104
 
 // MCS Domain PDU choice tags (T.125).
-pub const APP_PLUMB_DOMAIN_INDICATION: u8 = 0
 pub const APP_ERECT_DOMAIN_REQUEST: u8 = 1
 pub const APP_DISCONNECT_PROVIDER_ULTIMATUM: u8 = 8
 pub const APP_ATTACH_USER_REQUEST: u8 = 10
@@ -19,28 +16,7 @@ pub const APP_SEND_DATA_INDICATION: u8 = 26
 
 // MCS result codes (T.125 section 10.1).
 pub const RT_SUCCESSFUL: u8 = 0
-pub const RT_DOMAIN_MERGING: u8 = 1
-pub const RT_DOMAIN_NOT_HIERARCHICAL: u8 = 2
-pub const RT_NO_SUCH_CHANNEL: u8 = 3
-pub const RT_NO_SUCH_DOMAIN: u8 = 4
-pub const RT_NO_SUCH_USER: u8 = 5
-pub const RT_NOT_ADMITTED: u8 = 6
-pub const RT_OTHER_USER_ID: u8 = 7
-pub const RT_PARAMETERS_UNACCEPTABLE: u8 = 8
-pub const RT_TOKEN_NOT_AVAILABLE: u8 = 9
-pub const RT_TOKEN_NOT_POSSESSED: u8 = 10
-pub const RT_TOO_MANY_CHANNELS: u8 = 11
-pub const RT_TOO_MANY_TOKENS: u8 = 12
-pub const RT_TOO_MANY_USERS: u8 = 13
-pub const RT_UNSPECIFIED_FAILURE: u8 = 14
 pub const RT_USER_REJECTED: u8 = 15
-
-// MCS reason codes (T.125 section 10.1).
-pub const RN_DOMAIN_DISCONNECTED: u8 = 0
-pub const RN_PROVIDER_INITIATED: u8 = 1
-pub const RN_TOKEN_PURGED: u8 = 2
-pub const RN_USER_REQUESTED: u8 = 3
-pub const RN_CHANNEL_PURGED: u8 = 4
 
 /// Base user channel ID offset used by T.125 PER encoding.
 pub const USER_ID_BASE: u16 = 1001
@@ -171,11 +147,6 @@ pub struct Protocol {
 /// Creates a new MCS protocol handler wrapping a fresh `x224.Protocol`.
 pub fn Protocol.new() -> Protocol {
     Protocol { x224: x224.Protocol.new() }
-}
-
-/// Wraps an existing `x224.Protocol`.
-pub fn Protocol.from_x224(move x: x224.Protocol) -> Protocol {
-    Protocol { x224: x }
 }
 
 priv fn copy_bytes_to_vec(src: [u8]) -> Vec<u8> {

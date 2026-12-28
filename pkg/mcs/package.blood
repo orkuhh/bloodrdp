@@ -7,5 +7,4 @@ Package {
         Dep { name: "gcc" }
         Dep { name: "x224" }
     ]
-    test_deps: [Dep { name: "verify", source: .Blood }]
 }

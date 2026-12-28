@@ -229,7 +229,7 @@ test "audio channel state machine handles wave, confirm, formats, training, and 
     let wave_info = build_channel_pdu(
         MSG_WAVE,
         [0x34, 0x12, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44],
-    )
+    )?
     let s1 = ch.handle_channel_data(wave_info)?
     assert s1.outgoing.len() == 0
     assert s1.event is .WaveInfo { timestamp: 0x1234, format_no: 0, block_no: 7 }
@@ -249,13 +249,14 @@ test "audio channel state machine handles wave, confirm, formats, training, and 
     assert s2.outgoing[0].view_of().eq(want_confirm)
 
     // Training confirmation echoes timestamp and pack_size.
-    let tr_pdu = build_channel_pdu(MSG_TRAINING, [0x78, 0x56, 0x10, 0x00, 0xAA, 0xBB])
+    let tr_pdu = build_channel_pdu(MSG_TRAINING, [0x78, 0x56, 0x10, 0x00, 0xAA, 0xBB])?
     let s3 = ch.handle_channel_data(tr_pdu)?
     assert s3.event is .Training { timestamp: 0x5678, pack_size: 16 }
     assert s3.outgoing.len() == 1
+    assert s3.outgoing[0].view_of().eq(build_channel_pdu(MSG_TRAINING, [0x78, 0x56, 0x10, 0x00])?)
 
     // Volume update.
-    let vol_pdu = build_channel_pdu(MSG_SET_VOLUME, [0x00, 0x80, 0xFF, 0x7F])
+    let vol_pdu = build_channel_pdu(MSG_SET_VOLUME, [0x00, 0x80, 0xFF, 0x7F])?
     let s4 = ch.handle_channel_data(vol_pdu)?
     assert s4.event is .Volume { left: 0x8000, right: 0x7FFF }
     let (vl, vr) = ch.volume()
@@ -293,8 +294,10 @@ test "audio channel state machine handles wave, confirm, formats, training, and 
     }.encode()
     let ch2 = Channel.new()
     ch2.set_prefer_pcm(true)
-    let sf = ch2.handle_channel_data(build_channel_pdu(MSG_FORMATS, fmts_body))?
+    let sf = ch2.handle_channel_data(build_channel_pdu(MSG_FORMATS, fmts_body)?)?
     assert sf.outgoing.len() == 2
+    assert sf.outgoing[0][8] == MSG_FORMATS
+    assert sf.outgoing[1].view_of().eq(build_channel_pdu(MSG_QUALITY_MODE, [QUALITY_MODE_HIGH.to_u8(), 0x00, 0x00, 0x00])?)
     assert sf.event is .ServerFormats { version: 6, selected_index, formats }
         && selected_index == .Some(0)
         && formats.len() == 1

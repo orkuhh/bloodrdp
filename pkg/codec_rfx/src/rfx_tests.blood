@@ -14,10 +14,6 @@ priv fn test_rng_i16(mut state: u64) -> i16 {
     (test_rng_next(mut state) >> 48).to_u16().to_i16()
 }
 
-priv fn byte_diff(a: u8, b: u8) -> u64 {
-    if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
-}
-
 priv fn check_sample_tile(tile: Tile) {
     assert tile.rgba.len() == TILE_RGBA_SIZE
     let exact: u64 = 0
@@ -32,37 +28,15 @@ priv fn check_sample_tile(tile: Tile) {
         let pb = tile.rgba[base + 2]
         let pa = tile.rgba[base + 3]
         assert pa == 255
-        assert byte_diff(pr, wr) <= 1
-        assert byte_diff(pg, wg) <= 1
-        assert byte_diff(pb, wb) <= 1
+        assert (if pr > wr { pr - wr } else { wr - pr }) <= 1
+        assert (if pg > wg { pg - wg } else { wg - pg }) <= 1
+        assert (if pb > wb { pb - wb } else { wb - pb }) <= 1
         if pr == wr && pg == wg && pb == wb {
             exact += 1
         }
     }
     // Rounding YCbCr->RGB matches 3411 of 4096 pixels exactly (flooring matches 751).
     assert exact >= 3400
-}
-
-priv fn check_sample_tile_within_1(tile: Tile) {
-    assert tile.rgba.len() == TILE_RGBA_SIZE
-    for i in 0..TILE_PIXELS {
-        let want = SAMPLE_PICTURE[i]
-        let wr = ((want >> 16) & 0xFF).to_u8()
-        let wg = ((want >> 8) & 0xFF).to_u8()
-        let wb = (want & 0xFF).to_u8()
-        let base = i * 4
-        assert byte_diff(tile.rgba[base], wr) <= 1
-        assert byte_diff(tile.rgba[base + 1], wg) <= 1
-        assert byte_diff(tile.rgba[base + 2], wb) <= 1
-    }
-}
-
-priv fn put_u16_le_bytes(mut out: std.bytes.Bytes, at: u64, v: u16) {
-    out.put_u16_le(at, v)
-}
-
-priv fn put_u32_le_bytes(mut out: std.bytes.Bytes, at: u64, v: u32) {
-    out.put_u32_le(at, v)
 }
 
 priv fn make_tileset_stream(n: u64) -> Vec<u8> {
@@ -80,12 +54,12 @@ priv fn make_tileset_stream(n: u64) -> Vec<u8> {
     for i in 0..n {
         let start = tiles.len()
         tiles.push_bytes(tile_src)
-        put_u16_le_bytes(mut tiles, start + 9, (i % 30).to_u16())
-        put_u16_le_bytes(mut tiles, start + 11, (i / 30).to_u16())
+        tiles.put_u16_le(start + 9, (i % 30).to_u16())
+        tiles.put_u16_le(start + 11, (i / 30).to_u16())
     }
-    put_u16_le_bytes(mut head, 16, n.to_u16())
-    put_u32_le_bytes(mut head, 18, tiles.len().to_u32())
-    put_u32_le_bytes(mut head, 2, (head.len() + tiles.len()).to_u32())
+    head.put_u16_le(16, n.to_u16())
+    head.put_u32_le(18, tiles.len().to_u32())
+    head.put_u32_le(2, (head.len() + tiles.len()).to_u32())
 
     let out = std.bytes.Bytes.with_capacity(ts_off + head.len() + tiles.len() + (SAMPLE_DATA.len() - ts_end))
     out.push_bytes(SAMPLE_DATA[0..ts_off])
@@ -227,14 +201,6 @@ priv fn rlgr_encode_test(mode: u8, data: [i16]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-test "sample frame decodes within tolerance" {
-    let ctx = Context.new()
-    let _ = parse_rfx_message(SAMPLE_HEADER, mut ctx)?
-    let frame = parse_rfx_message(SAMPLE_DATA, mut ctx)?
-    assert frame.tiles.len() == 1
-    check_sample_tile_within_1(frame.tiles[0])
-}
-
 test "sample exact" {
     let ctx = Context.new()
     let _ = parse_rfx_message(SAMPLE_HEADER, mut ctx)?
@@ -367,14 +333,31 @@ test "malformed input does not trap" {
     full.push_bytes(ts2)
     let full_v = full.view_of()
 
+    let ok_count: u64 = 0
+    let err_count: u64 = 0
     for n in 0..=full_v.len() {
         let c1 = Context.new()
-        let _ = try parse_rfx_message(full_v[0..n], mut c1)
+        let res = try parse_rfx_message(full_v[0..n], mut c1)
+        if n == full_v.len() {
+            assert res is .Ok(f) && f.tiles.len() == 2
+            ok_count += 1
+        } else {
+            match res {
+                .Ok(f) => {
+                    assert f.tiles.len() <= 2
+                    ok_count += 1
+                },
+                .Err(_) => {
+                    err_count += 1
+                },
+            }
+        }
         let c2 = Context.new()
         let _ = try parse_rfx_message(SAMPLE_HEADER, mut c2)
         let sn = if n < SAMPLE_DATA.len() { n } else { SAMPLE_DATA.len() }
         let _ = try parse_rfx_message(SAMPLE_DATA[0..sn], mut c2)
     }
+    assert ok_count > 0 && err_count > 0
 
     let rng: u64 = 1
     let mut_buf = std.bytes.Bytes.with_capacity(full_v.len())
@@ -413,7 +396,6 @@ test "malformed input does not trap" {
         let c = Context.new()
         let _ = try parse_rfx_message(mut_buf.view_of(), mut c)
     }
-    assert true
 }
 
 test "rlgr round trip" {
@@ -503,9 +485,9 @@ test "parse tileset bounded by tilesDataSize" {
     let head = std.bytes.Bytes.new()
     head.push_bytes(SAMPLE_DATA[ts_off..ts_off + 27])
     let tile_src = SAMPLE_DATA[ts_off + 27..ts_off + ts_len]
-    put_u16_le_bytes(mut head, 16, 1)
-    put_u32_le_bytes(mut head, 18, (tile_src.len() - 1).to_u32())
-    put_u32_le_bytes(mut head, 2, (head.len() + tile_src.len()).to_u32())
+    head.put_u16_le(16, 1)
+    head.put_u32_le(18, (tile_src.len() - 1).to_u32())
+    head.put_u32_le(2, (head.len() + tile_src.len()).to_u32())
 
     let stream = std.bytes.Bytes.new()
     stream.push_bytes(SAMPLE_HEADER)
@@ -596,30 +578,6 @@ test "rlgr_decode rejects empty data, bad mode, and short out" {
         .Err(e) => assert e == .RlgrDecode,
         .Ok(_) => assert false,
     }
-}
-
-test "decode_tile matches decode_tile_into" {
-    let coeffs = Vec.with_capacity<i16>(TILE_PIXELS)
-    for i in 0..TILE_PIXELS {
-        coeffs.push(((i % 17).to_i16() - 8) * 3)
-    }
-    let enc = rlgr_encode_test(RLGR3, coeffs)
-    let q = Quant.new([6, 6, 6, 7, 7, 7, 8, 8, 8, 9])
-    let s1 = TileScratch.new()
-    let s2 = TileScratch.new()
-    let out_into = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
-    decode_tile_into(RLGR3, q, q, q, enc, enc, enc, mut out_into.slice_mut(0, TILE_RGBA_SIZE), mut s1)?
-    let td = TileData {
-        mode: RLGR3,
-        q_y: q,
-        q_cb: q,
-        q_cr: q,
-        y: enc.clone(),
-        cb: enc.clone(),
-        cr: enc,
-    }
-    let out_owned = decode_tile(td, mut s2)?
-    assert out_owned.view_of().eq(out_into.view_of())
 }
 
 @budget(max_heap_allocs: 0)

@@ -1,7 +1,5 @@
 namespace auth
 
-pub const READY: bool = true
-
 /// Typed failure returned by NTLMv2, EPA channel binding, RC4, and CredSSP operations.
 @derive(Eq, Show)
 pub enum Error {

@@ -35,11 +35,8 @@ pub const MAX_SURFACES: u64 = 1024
 pub const MAX_REGION_QUANTS: u64 = 7
 
 /// Per-message state flags tracking blocks seen so far (`WBT_STATE_FLAG`).
-priv const ST_SYNC: u8 = 1 << 0
 priv const ST_FRAME_BEGIN: u8 = 1 << 1
 priv const ST_FRAME_END: u8 = 1 << 2
-priv const ST_CONTEXT: u8 = 1 << 3
-priv const ST_REGION: u8 = 1 << 4
 
 /// Specific failure cause inside a single tile decode.
 @derive(Copy, Eq, Show)
@@ -99,8 +96,6 @@ priv struct TileJob {
     priv tile_idx: u32
     priv head: i32
     priv tail: i32
-    priv ok: bool
-    priv err: Option<TileCause>
 }
 
 /// Per-surface tile grid retaining multi-pass tile states across messages.
@@ -133,18 +128,6 @@ pub fn Surface.tile_at(s: Surface, x_idx: u64, y_idx: u64) -> Option<view TileSt
         return .None
     }
     s.tiles.get_view(idx.to_u64())
-}
-
-/// Returns a mutable `TileState` slot index at `(x_idx, y_idx)` (for internal tests).
-priv fn surface_tile_mut_idx(mut s: Surface, x_idx: u64, y_idx: u64) -> Option<u64> {
-    if x_idx >= s.grid_w || y_idx >= s.grid_h {
-        return .None
-    }
-    let idx = s.slot[y_idx * s.grid_w + x_idx]
-    if idx < 0 {
-        return .None
-    }
-    .Some(idx.to_u64())
 }
 
 priv struct SurfaceEntry {
@@ -212,9 +195,6 @@ pub fn Decoder.updated_rects(d: Decoder) -> [Rect] {
 }
 
 priv fn remove_surface_at(mut surfaces: Vec<SurfaceEntry>, idx: u64) {
-    if surfaces.len() == 0 || idx >= surfaces.len() {
-        return
-    }
     let last = surfaces.len() - 1
     if idx < last {
         if move (try surfaces.pop()) is .Ok(tail) {
@@ -321,8 +301,15 @@ pub fn Decoder.decompress_into(
     let h = d.surfaces[s_idx].surface.height
     if w > 0 && h > 0 {
         let min_stride = w * 4
-        let need = (h - 1) * dst_stride + min_stride
-        if dst_stride < min_stride || dst.len() < need {
+        if dst_stride < min_stride {
+            fail .DestinationTooSmall { have: dst.len(), need: min_stride, stride: dst_stride }
+        }
+        if dst.len() < min_stride || (h - 1) > (dst.len() - min_stride) / dst_stride {
+            let need = if h - 1 > (std.u64.MAX - min_stride) / dst_stride {
+                std.u64.MAX
+            } else {
+                (h - 1) * dst_stride + min_stride
+            }
             fail .DestinationTooSmall { have: dst.len(), need, stride: dst_stride }
         }
     }
@@ -381,7 +368,6 @@ priv fn parse_sync(mut d: Decoder, b: [u8]) fails { Error } {
     if read_u32_le(b, 0) != SYNC_MAGIC || read_u16_le(b, 4) != SYNC_VERSION {
         fail .InvalidSync
     }
-    d.state |= ST_SYNC
 }
 
 priv fn parse_frame_begin(mut d: Decoder, b: [u8]) fails { Error } {
@@ -413,18 +399,14 @@ priv fn parse_context(mut d: Decoder, mut ctx_flags: u8, b: [u8]) fails { Error 
         fail .InvalidContextTileSize { tile_size: ts }
     }
     ctx_flags = b[3]
-    d.state |= ST_CONTEXT
 }
 
-priv fn parse_quant_5(b: [u8], at: u64) -> codec_rfx.Quant {
-    let vals: [u8; 10] = [
-        b[at] & 0x0F, b[at] >> 4,
-        b[at + 1] & 0x0F, b[at + 1] >> 4,
-        b[at + 2] & 0x0F, b[at + 2] >> 4,
-        b[at + 3] & 0x0F, b[at + 3] >> 4,
-        b[at + 4] & 0x0F, b[at + 4] >> 4,
-    ]
-    codec_rfx.Quant { values: vals }
+priv fn parse_quant_5(b: [u8], at: u64) -> codec_rfx.Quant fails { Error } {
+    if (try codec_rfx.parse_quant(b[at..(at + 5)])) is .Ok(q) {
+        q
+    } else {
+        fail .InvalidRegion
+    }
 }
 
 priv fn decode_region(
@@ -459,7 +441,6 @@ priv fn decode_region(
     if (d.state & ST_FRAME_BEGIN) == 0 || (d.state & ST_FRAME_END) != 0 {
         return .None
     }
-    d.state |= ST_REGION
 
     d.reg.flags = flags
     d.reg.rects.clear()
@@ -474,7 +455,7 @@ priv fn decode_region(
 
     d.reg.quants.clear()
     for _ in 0..num_quant {
-        let q = parse_quant_5(data, pos)
+        let q = parse_quant_5(data, pos)?
         for j in 0..10u64 {
             if q.values[j] < 6 {
                 fail .InvalidQuantValue { value: q.values[j] }
@@ -487,9 +468,9 @@ priv fn decode_region(
     d.reg.progs.clear()
     for _ in 0..num_prog {
         let quality = data[pos]
-        let qy = parse_quant_5(data, pos + 1)
-        let qcb = parse_quant_5(data, pos + 6)
-        let qcr = parse_quant_5(data, pos + 11)
+        let qy = parse_quant_5(data, pos + 1)?
+        let qcb = parse_quant_5(data, pos + 6)?
+        let qcr = parse_quant_5(data, pos + 11)?
         d.reg.progs.push(ProgQuant { quality, q: [qy, qcb, qcr] })
         pos += 16
     }
@@ -549,8 +530,6 @@ priv fn decode_region(
             tile_idx: tile_idx.to_u32(),
             head: i.to_i32(),
             tail: i.to_i32(),
-            ok: false,
-            err: .None,
         })
         d.surfaces[s_idx].surface.mark[z] = d.jobs.len().to_i32()
     }

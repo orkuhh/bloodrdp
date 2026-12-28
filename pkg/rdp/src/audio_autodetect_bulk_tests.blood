@@ -14,20 +14,21 @@ priv fn make_autodetect_req(seq: u16, typ: u16, body: [u8]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn make_rdpsnd_formats_pdu(formats: [audio.Format]) -> Vec<u8> {
-    let body = std.bytes.Bytes.new()
-    body.push_u32_le(0)          // dwFlags
-    body.push_u32_le(0xFFFFFFFF) // dwVolume
-    body.push_u32_le(0)          // dwPitch
-    body.push_u16_le(0)          // wDGramPort
-    body.push_u16_le(formats.len().to_u16())
-    body.push_byte(0)            // cLastBlockConfirmed
-    body.push_u16_le(6)          // wVersion
-    body.push_byte(0)            // bPad
-    for fmt in formats {
-        fmt.encode_into(mut body)
+priv fn make_rdpsnd_formats_pdu(move formats: Vec<audio.Format>) -> Vec<u8> {
+    let body = audio.ClientFormatsPdu {
+        flags: 0,
+        volume: 0xFFFFFFFF,
+        pitch: 0,
+        dgram_port: 0,
+        last_block_confirmed: 0,
+        version: 6,
+        pad: 0,
+        formats,
+    }.encode()
+    match (try audio.build_channel_pdu(audio.MSG_FORMATS, body)) {
+        .Ok(v) => v
+        .Err(_) => []
     }
-    audio.build_channel_pdu(audio.MSG_FORMATS, body.view_of())
 }
 
 priv fn pcm_format(sample_rate: u32, channels: u16, bits: u16) -> audio.Format {
@@ -80,13 +81,13 @@ test "rdpsnd format negotiation, wave info continuation, wave2, volume, training
         let tr_body = std.bytes.Bytes.with_capacity(4)
         tr_body.push_u16_le(1234)
         tr_body.push_u16_le(4)
-        c.handle_rdpsnd(audio.build_channel_pdu(audio.MSG_TRAINING, tr_body.view_of()))?
+        c.handle_rdpsnd(audio.build_channel_pdu(audio.MSG_TRAINING, tr_body.view_of())?)?
         let tr_tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
         assert split_tpkt_frames(tr_tx).len() == 1
 
         // WaveInfo + continuation Wave PDU merges initial 4 bytes and emits WaveConfirm.
         let wave_info: Vec<u8> = [0x34, 0x12, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44]
-        c.handle_rdpsnd(audio.build_channel_pdu(audio.MSG_WAVE, wave_info))?
+        c.handle_rdpsnd(audio.build_channel_pdu(audio.MSG_WAVE, wave_info)?)?
         c.handle_rdpsnd(audio.build_channel_data([0, 0, 0, 0, 0x55, 0x66, 0x77, 0x88]))?
         let wave_evs = c.drain_events()
         assert wave_evs.len() == 1
@@ -108,12 +109,12 @@ test "rdpsnd format negotiation, wave info continuation, wave2, volume, training
 
         // SetVolume updates client volume state and emits event.
         let vol_body: Vec<u8> = [0x00, 0x00, 0x00, 0x80]
-        c.handle_rdpsnd(audio.build_channel_pdu(audio.MSG_SET_VOLUME, vol_body))?
+        c.handle_rdpsnd(audio.build_channel_pdu(audio.MSG_SET_VOLUME, vol_body)?)?
         assert c.audio_volume() == (0x0000u16, 0x8000u16)
         assert c.drain_events()[0] == Event.AudioVolume { left: 0x0000, right: 0x8000 }
 
         // Close PDU emits AudioClose.
-        c.handle_rdpsnd(audio.build_channel_pdu(audio.MSG_CLOSE, b""))?
+        c.handle_rdpsnd(audio.build_channel_pdu(audio.MSG_CLOSE, b"")?)?
         assert c.drain_events()[0] == Event.AudioClose
     }
 }
@@ -146,19 +147,19 @@ test "rdpsnd disables on unsupported formats and supports MP3 when PCM not prefe
     }
 }
 
-test "apply_pcm_volume handles gain scaling and out-of-range args" {
+test "audio.apply_pcm_volume handles gain scaling and out-of-range args" {
     let sample_in: Vec<u8> = [0x00, 0x40, 0x00, 0xC0] // +16384, -16384
-    let muted = apply_pcm_volume(sample_in, 2, 16, 0, 0)
+    let muted = audio.apply_pcm_volume(sample_in, 2, 16, 0, 0)
     assert muted == [0, 0, 0, 0]
-    let unity = apply_pcm_volume(sample_in, 2, 16, 0xFFFF, 0xFFFF)
+    let unity = audio.apply_pcm_volume(sample_in, 2, 16, 0xFFFF, 0xFFFF)
     assert unity == sample_in
-    let left_only = apply_pcm_volume(sample_in, 2, 16, 0xFFFF, 0)
+    let left_only = audio.apply_pcm_volume(sample_in, 2, 16, 0xFFFF, 0)
     assert left_only == [0x00, 0x40, 0x00, 0x00]
     // Unsupported bit depth returns unchanged.
-    assert apply_pcm_volume(sample_in, 2, 24, 0, 0) == sample_in
-    assert apply_pcm_volume(sample_in, 2, 65552, 0, 0) == sample_in
+    assert audio.apply_pcm_volume(sample_in, 2, 24, 0, 0) == sample_in
+    assert audio.apply_pcm_volume(sample_in, 2, 65552, 0, 0) == sample_in
     // Channels > 2 clamp to stereo.
-    assert apply_pcm_volume(sample_in, 65537, 16, 0xFFFF, 0) == left_only
+    assert audio.apply_pcm_volume(sample_in, 65537, 16, 0xFFFF, 0) == left_only
 }
 
 test "autodetect RTT, bandwidth, buffered burst, and NetMetrics" {
@@ -289,34 +290,19 @@ test "suppress_output, refresh_rect, and capabilities_exchange gating" {
         c.suppress_output(false, 0, 0)?
         assert Shared.with_mutex(pipe) { mut p => p.take_tx() }.len() == 0
 
-        // Build real ServerDemandActive with SuppressOutputSupport=1 and VCChunkSize=16256.
-        let gen = pdu.GeneralCapabilitySet.default_client()
-        gen.suppress_output_support = 1
-        gen.refresh_rect_support = 1
-        let bmp = pdu.BitmapCapabilitySet.new(1920, 1080)
-        let vc = pdu.VirtualChannelCapabilitySet { flags: 0, vc_chunk_size: 16256 }
-        let caps_buf = std.bytes.Bytes.new()
-        pdu.CapabilitySet.General(gen).serialize_into(mut caps_buf)?
-        pdu.CapabilitySet.Bitmap(bmp).serialize_into(mut caps_buf)?
-        pdu.CapabilitySet.VirtualChannel(vc).serialize_into(mut caps_buf)?
-        let src_desc = b"RDP\x00"
-        let combined_len = (4 + caps_buf.len()).to_u16()
-        let demand = std.bytes.Bytes.new()
-        pdu.ShareControlHeader { total_length: (18 + src_desc.len() + caps_buf.len()).to_u16(), pdu_type: .DemandActive, pdu_source: 1002 }.serialize_into(mut demand)
-        demand.push_u32_le(0x000103EA)
-        demand.push_u16_le(src_desc.len().to_u16())
-        demand.push_u16_le(combined_len)
-        demand.push_bytes(src_desc)
-        demand.push_u16_le(3)
-        demand.push_u16_le(0)
-        demand.push_bytes(caps_buf.view_of())
-        demand.push_u32_le(0)
+        // Build real ServerDemandActive with SuppressOutputSupport=1, RefreshRectSupport=1, and VCChunkSize=16256.
+        let demand = build_demand_active_wire(0x000103EA, 1920, 1080, 16256, 1, .None, 1)
 
-        c.process_demand_active(demand.view_of())?
+        c.process_demand_active(demand)?
         assert c.desktop_size() == (1920u16, 1080u16)
         assert c.vc_chunk_size() == 16256
         let confirm_tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
-        assert confirm_tx.len() > 20
+        let confirm_frames = split_tpkt_frames(confirm_tx)
+        assert confirm_frames.len() == 1
+        let cf = confirm_frames[0].view_of()
+        let cf_off: u64 = if (cf[13] & 0x80) != 0 { 15 } else { 14 }
+        assert std.bytes.load_u16_le(cf, cf_off + 2) == pdu.Type.ConfirmActive.to_u16()
+        assert std.bytes.load_u32_le(cf, cf_off + 6) == 0x000103EA
 
         // SendChannel chunks 32512 bytes into 2 frames at negotiated 16256 chunk size.
         c.send_channel("cliprdr", make_repeat_bytes(0x01, 32512))?
@@ -328,7 +314,18 @@ test "suppress_output, refresh_rect, and capabilities_exchange gating" {
         c.suppress_output(true, 1920, 1080)?
         c.suppress_output(true, 0, 0)?
         let sup_tx = Shared.with_mutex(pipe) { mut p => p.take_tx() }
-        assert split_tpkt_frames(sup_tx).len() == 3
+        let sup_frames = split_tpkt_frames(sup_tx)
+        assert sup_frames.len() == 3
+        let s0 = sup_frames[0].view_of()
+        let s0_off: u64 = if (s0[13] & 0x80) != 0 { 15 } else { 14 }
+        assert s0[s0_off + 14] == pdu.Type2.SuppressOutput.to_u8() && s0[s0_off + 18] == 0
+        let s1 = sup_frames[1].view_of()
+        let s1_off: u64 = if (s1[13] & 0x80) != 0 { 15 } else { 14 }
+        assert s1[s1_off + 14] == pdu.Type2.SuppressOutput.to_u8() && s1[s1_off + 18] == 1
+        assert std.bytes.load_u16_le(s1, s1_off + 26) == 1919 && std.bytes.load_u16_le(s1, s1_off + 28) == 1079
+        let s2 = sup_frames[2].view_of()
+        let s2_off: u64 = if (s2[13] & 0x80) != 0 { 15 } else { 14 }
+        assert s2[s2_off + 14] == pdu.Type2.SuppressOutput.to_u8() && s2[s2_off + 18] == 1
 
         // RefreshRect and RefreshRectSize emit PDUs when enabled, skip when disabled.
         c.refresh_rect()?

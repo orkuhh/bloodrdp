@@ -31,14 +31,9 @@ pub fn NegotiationType.from_u8(v: u8) -> NegotiationType {
     }
 }
 
-pub fn NegotiationType.is_request(t: NegotiationType) -> bool { t is .Request }
 pub fn NegotiationType.is_response(t: NegotiationType) -> bool { t is .Response }
 pub fn NegotiationType.is_failure(t: NegotiationType) -> bool { t is .Failure }
 
-/// `RESTRICTED_ADMIN_MODE_REQUIRED` flag for `NegotiationRequest`.
-pub const NEG_REQ_FLAG_RESTRICTED_ADMIN_MODE_REQUIRED: u8 = 0x01
-/// `REDIRECTED_AUTHENTICATION_MODE_REQUIRED` flag for `NegotiationRequest`.
-pub const NEG_REQ_FLAG_REDIRECTED_AUTHENTICATION_MODE_REQUIRED: u8 = 0x02
 /// `CORRELATION_INFO_PRESENT` flag for `NegotiationRequest`.
 pub const NEG_REQ_FLAG_CORRELATION_INFO_PRESENT: u8 = 0x08
 
@@ -52,14 +47,6 @@ pub fn NegotiationRequestFlag.new(bits: u8) -> NegotiationRequestFlag {
     NegotiationRequestFlag { bits }
 }
 
-pub fn NegotiationRequestFlag.is_restricted_admin_mode_required(f: NegotiationRequestFlag) -> bool {
-    (f.bits & NEG_REQ_FLAG_RESTRICTED_ADMIN_MODE_REQUIRED) == NEG_REQ_FLAG_RESTRICTED_ADMIN_MODE_REQUIRED
-}
-
-pub fn NegotiationRequestFlag.is_redirected_authentication_mode_required(f: NegotiationRequestFlag) -> bool {
-    (f.bits & NEG_REQ_FLAG_REDIRECTED_AUTHENTICATION_MODE_REQUIRED) == NEG_REQ_FLAG_REDIRECTED_AUTHENTICATION_MODE_REQUIRED
-}
-
 pub fn NegotiationRequestFlag.is_correlation_info_present(f: NegotiationRequestFlag) -> bool {
     (f.bits & NEG_REQ_FLAG_CORRELATION_INFO_PRESENT) == NEG_REQ_FLAG_CORRELATION_INFO_PRESENT
 }
@@ -70,8 +57,6 @@ pub const PROTOCOL_RDP: u32 = 0x00000000
 pub const PROTOCOL_SSL: u32 = 0x00000001
 /// `PROTOCOL_HYBRID` (CredSSP / TLS + NLA).
 pub const PROTOCOL_HYBRID: u32 = 0x00000002
-/// `PROTOCOL_RDSTLS`.
-pub const PROTOCOL_RDSTLS: u32 = 0x00000004
 /// `PROTOCOL_HYBRID_EX` (CredSSP with Early User Auth).
 pub const PROTOCOL_HYBRID_EX: u32 = 0x00000008
 
@@ -84,7 +69,6 @@ pub struct NegotiationProtocol {
 pub fn NegotiationProtocol.rdp() -> NegotiationProtocol { NegotiationProtocol { bits: PROTOCOL_RDP } }
 pub fn NegotiationProtocol.ssl() -> NegotiationProtocol { NegotiationProtocol { bits: PROTOCOL_SSL } }
 pub fn NegotiationProtocol.hybrid() -> NegotiationProtocol { NegotiationProtocol { bits: PROTOCOL_HYBRID } }
-pub fn NegotiationProtocol.rdstls() -> NegotiationProtocol { NegotiationProtocol { bits: PROTOCOL_RDSTLS } }
 pub fn NegotiationProtocol.hybrid_ex() -> NegotiationProtocol { NegotiationProtocol { bits: PROTOCOL_HYBRID_EX } }
 pub fn NegotiationProtocol.from_u32(bits: u32) -> NegotiationProtocol { NegotiationProtocol { bits } }
 pub fn NegotiationProtocol.with(a: NegotiationProtocol, b: NegotiationProtocol) -> NegotiationProtocol {
@@ -101,8 +85,6 @@ pub fn NegotiationProtocol.contains(mask: NegotiationProtocol, proto: Negotiatio
 pub fn NegotiationProtocol.is_rdp(p: NegotiationProtocol) -> bool { p.bits == PROTOCOL_RDP }
 pub fn NegotiationProtocol.is_ssl(p: NegotiationProtocol) -> bool { p.bits == PROTOCOL_SSL }
 pub fn NegotiationProtocol.is_hybrid(p: NegotiationProtocol) -> bool { p.bits == PROTOCOL_HYBRID }
-pub fn NegotiationProtocol.is_rdstls(p: NegotiationProtocol) -> bool { p.bits == PROTOCOL_RDSTLS }
-pub fn NegotiationProtocol.is_hybrid_ex(p: NegotiationProtocol) -> bool { p.bits == PROTOCOL_HYBRID_EX }
 
 /// RDP Negotiation Request (`RDP_NEG_REQ`, MS-RDPBCGR 2.2.1.1.1).
 @derive(Copy, Eq, Show)
@@ -133,12 +115,6 @@ pub fn NegotiationRequest.serialize_into(r: NegotiationRequest, mut out: std.byt
     out.push_u32_le(r.requested_protocols.bits)
 }
 
-pub fn NegotiationRequest.serialize(r: NegotiationRequest) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(8)
-    r.serialize_into(mut out)
-    std.bytes.Bytes.into_vec(move out)
-}
-
 /// RDP Correlation Info (`RDP_NEG_CORRELATION_INFO`, MS-RDPBCGR 2.2.1.1.2).
 @derive(Copy, Eq, Show)
 pub struct CorrelationInfo {
@@ -152,13 +128,6 @@ pub fn CorrelationInfo.empty() -> CorrelationInfo {
 /// Validates and stores a 16-byte correlation ID per MS-RDPBCGR 2.2.1.1.2.
 /// Returns a new `CorrelationInfo` holding a copy of `correlation_id`.
 pub fn CorrelationInfo.from_bytes(correlation_id: [u8]) -> CorrelationInfo fails { Error } {
-    let ci = CorrelationInfo.empty()
-    ci.set_correlation_id(correlation_id)?
-    ci
-}
-
-/// Validates and sets the correlation ID per MS-RDPBCGR 2.2.1.1.2.
-pub fn CorrelationInfo.set_correlation_id(mut ci: CorrelationInfo, correlation_id: [u8]) fails { Error } {
     if correlation_id.len() != 16 {
         fail Error.InvalidCorrelationId
     }
@@ -170,11 +139,9 @@ pub fn CorrelationInfo.set_correlation_id(mut ci: CorrelationInfo, correlation_i
             fail Error.InvalidCorrelationId
         }
     }
+    let ci = CorrelationInfo.empty()
     let _ = std.slice.copy_bytes(mut ci.correlation_id, correlation_id)
-}
-
-pub fn CorrelationInfo.id(ci: CorrelationInfo) -> [u8; 16] {
-    ci.correlation_id
+    ci
 }
 
 pub fn CorrelationInfo.serialize_into(ci: CorrelationInfo, mut out: std.bytes.Bytes) {
@@ -226,7 +193,7 @@ pub fn NegotiationResponseFlag.is_redirected_auth_mode_supported(f: NegotiationR
     (f.bits & NEG_RSP_FLAG_AUTH_MODE_SUPPORTED) == NEG_RSP_FLAG_AUTH_MODE_SUPPORTED
 }
 
-/// Formats active response flags as a comma-separated list matching Go's `String()`.
+/// Formats active response flags as a comma-separated list.
 pub fn NegotiationResponseFlag.description(f: NegotiationResponseFlag) -> str {
     let parts: Vec<str> = []
     if f.is_extended_client_data_supported() {
@@ -370,10 +337,18 @@ pub fn ServerConnectionConfirm.serialize(confirm: ServerConnectionConfirm) -> Ve
 /// Decodes an 8-byte `ServerConnectionConfirm` from `data`, returning `(confirm, 8)`.
 pub fn ServerConnectionConfirm.deserialize(data: [u8]) -> (ServerConnectionConfirm, u64) fails { Error } {
     check_remaining(data, 0, 8, "ServerConnectionConfirm")?
+    let neg_type = NegotiationType.from_u8(data[0])
+    if !(neg_type.is_response() || neg_type.is_failure()) {
+        fail Error.Malformed { msg: "invalid ServerConnectionConfirm type ${data[0]}" }
+    }
+    let length = std.bytes.load_u16_le(data, 2)
+    if length != 8 {
+        fail Error.Malformed { msg: "invalid ServerConnectionConfirm length $length" }
+    }
     let confirm = ServerConnectionConfirm {
-        neg_type: NegotiationType.from_u8(data[0]),
+        neg_type,
         flags: NegotiationResponseFlag.new(data[1]),
-        length: std.bytes.load_u16_le(data, 2),
+        length,
         data: std.bytes.load_u32_le(data, 4),
     }
     (confirm, 8)

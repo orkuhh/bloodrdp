@@ -41,19 +41,30 @@ pub fn encode_conference_create_request_into(
     if user_data.len() > MAX_USER_DATA_LEN {
         fail .UserDataTooLarge { length: user_data.len() }
     }
+    let connect_len = if user_data.len() > 0x7F { 14 + user_data.len() } else { 13 + user_data.len() }
     encoding.per_write_choice_into(0, mut out)
-    encoding.per_write_object_identifier_into(T124_02_98_OID, mut out)
-    encoding.per_write_length_into((14 + user_data.len()).to_u16(), mut out)
+    if (try encoding.per_write_object_identifier_into(T124_02_98_OID, mut out)) is .Err(e) {
+        fail .Encoding(e)
+    }
+    if (try encoding.per_write_length_into(connect_len.to_u16(), mut out)) is .Err(e) {
+        fail .Encoding(e)
+    }
 
     encoding.per_write_choice_into(0, mut out)
     encoding.per_write_selection_into(0x08, mut out)
 
-    encoding.per_write_numeric_string_into(b"1", 1, mut out)
+    if (try encoding.per_write_numeric_string_into(b"1", 1, mut out)) is .Err(e) {
+        fail .Encoding(e)
+    }
     encoding.per_write_padding_into(1, mut out)
     encoding.per_write_number_of_set_into(1, mut out)
     encoding.per_write_choice_into(0xC0, mut out)
-    encoding.per_write_octet_stream_into(H221_CS_KEY, 4, mut out)
-    encoding.per_write_octet_stream_into(user_data, 0, mut out)
+    if (try encoding.per_write_octet_stream_into(H221_CS_KEY, 4, mut out)) is .Err(e) {
+        fail .Encoding(e)
+    }
+    if (try encoding.per_write_octet_stream_into(user_data, 0, mut out)) is .Err(e) {
+        fail .Encoding(e)
+    }
 }
 
 /// Encodes a T.124 GCC Conference Create Request wrapping `user_data` into a new `Vec<u8>`.
@@ -90,6 +101,7 @@ pub fn decode_conference_create_response_reader(
     if connect_data_len > r.remaining() {
         fail .ConnectDataLengthExceeded { declared: connect_data_len, remaining: r.remaining() }
     }
+    let connect_start = r.pos()
 
     let _ = match (try encoding.per_read_choice(mut r)) {
         .Ok(v) => v,
@@ -130,6 +142,10 @@ pub fn decode_conference_create_response_reader(
     }
     if user_data_len > r.remaining() {
         fail .UserDataLengthExceeded { declared: user_data_len, remaining: r.remaining() }
+    }
+    let header_used = r.pos() - connect_start
+    if header_used > connect_data_len || user_data_len > connect_data_len - header_used {
+        fail .UserDataLengthExceeded { declared: header_used + user_data_len, remaining: connect_data_len }
     }
 
     ConferenceCreateResponse {

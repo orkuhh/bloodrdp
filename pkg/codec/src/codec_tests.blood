@@ -25,17 +25,6 @@ test "codec error, dimension validation, and security header wrappers" {
     assert (try validate_dst(15, 8, 2, 2)).is_err()
     assert (try validate_dst(100, 4, 2, 2)).is_err()
     assert (try validate_dst(100, std.u64.MAX, 2, 2)).is_err()
-
-    // UTF-16LE encoding wrapper
-    let u = encode_utf16_le("Hi")
-    assert u.view_of().eq([0x48u8, 0x00, 0x69, 0x00])
-
-    // Security header wrap / unwrap
-    let wrapped = wrap_security_flag(0x1234, [0xAAu8, 0xBB])
-    assert wrapped.view_of().eq([0x34u8, 0x12, 0x00, 0x00, 0xAA, 0xBB])
-    let (flag, consumed) = unwrap_security_flag(wrapped.view_of())?
-    assert flag == 0x1234 && consumed == 4
-    assert (try unwrap_security_flag([0x01u8, 0x02, 0x03])).is_err()
 }
 
 test "RGB565 exhaustive all 65536 values and tail lengths 0..=35" {
@@ -150,9 +139,9 @@ test "BGR24, BGRA32, and Palette8 exact lengths 0..=65 and set_rgb" {
     assert pal.entries[0] == (10u32 | (20u32 << 8) | (30u32 << 16) | 0xFF000000)
     assert pal.entries[1] == 0xFF000080 // incomplete second triple untouched
     let big = std.Vec.zeroed_u8(300 * 3)
-    for i in 0..300u64 { big[i * 3] = (i & 0xFF).to_u8() }
+    for i in 0..300u64 { big[i * 3] = ((i ^ 0x5A) & 0xFF).to_u8() }
     pal.set_rgb(big.view_of(), 300)
-    assert (pal.entries[255] & 0xFF) == 255
+    assert (pal.entries[255] & 0xFF) == (255 ^ 0x5A)
 }
 
 test "Into APIs preserve custom stride padding bytes" {
@@ -257,7 +246,7 @@ test "SIMD kernels match scalar references across edge lengths and extremes" {
         bgra32_to_rgba_scalar(s32.view_of(), mut w32.slice_mut(0, w * 4), n8)
         assert g32.view_of().eq(w32.view_of())
 
-        // Kernel 6: bgr24_to_rgba (both exact len and +4 overhang)
+        // Kernel 6: bgr24_to_rgba (exact len)
         let s24 = std.Vec.zeroed_u8(w * 3)
         for i in 0..s24.len() { s24[i] = (ctest_rng(mut seed) >> 32).to_u8() }
         let g24 = std.Vec.zeroed_u8(w * 4)
@@ -282,31 +271,29 @@ test "SIMD kernels match scalar references across edge lengths and extremes" {
         assert g555.view_of().eq(w555.view_of())
 
         // Kernels 1, 2, 3: YCoCg across all shifts 0..=6 and swap_rb
-        if w <= 65 || w == 1920 {
-            for shift in 0u64..=6 {
-                let shift8 = 8 + shift
-                for swap_rb in [false, true] {
-                    let g0 = std.Vec.zeroed_u8(w * 4)
-                    let w0 = std.Vec.zeroed_u8(w * 4)
-                    y_co_cg_420_row_opaque_simd(y0.view_of(), co420.view_of(), cg420.view_of(), mut g0.slice_mut(0, w * 4), n16, shift8, swap_rb)
-                    y_co_cg_420_row_opaque_scalar(y0.view_of(), co420.view_of(), cg420.view_of(), mut w0.slice_mut(0, w * 4), n16, shift8, swap_rb)
-                    assert g0.view_of().eq(w0.view_of())
+        for shift in 0u64..=6 {
+            let shift8 = 8 + shift
+            for swap_rb in [false, true] {
+                let g0 = std.Vec.zeroed_u8(w * 4)
+                let w0 = std.Vec.zeroed_u8(w * 4)
+                y_co_cg_420_row_opaque_simd(y0.view_of(), co420.view_of(), cg420.view_of(), mut g0.slice_mut(0, w * 4), n16, shift8, swap_rb)
+                y_co_cg_420_row_opaque_scalar(y0.view_of(), co420.view_of(), cg420.view_of(), mut w0.slice_mut(0, w * 4), n16, shift8, swap_rb)
+                assert g0.view_of().eq(w0.view_of())
 
-                    let g2a = std.Vec.zeroed_u8(w * 4)
-                    let g2b = std.Vec.zeroed_u8(w * 4)
-                    let w2a = std.Vec.zeroed_u8(w * 4)
-                    let w2b = std.Vec.zeroed_u8(w * 4)
-                    y_co_cg_420_row2_opaque_simd(y0.view_of(), y1.view_of(), co420.view_of(), cg420.view_of(), mut g2a.slice_mut(0, w * 4), mut g2b.slice_mut(0, w * 4), n16, shift8, swap_rb)
-                    y_co_cg_420_row2_opaque_scalar(y0.view_of(), y1.view_of(), co420.view_of(), cg420.view_of(), mut w2a.slice_mut(0, w * 4), mut w2b.slice_mut(0, w * 4), n16, shift8, swap_rb)
-                    assert g2a.view_of().eq(w2a.view_of())
-                    assert g2b.view_of().eq(w2b.view_of())
+                let g2a = std.Vec.zeroed_u8(w * 4)
+                let g2b = std.Vec.zeroed_u8(w * 4)
+                let w2a = std.Vec.zeroed_u8(w * 4)
+                let w2b = std.Vec.zeroed_u8(w * 4)
+                y_co_cg_420_row2_opaque_simd(y0.view_of(), y1.view_of(), co420.view_of(), cg420.view_of(), mut g2a.slice_mut(0, w * 4), mut g2b.slice_mut(0, w * 4), n16, shift8, swap_rb)
+                y_co_cg_420_row2_opaque_scalar(y0.view_of(), y1.view_of(), co420.view_of(), cg420.view_of(), mut w2a.slice_mut(0, w * 4), mut w2b.slice_mut(0, w * 4), n16, shift8, swap_rb)
+                assert g2a.view_of().eq(w2a.view_of())
+                assert g2b.view_of().eq(w2b.view_of())
 
-                    let g444 = std.Vec.zeroed_u8(w * 4)
-                    let w444 = std.Vec.zeroed_u8(w * 4)
-                    y_co_cg_444_row_opaque_simd(y0.view_of(), co444.view_of(), cg444.view_of(), mut g444.slice_mut(0, w * 4), n16, shift8, swap_rb)
-                    y_co_cg_444_row_opaque_scalar(y0.view_of(), co444.view_of(), cg444.view_of(), mut w444.slice_mut(0, w * 4), n16, shift8, swap_rb)
-                    assert g444.view_of().eq(w444.view_of())
-                }
+                let g444 = std.Vec.zeroed_u8(w * 4)
+                let w444 = std.Vec.zeroed_u8(w * 4)
+                y_co_cg_444_row_opaque_simd(y0.view_of(), co444.view_of(), cg444.view_of(), mut g444.slice_mut(0, w * 4), n16, shift8, swap_rb)
+                y_co_cg_444_row_opaque_scalar(y0.view_of(), co444.view_of(), cg444.view_of(), mut w444.slice_mut(0, w * 4), n16, shift8, swap_rb)
+                assert g444.view_of().eq(w444.view_of())
             }
         }
     }
@@ -374,22 +361,7 @@ test "SIMD kernels match scalar references across edge lengths and extremes" {
     assert planar_decode_delta_rows_simd([], mut dst_s.slice_mut(0, 64), 16, 0) == 0
 }
 
-test "wave1 regression checks for flip_vertical, extract_run_length, unaligned RLE, and NSCodec overflow" {
-    let orig: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
-    let buf = std.Vec.zeroed_u8(8)
-    for i in 0..8 { buf[i] = orig[i] }
-    flip_vertical(mut buf.slice_mut(0, 8), 0, 2, 4)
-    flip_vertical(mut buf.slice_mut(0, 8), 2, 0, 4)
-    flip_vertical(mut buf.slice_mut(0, 8), 2, 2, 0)
-    flip_vertical(mut buf.slice_mut(0, 8), std.u64.MAX, 2, 4)
-    flip_vertical(mut buf.slice_mut(0, 8), 2, 2, std.u64.MAX)
-    flip_vertical(mut buf.slice_mut(0, 8), 3, 2, 2)
-    assert buf.view_of().eq(orig)
-
-    // Valid flip_vertical 2x2 RGBA
-    flip_vertical(mut buf.slice_mut(0, 8), 1, 2, 4)
-    assert buf.view_of().eq([5u8, 6, 7, 8, 1, 2, 3, 4])
-
+test "regression checks for extract_run_length, unaligned RLE, and NSCodec overflow" {
     // Negative idx extract_run_length
     let rsrc: [u8; 3] = [0x21, 0x05, 0x06]
     assert extract_run_length(REGULAR_BG_RUN, rsrc, -1) == (0x21 + 32, 1)
@@ -486,7 +458,6 @@ priv fn zero_alloc_pixel_conversions(
     rgb565_to_rgba(src16, mut dst)
     bgr24_to_rgba(src24, mut dst)
     bgra32_to_rgba(src32, mut dst)
-    flip_vertical(mut dst, 16, 4, 4)
 }
 
 @budget(max_heap_allocs: 0)
@@ -556,7 +527,7 @@ test "steady-state pixel conversions, RLE, Planar, NSCodec, and process_bitmap a
     let dst = std.Vec.zeroed_u8(n * 4)
     zero_alloc_pixel_conversions(pal, s8.view_of(), s16.view_of(), s24.view_of(), s32.view_of(), mut dst.slice_mut(0, n * 4))
 
-    // Valid RLE stream filling 64 pixels (two 32-pixel color runs: wait, 64px color run is 0x00+32? 0x60, 32)
+    // Minimal RLE stream for zero-alloc decode benchmark.
     let rle_src: [u8; 6] = [0x61, 0x01, 0x02, 0x03, 0x04, 0x05]
     let d1 = std.Vec.zeroed_u8(n)
     let d2 = std.Vec.zeroed_u8(n * 2)
@@ -666,6 +637,31 @@ test "verify.compare SIMD pixel and color kernels match scalar references" (seed
             dst
         },
     )
+
+    // Overflowing group counts must return cleanly as no-ops in both scalar and SIMD kernels.
+    let small: [u8; 64] = [0; 64]
+    let out_a: [u8; 64] = [0xAA; 64]
+    let out_b: [u8; 64] = [0xAA; 64]
+    let big16: u64 = 1u64 << 58
+    let big8: u64 = 1u64 << 59
+    let big4: u64 = 1u64 << 60
+    y_co_cg_420_row_opaque_scalar(small, small, small, mut out_a, big16, 8, false)
+    y_co_cg_420_row_opaque_simd(small, small, small, mut out_b, big16, 8, false)
+    y_co_cg_420_row2_opaque_scalar(small, small, small, small, mut out_a, mut out_b, big16, 8, false)
+    y_co_cg_420_row2_opaque_simd(small, small, small, small, mut out_a, mut out_b, big16, 8, false)
+    y_co_cg_444_row_opaque_scalar(small, small, small, mut out_a, big16, 8, false)
+    y_co_cg_444_row_opaque_simd(small, small, small, mut out_b, big16, 8, false)
+    planar_rgb_row_opaque_scalar(small, small, small, mut out_a, big16)
+    planar_rgb_row_opaque_simd(small, small, small, mut out_b, big16)
+    bgra32_to_rgba_scalar(small, mut out_a, big8)
+    bgra32_to_rgba_simd(small, mut out_b, big8)
+    bgr24_to_rgba_scalar(small, mut out_a, big4)
+    bgr24_to_rgba_simd(small, mut out_b, big4)
+    rgb565_to_rgba_scalar(small, mut out_a, big16)
+    rgb565_to_rgba_simd(small, mut out_b, big16)
+    rgb555_to_rgba_scalar(small, mut out_a, big16)
+    rgb555_to_rgba_simd(small, mut out_b, big16)
+    assert out_a[0] == 0xAA && out_b[0] == 0xAA
 }
 
 @tag("fuzz", "vm")
@@ -674,12 +670,22 @@ test "fuzz untrusted RLE, Planar, and NSCodec bytes never trap" (seed: u64, mut 
     let w = t.uint_span(1, 16)
     let h = t.uint_span(1, 16)
     let raw = t.bytes(128)
-    let dst = std.Vec.zeroed_u8(w * h * 4)
-    let _ = (try decode_planar_into(mut dst.slice_mut(0, dst.len()), w * 4, raw.view_of(), w, h, true)).is_ok()
-    let _ = (try decode_nscodec_into(mut dst.slice_mut(0, dst.len()), w * 4, raw.view_of(), w, h, false)).is_ok()
+    let row_bytes = w * 4
+    let stride = row_bytes + 8
+    let dst = std.Vec.zeroed_u8(stride * h)
+    for i in 0..dst.len() {
+        dst[i] = 0xA5
+    }
+    let _ = try decode_planar_into(mut dst.slice_mut(0, dst.len()), stride, raw.view_of(), w, h, true)
+    let _ = try decode_nscodec_into(mut dst.slice_mut(0, dst.len()), stride, raw.view_of(), w, h, false)
     let pal = Palette.default_system()
     let scratch = BitmapScratch.new()
-    let _ = process_bitmap_into(mut dst.slice_mut(0, dst.len()), w * 4, raw.view_of(), w, h, 16, .Rle, pal, mut scratch)
-    let _ = process_bitmap_into(mut dst.slice_mut(0, dst.len()), w * 4, raw.view_of(), w, h, 24, .Rle, pal, mut scratch)
-    assert dst.len() == w * h * 4
+    let _ = process_bitmap_into(mut dst.slice_mut(0, dst.len()), stride, raw.view_of(), w, h, 16, .Rle, pal, mut scratch)
+    let _ = process_bitmap_into(mut dst.slice_mut(0, dst.len()), stride, raw.view_of(), w, h, 24, .Rle, pal, mut scratch)
+    for y in 0..h {
+        let pad_start = y * stride + row_bytes
+        for x in 0..8u64 {
+            assert dst[pad_start + x] == 0xA5
+        }
+    }
 }

@@ -20,20 +20,3 @@ pub fn inverse_dwt(mut buf: [i16], mut tmp: [i16])
     idwt_horiz_rows_32(buf[1024..2048], buf[2048..3072], mut tmp[2048..4096])
     idwt_vertical_32(tmp[0..2048], tmp[2048..4096], mut buf[0..4096])
 }
-
-/// Combines four `sw * sw` subbands at `buf` (HL, LH, HH, LL) into one `2*sw * 2*sw` block.
-pub fn idwt_block(mut buf: [i16], mut tmp: [i16], sw: u64) {
-    if sw != 8 && sw != 16 && sw != 32 {
-        return
-    }
-    let tw = sw * 2
-    let n2 = sw * sw
-    let half = sw * tw
-    let tot = tw * tw
-    if buf.len() < tot || tmp.len() < tot {
-        return
-    }
-    idwt_horiz_rows_simd(buf[3 * n2..tot], buf[0..n2], mut tmp[0..half], sw)
-    idwt_horiz_rows_simd(buf[n2..2 * n2], buf[2 * n2..3 * n2], mut tmp[half..tot], sw)
-    idwt_vertical_simd(tmp[0..half], tmp[half..tot], mut buf[0..tot], sw)
-}

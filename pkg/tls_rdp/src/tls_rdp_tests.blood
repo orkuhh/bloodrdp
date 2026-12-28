@@ -127,7 +127,6 @@ priv struct VerifierSpy {
     priv accept: bool
     priv called: bool
     priv seen_server_name: str
-    priv seen_leaf_len: u64
     priv seen_chain_len: u64
     priv seen_pubkey: Vec<u8>
 }
@@ -138,7 +137,6 @@ priv layer CertVerifier.Spy(move spy: Shared<Mutex<VerifierSpy>>): wire.CertVeri
         let ok = Shared.with_mutex(spy) { s =>
             s.called = true
             s.seen_server_name = server_name.clone()
-            s.seen_leaf_len = leaf_der.len()
             s.seen_chain_len = chain_der.len()
             s.seen_pubkey = pk
             s.accept
@@ -160,7 +158,6 @@ priv struct TestTls12Cfg {
     priv corrupt_app_tag: bool = false
     priv send_cert_request: bool = false
     priv send_close_notify: bool = true
-    priv echo_back: bool = false
     priv app_payload: Vec<u8> = []
 }
 
@@ -236,11 +233,17 @@ priv fn new_loopback12_state(move cfg: TestTls12Cfg, leaf_der: Vec<u8>, leaf_key
 }
 
 priv fn srv12_hash(suite: u16) -> Tls12PrfHash {
-    if suite == 0xC02C || suite == 0xC030 { .Sha384 } else { .Sha256 }
+    match tls12_suite_spec(suite) {
+        .Some(spec) => spec.hash
+        .None => .Sha256
+    }
 }
 
 priv fn srv12_key_len(suite: u16) -> u64 {
-    if suite == 0xC02C || suite == 0xC030 { 32 } else { 16 }
+    match tls12_suite_spec(suite) {
+        .Some(spec) => spec.key_len
+        .None => 16
+    }
 }
 
 priv fn srv12_seal_record(mut st: Loopback12State, content_type: u8, plain: [u8], corrupt_tag: bool) {
@@ -253,7 +256,9 @@ priv fn srv12_seal_record(mut st: Loopback12State, content_type: u8, plain: [u8]
     st.cli_rx.push_u16_be(0x0303)
     st.cli_rx.push_u16_be(frag_len.to_u16())
     st.cli_rx.push_bytes(explicit)
-    let _ = (try st.server_key.seal(nonce, aad, plain, mut st.cli_rx)).is_ok()
+    if (try st.server_key.seal(nonce, aad, plain, mut st.cli_rx)).is_err() {
+        st.kex_error = .Some("srv12 seal failed")
+    }
     if corrupt_tag && st.cli_rx.len() > 0 {
         let last = st.cli_rx.len() - 1
         let b = st.cli_rx.view_range(last, last + 1)[0]
@@ -430,8 +435,12 @@ priv fn srv12_handle_cke(mut st: Loopback12State, body: [u8]) {
     let klen = srv12_key_len(st.cfg.cipher_suite)
     let kb: [u8; 72] = [0; 72]
     tls12_prf(hash, st.master_secret, "key expansion", kseed, mut kb[0..klen * 2 + 8])
-    let _ = (try st.client_key.init_in_place(kb[0..klen])).is_ok()
-    let _ = (try st.server_key.init_in_place(kb[klen..klen * 2])).is_ok()
+    if (try st.client_key.init_in_place(kb[0..klen])).is_err() {
+        st.kex_error = .Some("srv12 client_key init failed")
+    }
+    if (try st.server_key.init_in_place(kb[klen..klen * 2])).is_err() {
+        st.kex_error = .Some("srv12 server_key init failed")
+    }
     for i in 0..4 {
         st.client_iv[i] = kb[klen * 2 + i]
         st.server_iv[i] = kb[klen * 2 + 4 + i]
@@ -488,7 +497,9 @@ priv fn srv12_process_rx(mut st: Loopback12State) {
                 let nonce = tls12_build_nonce(st.client_iv, explicit)
                 let aad = tls12_build_aad(st.client_rx_seq, rtype, plain_len)
                 let plain = std.bytes.Bytes.new()
-                let _ = (try st.client_key.open(nonce, aad, frag[8..rlen], mut plain)).is_ok()
+                if (try st.client_key.open(nonce, aad, frag[8..rlen], mut plain)).is_err() {
+                    st.kex_error = .Some("srv12 open failed")
+                }
                 st.client_rx_seq += 1
                 st.srv_rx.consume(total)
                 tls12_transcript_update(mut st.transcript, plain.view_of())
@@ -532,15 +543,14 @@ priv fn srv12_process_rx(mut st: Loopback12State) {
                 let nonce = tls12_build_nonce(st.client_iv, explicit)
                 let aad = tls12_build_aad(st.client_rx_seq, rtype, plain_len)
                 let plain = std.bytes.Bytes.new()
-                let _ = (try st.client_key.open(nonce, aad, frag[8..rlen], mut plain)).is_ok()
+                if (try st.client_key.open(nonce, aad, frag[8..rlen], mut plain)).is_err() {
+                    st.kex_error = .Some("srv12 open failed")
+                }
                 st.client_rx_seq += 1
                 st.srv_rx.consume(total)
                 let pv = plain.view_of()
                 if rtype == TLS12_REC_APP_DATA {
                     for i in 0..pv.len() { st.received_app.push(pv[i]) }
-                    if st.cfg.echo_back {
-                        srv12_seal_record(mut st, TLS12_REC_APP_DATA, pv, false)
-                    }
                 } else if rtype == TLS12_REC_ALERT && pv.len() == 2 && pv[1] == TLS12_ALERT_CLOSE_NOTIFY {
                     st.saw_client_close_notify = true
                 }
@@ -549,25 +559,48 @@ priv fn srv12_process_rx(mut st: Loopback12State) {
     }
 }
 
+priv fn drain_loopback_buf(mut buf: std.bytes.Bytes, mut pos: u64, mut into: std.bytes.Bytes, max_bytes: u64, max_chunk: u64) -> u64 {
+    let avail = buf.len() - pos
+    if avail == 0 || max_bytes == 0 {
+        return 0u64
+    }
+    let take = if avail < max_bytes { avail } else { max_bytes }
+    if max_chunk > 0 && take > max_chunk {
+        take = max_chunk
+    }
+    into.push_bytes(buf.view_range(pos, pos + take))
+    pos += take
+    if pos == buf.len() {
+        buf.clear()
+        pos = 0
+    }
+    take
+}
+
+priv fn new_loopback13_state(leaf_der: Vec<u8>, echo_back: bool) -> Loopback13State fails { tls.ServerConfigError } {
+    let srv_key = tls.ServerKey.p256(TEST_LEAF_KEY)?
+    let identity = tls.ServerIdentity { chain: [leaf_der.clone()], key: srv_key, names: ["rdp.test"] }
+    let srv_cfg = tls.ServerConfig { identities: [identity], fallback: .Some(0) }
+    let server = tls.TlsServer.from_config(move srv_cfg)?
+    let hs = server.handshake([if echo_back { 0x42u8 } else { 0x55u8 }; 32])
+    server.close()
+    Loopback13State {
+        hs: .Some(hs),
+        sess: .None,
+        srv_rx: std.bytes.Bytes.new(),
+        cli_rx: std.bytes.Bytes.new(),
+        cli_rx_pos: 0,
+        received_app: [],
+        saw_client_close_notify: false,
+        echo_back,
+        last_err: .None,
+    }
+}
+
 priv layer Transport.Loopback12(move state: Shared<Mutex<Loopback12State>>): wire.Transport {
     fn recv_upto(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { wire.TransportError } {
         Shared.with_mutex(state) { st =>
-            let avail = st.cli_rx.len() - st.cli_rx_pos
-            if avail == 0 || max_bytes == 0 {
-                0u64
-            } else {
-                let take = if avail < max_bytes { avail } else { max_bytes }
-                if st.max_chunk > 0 && take > st.max_chunk {
-                    take = st.max_chunk
-                }
-                into.push_bytes(st.cli_rx.view_range(st.cli_rx_pos, st.cli_rx_pos + take))
-                st.cli_rx_pos += take
-                if st.cli_rx_pos == st.cli_rx.len() {
-                    st.cli_rx.clear()
-                    st.cli_rx_pos = 0
-                }
-                take
-            }
+            drain_loopback_buf(mut st.cli_rx, mut st.cli_rx_pos, mut into, max_bytes, st.max_chunk)
         }
     }
 
@@ -643,7 +676,7 @@ priv fn step_loopback13(mut st: Loopback13State) {
                         for i in 0..pv.len() { st.received_app.push(pv[i]) }
                         if st.echo_back && pv.len() > 0 {
                             tx.reserve(tls.sealed_len(pv.len()))
-                            let _ = cur.seal(pv, mut tx)
+                            cur.seal(pv, mut tx)
                         }
                         plain.clear()
                         continue(cur)
@@ -696,19 +729,7 @@ priv layer Transport.Loopback13(move state: Shared<Mutex<Loopback13State>>): wir
     defer cleanup_loopback13(move state)
     fn recv_upto(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { wire.TransportError } {
         Shared.with_mutex(state) { st =>
-            let avail = st.cli_rx.len() - st.cli_rx_pos
-            if avail == 0 || max_bytes == 0 {
-                0u64
-            } else {
-                let take = if avail < max_bytes { avail } else { max_bytes }
-                into.push_bytes(st.cli_rx.view_range(st.cli_rx_pos, st.cli_rx_pos + take))
-                st.cli_rx_pos += take
-                if st.cli_rx_pos == st.cli_rx.len() {
-                    st.cli_rx.clear()
-                    st.cli_rx_pos = 0
-                }
-                take
-            }
+            drain_loopback_buf(mut st.cli_rx, mut st.cli_rx_pos, mut into, max_bytes, 0)
         }
     }
 
@@ -798,7 +819,7 @@ test "TLS 1.2 CustomRoots X25519 AES-128-GCM-SHA256 EMS multi-record transfer an
         .with_version_policy(.Tls12Only)
         .with_verify_mode(.CustomRoots(store))
 
-    let res: Result<(bool, bool, bool), Error> = provide {
+    let res: Result<(bool, bool), Error> = provide {
         Transport.Loopback12(pipe.share()),
         wire.CertVerifier.RejectAll,
         std.sys.Clock.Fixed,
@@ -825,7 +846,7 @@ test "TLS 1.2 CustomRoots X25519 AES-128-GCM-SHA256 EMS multi-record transfer an
             match send_res {
                 Result.Ok(got) => {
                     sess.close_notify()
-                    Result.Ok((ver_ok && cs_ok && cert_ok, got.view_of().eq(srv_payload.view_of()), true))
+                    Result.Ok((ver_ok && cs_ok && cert_ok, got.view_of().eq(srv_payload.view_of())))
                 }
                 Result.Err(err) => {
                     sess.abort()
@@ -841,7 +862,7 @@ test "TLS 1.2 CustomRoots X25519 AES-128-GCM-SHA256 EMS multi-record transfer an
     }
     Shared.release_mutex(move pipe)
     Shared.release_mutex(move rng)
-    let (meta_ok, payload_ok, _) = res?
+    let (meta_ok, payload_ok) = res?
     assert meta_ok
     assert payload_ok
     assert sni
@@ -924,7 +945,7 @@ test "TLS 1.2 CustomVerifier accept and reject before ClientKeyExchange" {
     let pipe_ok = Shared.new<Mutex<Loopback12State>>(Mutex.new(move st_ok))
     let rng_ok = Shared.new<Mutex<DetRngState>>(Mutex.new(DetRngState { counter: 3 }))
     let spy_ok = Shared.new<Mutex<VerifierSpy>>(Mutex.new(VerifierSpy {
-        accept: true, called: false, seen_server_name: "", seen_leaf_len: 0, seen_chain_len: 0, seen_pubkey: [],
+        accept: true, called: false, seen_server_name: "", seen_chain_len: 0, seen_pubkey: [],
     }))
     let res_ok: Result<bool, Error> = provide {
         Transport.Loopback12(pipe_ok.share()),
@@ -954,7 +975,7 @@ test "TLS 1.2 CustomVerifier accept and reject before ClientKeyExchange" {
     let pipe_bad = Shared.new<Mutex<Loopback12State>>(Mutex.new(move st_bad))
     let rng_bad = Shared.new<Mutex<DetRngState>>(Mutex.new(DetRngState { counter: 5 }))
     let spy_bad = Shared.new<Mutex<VerifierSpy>>(Mutex.new(VerifierSpy {
-        accept: false, called: false, seen_server_name: "", seen_leaf_len: 0, seen_chain_len: 0, seen_pubkey: [],
+        accept: false, called: false, seen_server_name: "", seen_chain_len: 0, seen_pubkey: [],
     }))
     let res: Result<(), Error> = provide {
         Transport.Loopback12(pipe_bad.share()),
@@ -1088,7 +1109,7 @@ test "TLS 1.2 rejects TLS 1.0, TLS 1.1, downgrade sentinel, bad SKE sig, bad Fin
     // RFC 8446 §4.1.3: a TLS 1.3-capable server sets DOWNGRD\x01 when replying to a
     // TLS 1.2-only ClientHello; handshake and encrypted data must succeed without DowngradeDetected.
     let d12_res = run_neg_tls12(TestTls12Cfg { downgrade_sentinel: .Some(b"DOWNGRD\x01"), app_payload: [1, 2, 3, 4], send_close_notify: true }, "rdp.test", ca_der, 0, .Tls12Or13)?
-    assert d12_res is .HandshakeFailed { .. }
+    assert d12_res is .HandshakeFailed { msg } && msg == "unexpectedly succeeded"
     assert run_neg_tls12(TestTls12Cfg { downgrade_sentinel: .Some(b"DOWNGRD\x00") }, "rdp.test", ca_der, 0, .Tls12Only)? is .DowngradeDetected
     assert run_neg_tls12(TestTls12Cfg { corrupt_ske_sig: true }, "rdp.test", ca_der, 0, .Tls12Only)? is .SignatureInvalid { .. }
     assert run_neg_tls12(TestTls12Cfg { corrupt_finished: true }, "rdp.test", ca_der, 0, .Tls12Only)? is .HandshakeFailed { .. }
@@ -1100,25 +1121,7 @@ test "TLS 1.2 rejects TLS 1.0, TLS 1.1, downgrade sentinel, bad SKE sig, bad Fin
 test "TLS 1.3 handshake via pkg/tls TlsServer with bidirectional app data and close_notify" {
     let (ca_der, leaf_der) = make_test_certs("rdp.test", TEST_CA_KEY, TEST_LEAF_KEY)?
     let store = make_test_store(ca_der.view_of())
-    let srv_key = tls.ServerKey.p256(TEST_LEAF_KEY)?
-    let identity = tls.ServerIdentity { chain: [leaf_der], key: srv_key, names: ["rdp.test"] }
-    let srv_cfg = tls.ServerConfig { identities: [identity], fallback: .Some(0) }
-    let server = tls.TlsServer.from_config(move srv_cfg)?
-    let seed: [u8; 32] = [0x42; 32]
-    let hs = server.handshake(seed)
-    server.close()
-
-    let st = Loopback13State {
-        hs: .Some(hs),
-        sess: .None,
-        srv_rx: std.bytes.Bytes.new(),
-        cli_rx: std.bytes.Bytes.new(),
-        cli_rx_pos: 0,
-        received_app: [],
-        saw_client_close_notify: false,
-        echo_back: true,
-        last_err: .None,
-    }
+    let st = new_loopback13_state(leaf_der, true)?
     let pipe = Shared.new<Mutex<Loopback13State>>(Mutex.new(move st))
     let rng = Shared.new<Mutex<DetRngState>>(Mutex.new(DetRngState { counter: 31 }))
     let msg = make_pattern_bytes(20000)
@@ -1216,23 +1219,7 @@ test "TLS 1.2 fragmented 1-byte reads and Tls12Or13 prefer_tls13 negotiates TLS 
     assert res12?
 
     // VersionPolicy.Tls12Or13 with prefer_tls13: true negotiates TLS 1.3
-    let srv_key = tls.ServerKey.p256(TEST_LEAF_KEY)?
-    let identity = tls.ServerIdentity { chain: [leaf_der], key: srv_key, names: ["rdp.test"] }
-    let srv_cfg = tls.ServerConfig { identities: [identity], fallback: .Some(0) }
-    let server = tls.TlsServer.from_config(move srv_cfg)?
-    let hs = server.handshake([0x55; 32])
-    server.close()
-    let st13 = Loopback13State {
-        hs: .Some(hs),
-        sess: .None,
-        srv_rx: std.bytes.Bytes.new(),
-        cli_rx: std.bytes.Bytes.new(),
-        cli_rx_pos: 0,
-        received_app: [],
-        saw_client_close_notify: false,
-        echo_back: false,
-        last_err: .None,
-    }
+    let st13 = new_loopback13_state(leaf_der, false)?
     let pipe13 = Shared.new<Mutex<Loopback13State>>(Mutex.new(move st13))
     let rng13 = Shared.new<Mutex<DetRngState>>(Mutex.new(DetRngState { counter: 53 }))
     let store13 = make_test_store(ca_der.view_of())

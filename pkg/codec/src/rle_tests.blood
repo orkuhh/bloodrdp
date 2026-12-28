@@ -1,13 +1,52 @@
 namespace codec
 
-priv fn rle_rng(mut s: u64) -> u64 {
-    let x = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
-    s = x
-    x
+priv const FG_BG_BITMASKS: [u8; 8] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80]
+
+priv fn extract_code_id(order_hdr: u8) -> u32 {
+    if (order_hdr & 0xC0) != 0xC0 {
+        (order_hdr >> 5).to_u32()
+    } else if (order_hdr & 0xF0) == 0xF0 {
+        order_hdr.to_u32()
+    } else {
+        (order_hdr >> 4).to_u32()
+    }
 }
 
-priv fn rle_rng_n(mut s: u64, bound: u64) -> u64 {
-    (rle_rng(mut s) >> 32) % bound
+priv fn safe_get_i64(src: [u8], i: i64) -> i64 {
+    if i >= 0 && i.to_u64() < src.len() {
+        src[i.to_u64()].to_i64()
+    } else {
+        0
+    }
+}
+
+priv fn extract_run_length(code: u32, src: [u8], idx: i64) -> (i64, i64) {
+    if code == REGULAR_FG_BG_IMAGE {
+        let l = safe_get_i64(src, idx) & 0x1F
+        if l == 0 { return (safe_get_i64(src, idx + 1) + 1, idx + 2) }
+        return (l * 8, idx + 1)
+    }
+    if code == LITE_SET_FG_FG_BG_IMAGE {
+        let l = safe_get_i64(src, idx) & 0x0F
+        if l == 0 { return (safe_get_i64(src, idx + 1) + 1, idx + 2) }
+        return (l * 8, idx + 1)
+    }
+    if code == REGULAR_BG_RUN || code == REGULAR_FG_RUN || code == REGULAR_COLOR_RUN || code == REGULAR_COLOR_IMAGE {
+        let l = safe_get_i64(src, idx) & 0x1F
+        if l == 0 { return (safe_get_i64(src, idx + 1) + 32, idx + 2) }
+        return (l, idx + 1)
+    }
+    if code == LITE_SET_FG_FG_RUN || code == LITE_DITHERED_RUN {
+        let l = safe_get_i64(src, idx) & 0x0F
+        if l == 0 { return (safe_get_i64(src, idx + 1) + 16, idx + 2) }
+        return (l, idx + 1)
+    }
+    if code == MEGA_MEGA_BG_RUN || code == MEGA_MEGA_FG_RUN || code == MEGA_MEGA_SET_FG_RUN
+        || code == MEGA_MEGA_DITHERED_RUN || code == MEGA_MEGA_COLOR_RUN
+        || code == MEGA_MEGA_FG_BG_IMAGE || code == MEGA_MEGA_SET_FG_BG_IMAGE || code == MEGA_MEGA_COLOR_IMAGE {
+        return (safe_get_i64(src, idx + 1) | (safe_get_i64(src, idx + 2) << 8), idx + 3)
+    }
+    (0, idx + 1)
 }
 
 priv fn rle_ref_read_pixel(data: [u8], idx: i64, bpp: u64) -> u32 {
@@ -67,7 +106,7 @@ priv fn rle_ref_fg_bg(
     cur
 }
 
-priv fn rle_decompress_ref(src: [u8], mut dest: [u8], row_delta: u64, bpp: u64, white: u32) -> bool {
+priv fn rle_decompress_ref(src: [u8], mut dest: [u8], row_delta: u64, bpp: u64, white: u32) {
     let src_idx: i64 = 0
     let dest_idx: i64 = 0
     let src_len = src.len().to_i64()
@@ -205,7 +244,6 @@ priv fn rle_decompress_ref(src: [u8], mut dest: [u8], row_delta: u64, bpp: u64, 
             }
         }
     }
-    true
 }
 
 priv const RLE_ORDER_HEADERS: [u8; 20] = [
@@ -216,36 +254,50 @@ priv const RLE_ORDER_HEADERS: [u8; 20] = [
 priv fn rle_random_orders(mut s: u64, n: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(n * 35)
     for _ in 0..n {
-        let h = RLE_ORDER_HEADERS[rle_rng_n(mut s, 20)]
+        let h = RLE_ORDER_HEADERS[ctest_rng_n(mut s, 20)]
         if h >= 0xF0 && h <= 0xF8 {
             out.push_byte(h)
-            out.push_byte(rle_rng_n(mut s, 40).to_u8())
+            out.push_byte(ctest_rng_n(mut s, 40).to_u8())
             out.push_byte(0)
         } else if h >= 0xF9 {
             out.push_byte(h)
         } else if h >= 0xC0 {
-            let b = h | rle_rng_n(mut s, 16).to_u8()
+            let b = h | ctest_rng_n(mut s, 16).to_u8()
             out.push_byte(b)
             if (b & 0x0F) == 0 {
-                out.push_byte(rle_rng_n(mut s, 20).to_u8())
+                out.push_byte(ctest_rng_n(mut s, 20).to_u8())
             }
         } else {
-            let b = h | rle_rng_n(mut s, 32).to_u8()
+            let b = h | ctest_rng_n(mut s, 32).to_u8()
             out.push_byte(b)
             if (b & 0x1F) == 0 {
-                out.push_byte(rle_rng_n(mut s, 20).to_u8())
+                out.push_byte(ctest_rng_n(mut s, 20).to_u8())
             }
         }
         for _ in 0..32 {
-            out.push_byte((rle_rng(mut s) >> 32).to_u8())
+            out.push_byte((ctest_rng(mut s) >> 32).to_u8())
         }
     }
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn clear_bytes_test(mut buf: [u8]) {
-    for i in 0..buf.len() {
-        buf[i] = 0
+priv fn check_rle_bpp(src: [u8], w: u64, h: u64, rd: u64, bpp: u64, white: u32) -> u64 needs { std.test.Asserts } {
+    let n = w * h * bpp
+    let fast = std.Vec.zeroed_u8(n)
+    let ref_out = std.Vec.zeroed_u8(n)
+    let ok = match white {
+        0xFF => decompress_rle8(src, mut fast.slice_mut(0, n), rd)
+        0x7FFF => decompress_rle15(src, mut fast.slice_mut(0, n), rd)
+        0xFFFF => decompress_rle16(src, mut fast.slice_mut(0, n), rd)
+        0xFFFFFF => decompress_rle24(src, mut fast.slice_mut(0, n), rd)
+        _ => decompress_rle32(src, mut fast.slice_mut(0, n), rd)
+    }
+    if ok {
+        rle_decompress_ref(src, mut ref_out.slice_mut(0, n), rd, bpp, white)
+        assert fast.view_of().eq(ref_out.view_of())
+        1u64
+    } else {
+        0u64
     }
 }
 
@@ -253,52 +305,17 @@ test "RLE fast decoders match reference across 8, 15, 16, 24, and 32 bpp" {
     let seed: u64 = 1
     let taken: u64 = 0
     for _ in 0..4000 {
-        let w = 1 + rle_rng_n(mut seed, 40)
-        let h = 1 + rle_rng_n(mut seed, 12)
-        let n_orders = 1 + rle_rng_n(mut seed, 30)
+        let w = 1 + ctest_rng_n(mut seed, 40)
+        let h = 1 + ctest_rng_n(mut seed, 12)
+        let n_orders = 1 + ctest_rng_n(mut seed, 30)
         let src_v = rle_random_orders(mut seed, n_orders)
         let src = src_v.view_of()
 
-        // 8bpp
-        let a1 = std.Vec.zeroed_u8(w * h)
-        let b1 = std.Vec.zeroed_u8(w * h)
-        if decompress_rle8(src, mut a1.slice_mut(0, w * h), w) {
-            let _ = rle_decompress_ref(src, mut b1.slice_mut(0, w * h), w, 1, 0xFF)
-            assert a1.view_of().eq(b1.view_of())
-            taken += 1
-        }
-        // 15bpp
-        let a15 = std.Vec.zeroed_u8(w * h * 2)
-        let b15 = std.Vec.zeroed_u8(w * h * 2)
-        if decompress_rle15(src, mut a15.slice_mut(0, w * h * 2), w * 2) {
-            let _ = rle_decompress_ref(src, mut b15.slice_mut(0, w * h * 2), w * 2, 2, 0x7FFF)
-            assert a15.view_of().eq(b15.view_of())
-            taken += 1
-        }
-        // 16bpp
-        let a2 = std.Vec.zeroed_u8(w * h * 2)
-        let b2 = std.Vec.zeroed_u8(w * h * 2)
-        if decompress_rle16(src, mut a2.slice_mut(0, w * h * 2), w * 2) {
-            let _ = rle_decompress_ref(src, mut b2.slice_mut(0, w * h * 2), w * 2, 2, 0xFFFF)
-            assert a2.view_of().eq(b2.view_of())
-            taken += 1
-        }
-        // 24bpp
-        let a3 = std.Vec.zeroed_u8(w * h * 3)
-        let b3 = std.Vec.zeroed_u8(w * h * 3)
-        if decompress_rle24(src, mut a3.slice_mut(0, w * h * 3), w * 3) {
-            let _ = rle_decompress_ref(src, mut b3.slice_mut(0, w * h * 3), w * 3, 3, 0xFFFFFF)
-            assert a3.view_of().eq(b3.view_of())
-            taken += 1
-        }
-        // 32bpp
-        let a4 = std.Vec.zeroed_u8(w * h * 4)
-        let b4 = std.Vec.zeroed_u8(w * h * 4)
-        if decompress_rle32(src, mut a4.slice_mut(0, w * h * 4), w * 4) {
-            let _ = rle_decompress_ref(src, mut b4.slice_mut(0, w * h * 4), w * 4, 4, 0xFFFFFFFF)
-            assert a4.view_of().eq(b4.view_of())
-            taken += 1
-        }
+        taken += check_rle_bpp(src, w, h, w * 1, 1, 0xFF)
+        taken += check_rle_bpp(src, w, h, w * 2, 2, 0x7FFF)
+        taken += check_rle_bpp(src, w, h, w * 2, 2, 0xFFFF)
+        taken += check_rle_bpp(src, w, h, w * 3, 3, 0xFFFFFF)
+        taken += check_rle_bpp(src, w, h, w * 4, 4, 0xFFFFFFFF)
     }
     assert taken >= 5000
 }
@@ -309,41 +326,13 @@ test "RLE decoders match reference on edge row deltas" {
     let rds: [u64; 13] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 20, 24]
     for rd in rds {
         for _ in 0..200 {
-            let src_v = rle_random_orders(mut seed, 1 + rle_rng_n(mut seed, 20))
+            let src_v = rle_random_orders(mut seed, 1 + ctest_rng_n(mut seed, 20))
             let src = src_v.view_of()
 
-            let a1 = std.Vec.zeroed_u8(32)
-            let b1 = std.Vec.zeroed_u8(32)
-            if decompress_rle8(src, mut a1.slice_mut(0, 32), rd) {
-                let _ = rle_decompress_ref(src, mut b1.slice_mut(0, 32), rd, 1, 0xFF)
-                assert a1.view_of().eq(b1.view_of())
-                checked += 1
-            }
-
-            let a2 = std.Vec.zeroed_u8(64)
-            let b2 = std.Vec.zeroed_u8(64)
-            if decompress_rle16(src, mut a2.slice_mut(0, 64), rd) {
-                let _ = rle_decompress_ref(src, mut b2.slice_mut(0, 64), rd, 2, 0xFFFF)
-                assert a2.view_of().eq(b2.view_of())
-                checked += 1
-            }
-
-            let a3 = std.Vec.zeroed_u8(96)
-            let b3 = std.Vec.zeroed_u8(96)
-            if decompress_rle24(src, mut a3.slice_mut(0, 96), rd) {
-                let _ = rle_decompress_ref(src, mut b3.slice_mut(0, 96), rd, 3, 0xFFFFFF)
-                assert a3.view_of().eq(b3.view_of())
-                checked += 1
-            }
-
-            let a4 = std.Vec.zeroed_u8(128)
-            let b4 = std.Vec.zeroed_u8(128)
-            if decompress_rle32(src, mut a4.slice_mut(0, 128), rd) {
-                let _ = rle_decompress_ref(src, mut b4.slice_mut(0, 128), rd, 4, 0xFFFFFFFF)
-                assert a4.view_of().eq(b4.view_of())
-                checked += 1
-            }
-            clear_bytes_test(mut a1.slice_mut(0, 32))
+            checked += check_rle_bpp(src, 32, 1, rd, 1, 0xFF)
+            checked += check_rle_bpp(src, 32, 1, rd, 2, 0xFFFF)
+            checked += check_rle_bpp(src, 32, 1, rd, 3, 0xFFFFFF)
+            checked += check_rle_bpp(src, 32, 1, rd, 4, 0xFFFFFFFF)
         }
     }
     assert checked >= 1000

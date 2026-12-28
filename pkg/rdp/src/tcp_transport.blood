@@ -24,16 +24,12 @@ pub struct TcpConn {
     priv state: Shared<Mutex<TcpState>>
 }
 
-priv fn format_io_error(err: std.sys.IoError) -> str {
-    if err.path.is_empty() {
+priv fn io_err_to_transport(err: std.sys.IoError) -> wire.TransportError {
+    let detail = if err.path.is_empty() {
         std.text.show(err)
     } else {
         "${std.text.show(err.kind)}: ${err.path}"
     }
-}
-
-priv fn io_err_to_transport(err: std.sys.IoError) -> wire.TransportError {
-    let detail = format_io_error(err)
     match err.kind {
         .TimedOut => wire.TransportError.timeout(detail),
         .BrokenPipe => wire.TransportError { kind: .BrokenPipe, msg: detail },
@@ -76,15 +72,44 @@ priv fn split_normalized_addr(normalized: str) -> (str, u16) fails { wire.Transp
     (host.to_owned(), port)
 }
 
+priv fn parse_scope_id(zone: str) -> Option<u32> {
+    if zone.is_empty() {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..zone.len() {
+        let b = zone.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        if val > std.u32.MAX.to_u64() {
+            return .None
+        }
+    }
+    .Some(val.to_u32())
+}
+
 priv fn resolve_socket_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr>
     needs { std.sys.Dns }
     fails { wire.TransportError } {
-    // Strip IPv6 zone suffix when attempting literal parse; otherwise resolve via DNS.
-    let clean_host: view str = match (try host.find("%")) {
-        .Ok(pct) => host[0..pct],
-        .Err(_) => host[0..host.len()],
-    }
-    if (try std.sys.SocketAddr.parse_ip(clean_host, port)) is .Ok(addr) {
+    if (try host.find("%")) is .Ok(pct) {
+        let ip_part: view str = host[0..pct]
+        let zone: view str = host[(pct + 1)..host.len()]
+        if (try std.sys.SocketAddr.parse_ip(ip_part, port)) is .Ok(addr) {
+            match addr {
+                .V6 { ip, port: p, .. } => {
+                    let .Some(scope_id) = parse_scope_id(zone) else {
+                        fail wire.TransportError.invalid("unsupported IPv6 zone identifier '$zone' in '$host'")
+                    }
+                    return [std.sys.SocketAddr.v6_scoped(ip, p, scope_id)]
+                }
+                .V4 { .. } => {
+                    fail wire.TransportError.invalid("IPv4 literal cannot have a zone identifier: '$host'")
+                }
+            }
+        }
+    } else if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(addr) {
         return [addr]
     }
     let ips = try {

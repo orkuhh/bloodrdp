@@ -107,7 +107,10 @@ priv fn parse_codec_versions(b: [u8]) fails { Error } {
 }
 
 priv fn parse_channels(b: [u8], mut ctx: Context) fails { Error } {
-    if b.len() < 1 || b[0] < 1 {
+    if b.len() < 1 {
+        fail .InvalidBlockLength
+    }
+    if b[0] < 1 {
         fail .InvalidHeader
     }
     let num_channels = b[0].to_u64()
@@ -171,7 +174,7 @@ priv fn parse_region(b: [u8], ctx: Context, mut frame: Frame) fails { Error } {
         })
     }
     let tail_off = 8 * n
-    if read_u16_le(rects_b, tail_off) == BLOCK_REGION_TYPE && read_u16_le(rects_b, tail_off + 2) != 1 {
+    if read_u16_le(rects_b, tail_off) != BLOCK_REGION_TYPE || read_u16_le(rects_b, tail_off + 2) != 1 {
         fail .InvalidHeader
     }
 }
@@ -189,7 +192,7 @@ priv fn parse_tileset(data: [u8], body_start: u64, body_end: u64, mut ctx: Conte
     let props = read_u16_le(data, body_start + 4)
     let num_quant = data[body_start + 6].to_u64()
     let num_tiles = read_u16_le(data, body_start + 8).to_u64()
-    if num_quant < 1 || num_quant > MAX_QUANT_VALUES {
+    if num_quant < 1 {
         fail .InvalidQuantValues
     }
     if num_tiles == 0 {

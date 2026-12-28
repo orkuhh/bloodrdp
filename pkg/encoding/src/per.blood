@@ -19,16 +19,26 @@ pub fn per_read_length(mut r: std.bytes.Reader) -> u64 fails { Error } {
     ((octet & 0x3F).to_u64() << 8) | low.to_u64()
 }
 
-/// Reads a PER-encoded 6-arc OID and reports whether it equals `oid`.
+/// Reads a PER-encoded 6-arc OID with single-byte subidentifiers (X.690 §8.19.4) and reports whether it equals `oid`.
 pub fn per_read_object_identifier(oid: [u8; 6], mut r: std.bytes.Reader) -> bool fails { Error } {
     let size = per_read_length(mut r)?
     if size != 5 {
         return false
     }
     let .Some(raw) = r.take(5) else { fail .UnexpectedEof }
-    let t12 = raw[0]
-    (t12 >> 4) == oid[0] &&
-        (t12 & 0x0F) == oid[1] &&
+    let first = raw[0]
+    if first >= 128 || raw[1] >= 128 || raw[2] >= 128 || raw[3] >= 128 || raw[4] >= 128 {
+        return false
+    }
+    let (arc0, arc1): (u8, u8) = if first < 40 {
+        (0, first)
+    } else if first < 80 {
+        (1, first - 40)
+    } else {
+        (2, first - 80)
+    }
+    arc0 == oid[0] &&
+        arc1 == oid[1] &&
         raw[1] == oid[2] &&
         raw[2] == oid[3] &&
         raw[3] == oid[4] &&
@@ -85,8 +95,11 @@ pub fn per_write_choice_into(choice: u8, mut out: std.bytes.Bytes) {
     out.push_byte(choice)
 }
 
-/// Writes an unfragmented PER length determinant into `out`.
-pub fn per_write_length_into(value: u16, mut out: std.bytes.Bytes) {
+/// Writes an unfragmented PER length determinant (`0..=0x3FFF`) into `out`.
+pub fn per_write_length_into(value: u16, mut out: std.bytes.Bytes) fails { Error } {
+    if value > 0x3FFF {
+        fail .LengthOverflow { value: value.to_u64() }
+    }
     if value > 0x7F {
         out.push_u16_be(value | 0x8000)
     } else {
@@ -94,10 +107,16 @@ pub fn per_write_length_into(value: u16, mut out: std.bytes.Bytes) {
     }
 }
 
-/// Writes a PER-encoded 6-arc object identifier into `out`.
-pub fn per_write_object_identifier_into(oid: [u8; 6], mut out: std.bytes.Bytes) {
-    per_write_length_into(5, mut out)
-    out.push_byte((oid[0] << 4) | (oid[1] & 0x0F))
+/// Writes a PER-encoded 6-arc object identifier with single-byte subidentifiers (X.690 §8.19.4) into `out`.
+pub fn per_write_object_identifier_into(oid: [u8; 6], mut out: std.bytes.Bytes) fails { Error } {
+    if oid[0] > 2 || (oid[0] < 2 && oid[1] >= 40) || (oid[0] == 2 && oid[1] > 47) {
+        fail .LengthOverflow { value: oid[0].to_u64() * 40 + oid[1].to_u64() }
+    }
+    if oid[2] >= 128 || oid[3] >= 128 || oid[4] >= 128 || oid[5] >= 128 {
+        fail .LengthOverflow { value: 128 }
+    }
+    per_write_length_into(5, mut out)?
+    out.push_byte(oid[0] * 40 + oid[1])
     out.push_byte(oid[2])
     out.push_byte(oid[3])
     out.push_byte(oid[4])
@@ -114,10 +133,13 @@ priv fn per_digit(b: u8) -> u8 {
 }
 
 /// Writes a PER-encoded numeric string with minimum length `min_value` into `out`.
-pub fn per_write_numeric_string_into(n_str: [u8], min_value: u64, mut out: std.bytes.Bytes) {
+pub fn per_write_numeric_string_into(n_str: [u8], min_value: u64, mut out: std.bytes.Bytes) fails { Error } {
     let length = n_str.len()
-    let m_length: u16 = if length > min_value { (length - min_value).to_u16() } else { 0 }
-    per_write_length_into(m_length, mut out)
+    let delta: u64 = if length > min_value { length - min_value } else { 0 }
+    if delta > 0x3FFF {
+        fail .LengthOverflow { value: delta }
+    }
+    per_write_length_into(delta.to_u16(), mut out)?
     let i: u64 = 0
     while i < length {
         let c1 = per_digit(n_str[i])
@@ -140,23 +162,26 @@ pub fn per_write_number_of_set_into(number_of_set: u8, mut out: std.bytes.Bytes)
 }
 
 /// Writes a PER-encoded octet stream with minimum length `min_value` into `out`.
-pub fn per_write_octet_stream_into(o_str: [u8], min_value: u64, mut out: std.bytes.Bytes) {
+pub fn per_write_octet_stream_into(o_str: [u8], min_value: u64, mut out: std.bytes.Bytes) fails { Error } {
     let length = o_str.len()
-    let m_length: u16 = if length > min_value { (length - min_value).to_u16() } else { 0 }
-    per_write_length_into(m_length, mut out)
+    let delta: u64 = if length > min_value { length - min_value } else { 0 }
+    if delta > 0x3FFF {
+        fail .LengthOverflow { value: delta }
+    }
+    per_write_length_into(delta.to_u16(), mut out)?
     out.push_bytes(o_str)
 }
 
 /// Writes a length-prefixed unsigned PER integer (1, 2, or 4 bytes) into `out`.
 pub fn per_write_integer_into(value: u32, mut out: std.bytes.Bytes) {
     if value <= 0xFF {
-        per_write_length_into(1, mut out)
+        out.push_byte(1)
         out.push_byte(value.to_u8())
     } else if value <= 0xFFFF {
-        per_write_length_into(2, mut out)
+        out.push_byte(2)
         out.push_u16_be(value.to_u16())
     } else {
-        per_write_length_into(4, mut out)
+        out.push_byte(4)
         out.push_u32_be(value)
     }
 }

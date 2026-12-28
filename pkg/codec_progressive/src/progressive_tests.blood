@@ -1,9 +1,5 @@
 namespace codec_progressive
 
-priv fn abs_i32(v: i32) -> i32 {
-    if v < 0 { -v } else { v }
-}
-
 priv fn round_f64_to_i32(x: f64) -> i32 {
     if x >= 0.0 {
         (x + 0.5).to_i32()
@@ -12,7 +8,7 @@ priv fn round_f64_to_i32(x: f64) -> i32 {
     }
 }
 
-/// Deterministic smooth triangle-wave helper (avoids requiring trig functions in test fixtures).
+/// Deterministic quadratic radial paraboloid helper (avoids trig functions in test fixtures).
 priv fn smooth_wave(x: u64, y: u64) -> f64 {
     let xi = x.to_i32() - 32
     let yi = y.to_i32() - 32
@@ -69,20 +65,23 @@ test "TILE_SIMPLE without extrapolate matches codec_rfx bit-exactly" {
     assert pixel_eq(s, 0, 0, 1, 2, 3, 4)
 }
 
+priv fn extrapolate_sample(kind: u64, x: u64, y: u64) -> f64 {
+    if kind == 0 {
+        30.0 + 1.5 * x.to_f64() + 1.4 * y.to_f64()
+    } else if kind == 1 {
+        smooth_wave(x, y)
+    } else if x + y > 70 {
+        200.0
+    } else {
+        50.0
+    }
+}
+
 priv fn check_extrapolate_pic(kind: u64) fails { Error } {
     let pix = Vec.with_capacity<i32>(TILE_PIXELS)
     for y in 0..64u64 {
         for x in 0..64u64 {
-            let f: f64 = if kind == 0 {
-                30.0 + 1.5 * x.to_f64() + 1.4 * y.to_f64()
-            } else if kind == 1 {
-                smooth_wave(x, y)
-            } else if x + y > 70 {
-                200.0
-            } else {
-                50.0
-            }
-            pix.push(round_f64_to_i32((f - 128.0) * 32.0))
+            pix.push(round_f64_to_i32((extrapolate_sample(kind, x, y) - 128.0) * 32.0))
         }
     }
     let coef = forward_dwt_extrapolate(pix.view_of())
@@ -111,20 +110,13 @@ priv fn check_extrapolate_pic(kind: u64) fails { Error } {
     let worst: i32 = 0
     for y in 0..64u64 {
         for x in 0..64u64 {
-            let f: f64 = if kind == 0 {
-                30.0 + 1.5 * x.to_f64() + 1.4 * y.to_f64()
-            } else if kind == 1 {
-                smooth_wave(x, y)
-            } else if x + y > 70 {
-                200.0
-            } else {
-                50.0
-            }
+            let f = extrapolate_sample(kind, x, y)
             let clamped = if f < 0.0 { 0.0 } else if f > 255.0 { 255.0 } else { f }
             let want = round_f64_to_i32(clamped)
             let off = y * s.stride + x * 4
             for ch in 0..3u64 {
-                let err = abs_i32(s.pix[off + ch].to_i32() - want)
+                let d = s.pix[off + ch].to_i32() - want
+                let err = if d < 0 { -d } else { d }
                 if err > worst {
                     worst = err
                 }
@@ -484,7 +476,9 @@ test "partial component failure leaves target tile state intact" {
 
     // Mutate component 2 LL3[0] directly (internal test access) to trigger CoefficientOverflow.
     let .Some(s_idx) = find_surface(d2, 1) else { assert false; return }
-    let .Some(t_idx) = surface_tile_mut_idx(mut d2.surfaces[s_idx].surface, 0, 0) else { assert false; return }
+    let t_slot = d2.surfaces[s_idx].surface.slot[0]
+    assert t_slot >= 0
+    let t_idx = t_slot.to_u64()
     d2.surfaces[s_idx].surface.tiles[t_idx].current[2 * TILE_PIXELS + 4015] = 32767
     let saved_pass = d2.surfaces[s_idx].surface.tiles[t_idx].pass
     let saved_sign = coder_copy_vec(d2.surfaces[s_idx].surface.tiles[t_idx].sign.view_of())
@@ -543,24 +537,25 @@ test "truncated and mutated streams never panic" {
     let s = new_surface_buf(130, 130)
     let d = Decoder.new()
     d.create_surface(0, 130, 130)?
-    // Every prefix of msg_simple, msg_first, msg_upg must return cleanly (Ok or Err, never trap).
+    let streams: Vec<Vec<u8>> = [msg_simple, msg_first, msg_upg]
+    // Every prefix of msg_simple, msg_first, and msg_upg must return cleanly (Ok or Err, never trap).
     let truncated_errors: u64 = 0
-    for n in 0..msg_simple.len() {
-        let res: Result<(), Error> = try {
-            d.decompress_into(0, msg_simple.view_of()[0..n], mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
-            .Ok(())
-        } catch { e => .Err(e) }
-        if res is .Err(_) { truncated_errors += 1 }
+    for si in 0..streams.len() {
+        let sbytes = streams[si].view_of()
+        for n in 0..sbytes.len() {
+            let res: Result<(), Error> = try {
+                d.decompress_into(0, sbytes[0..n], mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
+                .Ok(())
+            } catch { e => .Err(e) }
+            if res is .Err(_) { truncated_errors += 1 }
+        }
     }
     assert truncated_errors > 0
 
     // Deterministic mutation sweep across valid progressive streams.
     let rng = new_test_rng(11)
-    let streams: Vec<Vec<u8>> = [msg_simple, msg_first, msg_upg]
     let d2 = Decoder.new()
     d2.create_surface(0, 130, 130)?
-    let mut_ok: u64 = 0
-    let mut_err: u64 = 0
     for iter in 0..500u64 {
         let src = streams[rng_intn(mut rng, 3)].view_of()
         let buf = coder_copy_vec(src)
@@ -578,16 +573,11 @@ test "truncated and mutated streams never panic" {
                 buf[p] = 0
             }
         }
-        let res: Result<(), Error> = try {
-            d2.decompress_into(0, buf.view_of(), mut s.pix.slice_mut(0, s.pix.len()), s.stride)?
-            .Ok(())
-        } catch { e => .Err(e) }
-        if res is .Ok(_) { mut_ok += 1 } else { mut_err += 1 }
+        let _ = (try d2.decompress_into(0, buf.view_of(), mut s.pix.slice_mut(0, s.pix.len()), s.stride)).is_ok()
         if iter % 50 == 0 {
             d2.create_surface(0, 130, 130)?
         }
     }
-    assert mut_ok + mut_err == 500
 }
 
 test "decompress convenience wrapper allocates RGBA framebuffer" {

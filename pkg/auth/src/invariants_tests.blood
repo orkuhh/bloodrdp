@@ -19,15 +19,9 @@ test "invariant credssp der bounds and empty keys" {
     ]
     for i in 0..malformed.len() {
         let pkt = malformed[i].view_of()
-        let tag_ok = try {
-            let (_, _, _, step) = parse_tag_exact(pkt)?
+        if (try parse_tag_exact(pkt)) is .Ok((_, _, _, step)) {
             assert step <= pkt.len()
-            true
-        } catch {
-            Error.MalformedDer { .. } => true,
-            e => fail e,
         }
-        assert tag_ok
 
         let req_rejected = try {
             let _ = decode_ts_request(pkt)?
@@ -71,12 +65,15 @@ test "invariant ntlm av bounds and unicode uppercasing" {
         msg[56] = AV_PAIR_FLAGS.to_u8()
         msg[58] = av_lens[i]
         let parsed = parse_challenge_message(msg)?
-        let modified = modify_target_info_for_mic(parsed.target_info)
+        let modified = modify_target_info(parsed.target_info, true, b"")
         assert modified.len() >= 12
     }
 
     assert std.text.upper("józef") == "JÓZEF"
-    let ctx = NtlmContext.new("CORP", "józef-żółć", "pass")
-    assert ctx.resp_key_nt.len() == 16
-    ctx.wipe()
+    assert encode_oem("józef€").view_of().eq(b"j?zef?")
+    let k1 = ntowfv2("pass", "józef-żółć", "CORP")
+    let k2 = ntowfv2("pass", "JÓZEF-ŻÓŁĆ", "CORP")
+    let k3 = ntowfv2("pass", "józef-żółć", "corp")
+    assert std.bytes.eq(k1, k2)
+    assert !std.bytes.eq(k1, k3)
 }

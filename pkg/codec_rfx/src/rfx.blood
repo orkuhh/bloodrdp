@@ -117,17 +117,6 @@ pub fn Tile.new(x: u16, y: u16) -> Tile {
     Tile { x, y, rgba: std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE)) }
 }
 
-/// Encoded single-tile input accepted by `decode_tile`.
-pub struct TileData {
-    pub mode: u8
-    pub q_y: Quant
-    pub q_cb: Quant
-    pub q_cr: Quant
-    pub y: Vec<u8>
-    pub cb: Vec<u8>
-    pub cr: Vec<u8>
-}
-
 /// Decoded RemoteFX frame returned by `parse_rfx_message`.
 pub struct Frame {
     pub frame_idx: u32

@@ -20,30 +20,11 @@ test "next_pdu stream iteration and header validation" {
     assert rest2.len() == 0
     assert std.bytes.load_u16_le(payload2, 0) == 2
 
-    let short_err: Option<GfxError> = try {
-        let _ = next_pdu(stream.view_of()[0..7])?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert short_err == .Some(.ShortHeader)
+    assert (try next_pdu(stream.view_of()[0..7])) == .Err(.ShortHeader)
 
     let bad_len: [u8; 8] = [0, 0, 0, 0, 4, 0, 0, 0]
-    let bad_len_err: Option<GfxError> = try {
-        let _ = next_pdu(bad_len)?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert bad_len_err == .Some(.InvalidPduLen { len: 4 })
-
-    let trunc_err: Option<GfxError> = try {
-        let _ = next_pdu(stream.view_of()[0..12])?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert trunc_err is .Some(.TruncatedPdu { .. })
+    assert (try next_pdu(bad_len)) == .Err(.InvalidPduLen { len: 4 })
+    assert (try next_pdu(stream.view_of()[0..12])) is .Err(.TruncatedPdu { .. })
 }
 
 test "builders round trip frame ack, caps advertise, cache import reply, and qoe ack" {
@@ -99,21 +80,8 @@ test "caps confirm and reset graphics parsers" {
     assert cs.flags() == .Some(CAP_FLAG_AVC_THIN_CLIENT)
     assert CapSet { version: CAP_VERSION_8, data: [] }.flags().is_none()
 
-    let short_err: Option<GfxError> = try {
-        let _ = parse_caps_confirm(b.view_of()[0..7])?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert short_err is .Some(.ShortPayload { .. })
-
-    let trunc_err: Option<GfxError> = try {
-        let _ = parse_caps_confirm(b.view_of()[0..10])?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert trunc_err is .Some(.LengthExceedsPayload { .. })
+    assert (try parse_caps_confirm(b.view_of()[0..7])) is .Err(.ShortPayload { .. })
+    assert (try parse_caps_confirm(b.view_of()[0..10])) is .Err(.LengthExceedsPayload { .. })
 
     let rg_buf = std.bytes.Bytes.new()
     rg_buf.push_u32_le(3840)
@@ -143,13 +111,7 @@ test "caps confirm and reset graphics parsers" {
     bad_rg.push_u32_le(800)
     bad_rg.push_u32_le(600)
     bad_rg.push_u32_le(0xFFFFFFFF)
-    let bad_rg_err: Option<GfxError> = try {
-        let _ = parse_reset_graphics(bad_rg)?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert bad_rg_err is .Some(.ExcessiveCount { .. })
+    assert (try parse_reset_graphics(bad_rg)) is .Err(.ExcessiveCount { .. })
 }
 
 test "surface, window, and frame pdus" {
@@ -298,13 +260,7 @@ test "blit, cache, and wire-to-surface pdus" {
     let got_w1 = parse_wire_to_surface_1(w1_payload)?
     assert got_w1.codec_id == CODEC_AVC420
     assert got_w1.bitmap_data.view_of().eq(bmp)
-    let w1_trunc_err: Option<GfxError> = try {
-        let _ = parse_wire_to_surface_1(w1_payload[0..w1_payload.len() - 1])?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert w1_trunc_err is .Some(.LengthExceedsPayload { .. })
+    assert (try parse_wire_to_surface_1(w1_payload[0..w1_payload.len() - 1])) is .Err(.LengthExceedsPayload { .. })
 
     let w2_raw = build_wire_to_surface_2(2, CODEC_PROGRESSIVE, 99, PIXEL_FORMAT_ARGB8888, bmp)
     let (_, w2_payload, _) = next_pdu(w2_raw)?
@@ -312,23 +268,14 @@ test "blit, cache, and wire-to-surface pdus" {
     assert got_w2.codec_context_id == 99
     assert got_w2.pixel_format == PIXEL_FORMAT_ARGB8888
     assert got_w2.bitmap_data.view_of().eq(bmp)
-    let w2_trunc_err: Option<GfxError> = try {
-        let _ = parse_wire_to_surface_2(w2_payload[0..w2_payload.len() - 1])?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert w2_trunc_err is .Some(.LengthExceedsPayload { .. })
+    assert (try parse_wire_to_surface_2(w2_payload[0..w2_payload.len() - 1])) is .Err(.LengthExceedsPayload { .. })
 }
 
 priv fn build_test_avc420(rects: [Rect], qqs: [QuantQuality], nal: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_u32_le(rects.len().to_u32())
     for r in rects {
-        out.push_u16_le(r.left)
-        out.push_u16_le(r.top)
-        out.push_u16_le(r.right)
-        out.push_u16_le(r.bottom)
+        push_rect(mut out, r)
     }
     for qq in qqs {
         out.push_byte(qq.quant)
@@ -374,8 +321,6 @@ test "avc420, avc444, avc444v2 demux and annex-b nal scanner" {
     assert got_lc0.lc == 0
     assert got_lc0.luma is .Some(l) && l.bitstream.view_of().eq(luma_nal)
     assert got_lc0.chroma is .Some(c) && c.bitstream.view_of().eq(chroma_nal)
-    let got_v2 = parse_avc444v2(raw_lc0)?
-    assert got_v2.lc == 0
 
     // LC=1 with explicit length and cb=0.
     for cb in [luma_raw.len().to_u32(), 0u32] {
@@ -403,24 +348,12 @@ test "avc420, avc444, avc444v2 demux and annex-b nal scanner" {
     let bad_lc = std.bytes.Bytes.new()
     bad_lc.push_u32_le(3u32 << 30)
     bad_lc.push_bytes(luma_raw)
-    let bad_lc_err: Option<GfxError> = try {
-        let _ = parse_avc444_bitmap_stream(bad_lc)?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert bad_lc_err == .Some(.InvalidAvc444Lc { lc: 3 })
+    assert (try parse_avc444_bitmap_stream(bad_lc)) == .Err(.InvalidAvc444Lc { lc: 3 })
 
     let bad_cb = std.bytes.Bytes.new()
     bad_cb.push_u32_le(999)
     bad_cb.push_bytes(luma_raw)
-    let bad_cb_err: Option<GfxError> = try {
-        let _ = parse_avc444_bitmap_stream(bad_cb)?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    assert bad_cb_err is .Some(.LengthExceedsPayload { .. })
+    assert (try parse_avc444_bitmap_stream(bad_cb)) is .Err(.LengthExceedsPayload { .. })
 
     // Annex-B NAL unit scanner with 4-byte and 3-byte start codes.
     let annex: [u8; 14] = [
@@ -439,12 +372,28 @@ test "avc420, avc444, avc444v2 demux and annex-b nal scanner" {
 test "fuzz untrusted RDPEGFX and AVC demux bytes never trap" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let raw = t.bytes(160)
-    let _ = (try next_pdu(raw.view_of())).is_ok()
-    let _ = (try parse_wire_to_surface_1_header(raw.view_of())).is_ok()
-    let _ = (try parse_wire_to_surface_2_header(raw.view_of())).is_ok()
-    let _ = (try parse_avc420_bitmap_stream(raw.view_of())).is_ok()
-    let _ = (try parse_avc444_bitmap_stream(raw.view_of())).is_ok()
-    let _ = (try parse_avc444v2(raw.view_of())).is_ok()
+    match (try next_pdu(raw.view_of())) {
+        .Ok((hdr, payload, rest)) => {
+            let pdu_len = hdr.pdu_len.to_u64()
+            assert pdu_len == HEADER_SIZE + payload.len()
+            assert pdu_len + rest.len() == raw.len()
+        },
+        .Err(.ShortHeader) => {
+            assert raw.len() < HEADER_SIZE
+        },
+        .Err(.InvalidPduLen { len }) => {
+            assert len.to_u64() < HEADER_SIZE
+        },
+        .Err(.TruncatedPdu { need, have }) => {
+            assert need > have && have == raw.len()
+        },
+        .Err(_) => {
+            assert false
+        },
+    }
+    let _ = try parse_wire_to_surface_1_header(raw.view_of())
+    let _ = try parse_wire_to_surface_2_header(raw.view_of())
+    let _ = try parse_avc420_bitmap_stream(raw.view_of())
+    let _ = try parse_avc444_bitmap_stream(raw.view_of())
     let _ = find_annex_b_nals(raw.view_of())
-    assert true
 }

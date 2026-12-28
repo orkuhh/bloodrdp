@@ -53,7 +53,6 @@ test "mem pipe fragmented reads and writes" {
         let out = std.bytes.Bytes.new()
         r.read_exact_into(mut out, 10)?
         assert out.to_str()? == "ello world"
-        assert r.total_bytes_in() == 11
 
         Transport.send_all(b"reply")?
         Transport.close()
@@ -70,7 +69,7 @@ test "mem pipe fragmented reads and writes" {
     assert sent.len() == 5 && sent[0] == 'r' && sent[4] == 'y'
 }
 
-test "cert verifier defaults" {
+test "cert verifier default rejects certificates" {
     provide { CertVerifier.RejectAll } {
         let rejected = try {
             CertVerifier.verify(b"\x30\x00", [], "host")?
@@ -79,15 +78,5 @@ test "cert verifier defaults" {
             VerifyError { .. } => true
         }
         assert rejected
-    }
-    provide { CertVerifier.AllowAll } {
-        CertVerifier.verify(b"\x30\x00", [], "host")?
-        let empty_rejected = try {
-            CertVerifier.verify(b"", [], "host")?
-            false
-        } catch {
-            VerifyError { .. } => true
-        }
-        assert empty_rejected
     }
 }

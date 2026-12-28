@@ -18,6 +18,7 @@ pub const KEY_EXCHANGE_ALG_RSA: u32 = 0x0000_0001
 pub const PLATFORM_ID: u32 = 0x0401_0000
 
 pub const BB_RANDOM_BLOB: u16 = 0x0002
+pub const BB_RSA_KEY_BLOB: u16 = 0x0006
 pub const BB_ENCRYPTED_DATA_BLOB: u16 = 0x0009
 pub const BB_CLIENT_USER_NAME_BLOB: u16 = 0x000F
 pub const BB_CLIENT_MACHINE_NAME_BLOB: u16 = 0x0010
@@ -37,7 +38,6 @@ pub enum Error {
     TooManyPdus
     ChallengeBeforeRequest
     BadMac
-    ChallengeTooLarge
     PduTooLarge
     BlobTooLarge
     BadCertificate
@@ -321,12 +321,7 @@ pub fn State.new_license_request_with_random(
     let (cert_start, cert_end) = read_blob_range(body, mut pos)?
     let key = parse_server_certificate(body[cert_start..cert_end])?
 
-    st.server_random = srv_rand
-    st.client_random = client_random
-    st.premaster_secret = premaster_secret
-    derive_keys(mut st)
-
-    let encrypted = rsa_encrypt_le(key, st.premaster_secret)?
+    let encrypted = rsa_encrypt_le(key, premaster_secret)?
     let user_bytes = std.bytes.Bytes.with_capacity(user.len() + 1)
     user_bytes.push_str(user)
     user_bytes.push_byte(0)
@@ -337,10 +332,15 @@ pub fn State.new_license_request_with_random(
     let out = std.bytes.Bytes.with_capacity(48 + encrypted.len() + user_bytes.len() + machine_bytes.len())
     out.push_u32_le(KEY_EXCHANGE_ALG_RSA)
     out.push_u32_le(PLATFORM_ID)
-    out.push_bytes(st.client_random)
+    out.push_bytes(client_random)
     append_blob(mut out, BB_RANDOM_BLOB, encrypted)?
     append_blob(mut out, BB_CLIENT_USER_NAME_BLOB, user_bytes)?
     append_blob(mut out, BB_CLIENT_MACHINE_NAME_BLOB, machine_bytes)?
+
+    st.server_random = srv_rand
+    st.client_random = client_random
+    st.premaster_secret = premaster_secret
+    derive_keys(mut st)
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -408,10 +408,6 @@ pub fn State.platform_challenge_response(
     if !std.crypto.ct_eq(expected_mac, mac) {
         std.mem.volatile_zero(mut challenge)
         fail .BadMac
-    }
-    if challenge.len() > 0xFFFF {
-        std.mem.volatile_zero(mut challenge)
-        fail .ChallengeTooLarge
     }
 
     // PLATFORM_CHALLENGE_RESPONSE_DATA: version 1.0, Win32 client, LICENSE_DETAIL_DETAIL, challenge.
@@ -482,22 +478,11 @@ pub fn State.handle_pdu(
 ) -> StepAction needs { std.sys.Random } fails { Error } {
     let (msg_type, body_start, body_end) = parse_licensing_pdu(raw_pdu)?
     let body = raw_pdu[body_start..body_end]
-    match msg_type {
-        LICENSE_ERROR_ALERT => {
-            licensing_error_alert(body)?
-            .Complete
-        }
-        LICENSE_NEW_LICENSE | LICENSE_UPGRADE_LICENSE => .Complete,
-        LICENSE_REQUEST => {
-            let req = st.new_license_request(body, user, machine)?
-            .SendPdu { msg_type: LICENSE_NEW_LICENSE_REQUEST, body: req }
-        }
-        LICENSE_PLATFORM_CHALLENGE => {
-            let resp = st.platform_challenge_response(body, machine)?
-            .SendPdu { msg_type: LICENSE_CHALLENGE_RESPONSE, body: resp }
-        }
-        _ => fail .UnexpectedMessageType { msg_type },
+    if msg_type == LICENSE_REQUEST {
+        let req = st.new_license_request(body, user, machine)?
+        return .SendPdu { msg_type: LICENSE_NEW_LICENSE_REQUEST, body: req }
     }
+    st.handle_pdu_with_random(raw_pdu, user, machine, [0; 32], [0; 48])?
 }
 
 /// Runs the complete MS-RDPELE licensing exchange over `mcs_proto`, bounded to `MAX_LICENSING_PDUS`.

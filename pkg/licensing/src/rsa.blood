@@ -3,7 +3,7 @@ namespace licensing
 /// Minimum allowed RSA modulus size in bits (MS-RDPELE proprietary certs).
 pub const MIN_RSA_BITS: u64 = 512
 
-/// Maximum allowed RSA modulus size in bits (Wave 1 DoS bound).
+/// Maximum allowed RSA modulus size in bits (DoS bound).
 pub const MAX_RSA_BITS: u64 = 16384
 
 
@@ -28,7 +28,7 @@ priv fn bit_len_be(be: [u8]) -> u64 {
     (rem - 1) * 8 + (64 - leading)
 }
 
-/// Validates an RSA public key against Wave 1 MS-RDPELE bounds:
+/// Validates an RSA public key against MS-RDPELE bounds:
 /// non-empty, non-zero, odd modulus of 512..=16384 bits, and odd exponent >= 3.
 pub fn validate_rsa_key(key: RsaPublicKey) fails { Error } {
     if key.modulus_be.is_empty() {

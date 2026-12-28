@@ -25,7 +25,7 @@ test "Go vs Blood SHA-256 bit-exact parity: ZGFX, MPPC, and CredSSP" {
     let mout = md.decompress(b"hello world from mppc", 0)?
     assert rdp_hex_sha256(mout) == "ead6db161853e2ac888d7f8105b7928815561c7a220e9a70400f0d9acae87158"
 
-    let pka = auth.compute_client_pub_key_auth(6, b"server-pub-key-bytes", b"0123456789abcdef0123456789abcdef")
+    let pka = auth.compute_client_pub_key_auth(6, b"server-pub-key-bytes", b"0123456789abcdef0123456789abcdef")?
     assert rdp_hex_sha256(pka) == "a3cee2f2ba1b44f4cd7dfeb7d896fdb3bf2d9376df7e89813ebcb5bb660d80f0"
     let nego: Vec<Vec<u8>> = []
     let n1: Vec<u8> = b"nego1"

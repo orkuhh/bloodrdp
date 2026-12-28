@@ -198,13 +198,6 @@ priv fn parse_bitmap_rect_span(payload: [u8], off: u64, idx: u64) -> BitmapRectS
     }
 }
 
-/// Zero-copy parser for `TS_UPDATE_BITMAP_DATA` returning byte ranges into `payload`.
-pub fn parse_bitmap_update_spans(payload: [u8]) -> Vec<BitmapRectSpan> fails { Error } {
-    let spans: Vec<BitmapRectSpan> = []
-    parse_bitmap_update_spans_into(payload, mut spans)?
-    spans
-}
-
 /// Reuses rectangle storage between updates. On failure no partial ranges remain.
 pub fn parse_bitmap_update_spans_into(payload: [u8], mut spans: Vec<BitmapRectSpan>) fails { Error } {
     spans.clear()
@@ -308,20 +301,6 @@ pub fn parse_pointer_position(payload: [u8]) -> PointerPosition fails { Error } 
     }
 }
 
-/// Zero-copy span descriptor for `TS_COLORPOINTERATTRIBUTE`.
-@derive(Copy, Eq, Show)
-pub struct ColorPointerSpan {
-    pub cache_index: u16 = 0
-    pub hot_spot_x: u16 = 0
-    pub hot_spot_y: u16 = 0
-    pub width: u16 = 0
-    pub height: u16 = 0
-    pub xor_start: u64 = 0
-    pub xor_end: u64 = 0
-    pub and_start: u64 = 0
-    pub and_end: u64 = 0
-}
-
 /// Owned `TS_COLORPOINTERATTRIBUTE` (MS-RDPBCGR 2.2.9.1.2.1.7 / 2.2.9.1.1.4.4).
 @derive(Eq, Show)
 pub struct ColorPointer {
@@ -334,8 +313,8 @@ pub struct ColorPointer {
     pub and_mask: Vec<u8> = []
 }
 
-/// Zero-copy parser for `TS_COLORPOINTERATTRIBUTE`.
-pub fn parse_pointer_color_span(payload: [u8]) -> ColorPointerSpan fails { Error } {
+/// Parses a `TS_COLORPOINTERATTRIBUTE` payload into owned masks.
+pub fn parse_pointer_color(payload: [u8]) -> ColorPointer fails { Error } {
     if payload.len() < 14 {
         fail Error.Malformed { msg: "fastpath: color pointer too short: ${payload.len()} bytes" }
     }
@@ -348,30 +327,14 @@ pub fn parse_pointer_color_span(payload: [u8]) -> ColorPointerSpan fails { Error
         }
     }
     let xor_end = 14 + len_xor
-    ColorPointerSpan {
+    ColorPointer {
         cache_index: std.bytes.load_u16_le(payload, 0),
         hot_spot_x: std.bytes.load_u16_le(payload, 2),
         hot_spot_y: std.bytes.load_u16_le(payload, 4),
         width: std.bytes.load_u16_le(payload, 6),
         height: std.bytes.load_u16_le(payload, 8),
-        xor_start: 14,
-        xor_end,
-        and_start: xor_end,
-        and_end: xor_end + len_and,
-    }
-}
-
-/// Parses a `TS_COLORPOINTERATTRIBUTE` payload into owned masks.
-pub fn parse_pointer_color(payload: [u8]) -> ColorPointer fails { Error } {
-    let s = parse_pointer_color_span(payload)?
-    ColorPointer {
-        cache_index: s.cache_index,
-        hot_spot_x: s.hot_spot_x,
-        hot_spot_y: s.hot_spot_y,
-        width: s.width,
-        height: s.height,
-        xor_mask: slice_to_vec(payload, s.xor_start, s.xor_end),
-        and_mask: slice_to_vec(payload, s.and_start, s.and_end),
+        xor_mask: slice_to_vec(payload, 14, xor_end),
+        and_mask: slice_to_vec(payload, xor_end, xor_end + len_and),
     }
 }
 
@@ -394,21 +357,6 @@ pub fn parse_pointer_new(payload: [u8]) -> NewPointer fails { Error } {
     }
 }
 
-/// Zero-copy span descriptor for `TS_FP_LARGEPOINTERATTRIBUTE`.
-@derive(Copy, Eq, Show)
-pub struct LargePointerSpan {
-    pub xor_bpp: u16 = 0
-    pub cache_index: u16 = 0
-    pub hot_spot_x: u16 = 0
-    pub hot_spot_y: u16 = 0
-    pub width: u16 = 0
-    pub height: u16 = 0
-    pub xor_start: u64 = 0
-    pub xor_end: u64 = 0
-    pub and_start: u64 = 0
-    pub and_end: u64 = 0
-}
-
 /// Owned `TS_FP_LARGEPOINTERATTRIBUTE` (MS-RDPBCGR 2.2.9.1.2.1.10).
 @derive(Eq, Show)
 pub struct LargePointer {
@@ -422,8 +370,8 @@ pub struct LargePointer {
     pub and_mask: Vec<u8> = []
 }
 
-/// Zero-copy parser for `TS_FP_LARGEPOINTERATTRIBUTE` with overflow-safe bounds checks.
-pub fn parse_pointer_large_span(payload: [u8]) -> LargePointerSpan fails { Error } {
+/// Parses a `TS_FP_LARGEPOINTERATTRIBUTE` payload into owned masks.
+pub fn parse_pointer_large(payload: [u8]) -> LargePointer fails { Error } {
     if payload.len() < 20 {
         fail Error.Malformed { msg: "fastpath: large pointer too short: ${payload.len()} bytes" }
     }
@@ -436,32 +384,15 @@ pub fn parse_pointer_large_span(payload: [u8]) -> LargePointerSpan fails { Error
         }
     }
     let xor_end = 20 + len_xor
-    LargePointerSpan {
+    LargePointer {
         xor_bpp: std.bytes.load_u16_le(payload, 0),
         cache_index: std.bytes.load_u16_le(payload, 2),
         hot_spot_x: std.bytes.load_u16_le(payload, 4),
         hot_spot_y: std.bytes.load_u16_le(payload, 6),
         width: std.bytes.load_u16_le(payload, 8),
         height: std.bytes.load_u16_le(payload, 10),
-        xor_start: 20,
-        xor_end,
-        and_start: xor_end,
-        and_end: xor_end + len_and,
-    }
-}
-
-/// Parses a `TS_FP_LARGEPOINTERATTRIBUTE` payload into owned masks.
-pub fn parse_pointer_large(payload: [u8]) -> LargePointer fails { Error } {
-    let s = parse_pointer_large_span(payload)?
-    LargePointer {
-        xor_bpp: s.xor_bpp,
-        cache_index: s.cache_index,
-        hot_spot_x: s.hot_spot_x,
-        hot_spot_y: s.hot_spot_y,
-        width: s.width,
-        height: s.height,
-        xor_mask: slice_to_vec(payload, s.xor_start, s.xor_end),
-        and_mask: slice_to_vec(payload, s.and_start, s.and_end),
+        xor_mask: slice_to_vec(payload, 20, xor_end),
+        and_mask: slice_to_vec(payload, xor_end, xor_end + len_and),
     }
 }
 
@@ -495,6 +426,11 @@ pub fn parse_updates(stream: [u8]) -> Vec<ParsedUpdate> fails { Error } {
     let off: u64 = 0
     while off < stream.len() {
         let (hdr, p_start, p_end, next_off) = next_update_range(stream[off..])?
+        if hdr.compression != 0 || hdr.fragmentation != FRAGMENT_SINGLE {
+            fail Error.Malformed {
+                msg: "fastpath: parse_updates requires uncompressed single-fragment updates",
+            }
+        }
         let payload = stream[(off + p_start)..(off + p_end)]
         let item = match hdr.code {
             .Bitmap => ParsedUpdate.Bitmap(BitmapUpdateData { rects: parse_bitmap_update(payload)? }),

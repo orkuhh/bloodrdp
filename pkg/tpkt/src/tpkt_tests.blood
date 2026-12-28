@@ -106,7 +106,6 @@ test "arbitrary fragmentation reassembles exact payloads" {
             }
         }
     }
-    assert true
 }
 
 @budget(max_heap_allocs: 0)

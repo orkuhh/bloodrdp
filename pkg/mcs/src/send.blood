@@ -25,21 +25,6 @@ pub fn encode_send_data_header_into(
     }
 }
 
-/// Encodes an MCS Send Data Request header followed by `payload` into a new `Vec<u8>`.
-pub fn encode_send_data_request(
-    user_id: u16,
-    channel_id: u16,
-    payload: [u8],
-) -> Vec<u8> fails { Error } {
-    let hdr_len: u64 = if payload.len() > 0x7F { 8 } else { 7 }
-    let out = std.bytes.Bytes.with_capacity(hdr_len + payload.len())
-    encode_send_data_header_into(user_id, channel_id, payload.len(), mut out)?
-    if payload.len() > 0 {
-        out.push_bytes(payload)
-    }
-    std.bytes.Bytes.into_vec(move out)
-}
-
 /// Decodes an MCS Send Data Indication header from `pkt`, returning
 /// `(channel_id, payload_offset, payload_len)`. Detects `DisconnectProviderUltimatum`.
 pub fn decode_send_data_indication(pkt: [u8]) -> (u16, u64, u64) fails { Error } {

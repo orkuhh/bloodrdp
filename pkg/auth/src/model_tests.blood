@@ -20,7 +20,6 @@ priv enum NtlmSecAct {
 @derive(Copy)
 priv struct NtlmSecModel {
     priv max_seq: u8
-    priv bug_skip_poison_on_seq: bool = false
 }
 
 impl verify.Named<NtlmSecAct> for NtlmSecModel {
@@ -65,8 +64,7 @@ impl verify.Model<NtlmSecModelState, NtlmSecAct> for NtlmSecModel {
                 .Some(NtlmSecModelState { poisoned: true, recv_seq: s.recv_seq, last_accepted: false })
             }
             .RecvReplaySeq => {
-                let next_poison = if m.bug_skip_poison_on_seq { s.poisoned } else { true }
-                .Some(NtlmSecModelState { poisoned: next_poison, recv_seq: s.recv_seq, last_accepted: false })
+                .Some(NtlmSecModelState { poisoned: true, recv_seq: s.recv_seq, last_accepted: false })
             }
             .RecvTruncated => {
                 .Some(NtlmSecModelState { poisoned: true, recv_seq: s.recv_seq, last_accepted: false })
@@ -111,11 +109,17 @@ priv fn make_ntlm_sec_pair() -> (NtlmSecurity, NtlmSecurity) {
     // Construct sender (client->server keys) and receiver (swapped keys so sender.gss_encrypt -> receiver.unseal).
     let sender = match (try NtlmSecurity.new(ck, sk, cs, ss)) {
         .Ok(v) => v
-        .Err(_) => zeroed_ntlm_sec()
+        .Err(_) => {
+            assert false
+            zeroed_ntlm_sec()
+        }
     }
     let receiver = match (try NtlmSecurity.new(sk, ck, ss, cs)) {
         .Ok(v) => v
-        .Err(_) => zeroed_ntlm_sec()
+        .Err(_) => {
+            assert false
+            zeroed_ntlm_sec()
+        }
     }
     (sender, receiver)
 }

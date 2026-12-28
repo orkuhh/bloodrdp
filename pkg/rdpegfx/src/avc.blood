@@ -83,14 +83,6 @@ pub struct Avc444BitmapStream {
     pub chroma: Option<Avc420BitmapStream>
 }
 
-/// Parsed `RDPGFX_AVC444v2_BITMAP_STREAM` (same wire framing as AVC444; MS-RDPEGFX 2.2.4.5).
-@derive(Eq, Show)
-pub struct Avc444v2 {
-    pub lc: u8
-    pub luma: Option<Avc420BitmapStream>
-    pub chroma: Option<Avc420BitmapStream>
-}
-
 /// Demuxes the luma and chroma byte spans of an `RDPGFX_AVC444_BITMAP_STREAM` without copying.
 pub fn demux_avc444_spans(data: [u8]) -> Avc444Spans fails { GfxError } {
     if data.len() < 4 {
@@ -109,7 +101,7 @@ pub fn demux_avc444_spans(data: [u8]) -> Avc444Spans fails { GfxError } {
             luma: .Some(StreamSpan { start: 4, end: 4 + cb }),
             chroma: .Some(StreamSpan { start: 4 + cb, end: data.len() }),
         }
-    } else if lc == 1 {
+    } else if lc == 1 || lc == 2 {
         let end = if cb != 0 {
             if cb > rest_len {
                 fail .LengthExceedsPayload { length: cb, remaining: rest_len }
@@ -118,24 +110,11 @@ pub fn demux_avc444_spans(data: [u8]) -> Avc444Spans fails { GfxError } {
         } else {
             data.len()
         }
-        Avc444Spans {
-            lc,
-            luma: .Some(StreamSpan { start: 4, end }),
-            chroma: .None,
-        }
-    } else if lc == 2 {
-        let end = if cb != 0 {
-            if cb > rest_len {
-                fail .LengthExceedsPayload { length: cb, remaining: rest_len }
-            }
-            4 + cb
+        let span: Option<StreamSpan> = .Some(StreamSpan { start: 4, end })
+        if lc == 1 {
+            Avc444Spans { lc, luma: span, chroma: .None }
         } else {
-            data.len()
-        }
-        Avc444Spans {
-            lc,
-            luma: .None,
-            chroma: .Some(StreamSpan { start: 4, end }),
+            Avc444Spans { lc, luma: .None, chroma: span }
         }
     } else {
         fail .InvalidAvc444Lc { lc }
@@ -156,12 +135,6 @@ pub fn parse_avc444_bitmap_stream(data: [u8]) -> Avc444BitmapStream fails { GfxE
         .None
     }
     Avc444BitmapStream { lc: spans.lc, luma, chroma }
-}
-
-/// Parses an `RDPGFX_AVC444v2_BITMAP_STREAM` (MS-RDPEGFX 2.2.4.5).
-pub fn parse_avc444v2(data: [u8]) -> Avc444v2 fails { GfxError } {
-    let s = parse_avc444_bitmap_stream(data)?
-    Avc444v2 { lc: s.lc, luma: s.luma, chroma: s.chroma }
 }
 
 /// Byte span of a single Annex-B H.264 NAL unit payload (excluding its 3- or 4-byte start code).

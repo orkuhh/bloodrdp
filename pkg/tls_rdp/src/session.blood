@@ -15,20 +15,12 @@ pub struct TlsSession {
     priv peer_closed: bool
 }
 
-pub fn TlsSession.info(s: TlsSession) -> view ConnectionInfo {
-    s.info
-}
-
 pub fn TlsSession.version(s: TlsSession) -> Version {
     s.info.version
 }
 
 pub fn TlsSession.cipher_suite(s: TlsSession) -> u16 {
     s.info.cipher_suite
-}
-
-pub fn TlsSession.cipher_name(s: TlsSession) -> str {
-    s.info.cipher_name.clone()
 }
 
 pub fn TlsSession.server_name(s: TlsSession) -> str {
@@ -145,6 +137,27 @@ priv fn recv_chunk(mut rx: std.bytes.Bytes) -> u64 needs { wire.Transport } fail
     }
 }
 
+priv fn verify_with_roots(
+    roots: tls.TrustStore,
+    chain: Tls12CertChain,
+    resolved_name: str,
+) needs { std.sys.Clock } fails { Error } {
+    if resolved_name.is_empty() {
+        fail Error.ConfigInvalid { msg: "server_name or dial_host required for TLS verification" }
+    }
+    let name = try {
+        tls.ServerName.parse(resolved_name)?
+    } catch {
+        tls.BadServerName { .. } => fail Error.ConfigInvalid { msg: "invalid server name '$resolved_name'" }
+    }
+    let now = std.sys.Clock.wall()
+    try {
+        let _ = tls.verify_server_chain(roots, chain.raw_buf.view_of(), chain.spans, name, now)?
+    } catch {
+        tls.CertRejected { fault, depth } => fail Error.CertVerifyFailed { msg: "${std.text.show(fault)} at depth $depth" }
+    }
+}
+
 priv fn verify_tls12_chain(
     chain: Tls12CertChain,
     move verify_mode: VerifyMode,
@@ -153,40 +166,17 @@ priv fn verify_tls12_chain(
     match move verify_mode {
         VerifyMode.SystemCa => {
             if resolved_name.is_empty() {
-                fail Error.ConfigInvalid { msg: "server_name or dial_host required for SystemCa verification" }
-            }
-            let name = try {
-                tls.ServerName.parse(resolved_name)?
-            } catch {
-                tls.BadServerName { .. } => fail Error.ConfigInvalid { msg: "invalid server name '$resolved_name'" }
+                fail Error.ConfigInvalid { msg: "server_name or dial_host required for TLS verification" }
             }
             let roots = try {
                 tls.TrustStore.system()?
             } catch {
                 err => fail Error.CertVerifyFailed { msg: "failed to load system trust store: ${std.text.show(err)}" }
             }
-            let now = std.sys.Clock.wall()
-            try {
-                let _ = tls.verify_server_chain(roots, chain.raw_buf.view_of(), chain.spans, name, now)?
-            } catch {
-                tls.CertRejected { fault, depth } => fail Error.CertVerifyFailed { msg: "${std.text.show(fault)} at depth $depth" }
-            }
+            verify_with_roots(roots, chain, resolved_name)?
         }
         VerifyMode.CustomRoots(roots) => {
-            if resolved_name.is_empty() {
-                fail Error.ConfigInvalid { msg: "server_name or dial_host required for CustomRoots verification" }
-            }
-            let name = try {
-                tls.ServerName.parse(resolved_name)?
-            } catch {
-                tls.BadServerName { .. } => fail Error.ConfigInvalid { msg: "invalid server name '$resolved_name'" }
-            }
-            let now = std.sys.Clock.wall()
-            try {
-                let _ = tls.verify_server_chain(roots, chain.raw_buf.view_of(), chain.spans, name, now)?
-            } catch {
-                tls.CertRejected { fault, depth } => fail Error.CertVerifyFailed { msg: "${std.text.show(fault)} at depth $depth" }
-            }
+            verify_with_roots(roots, chain, resolved_name)?
         }
         VerifyMode.CustomVerifier => {
             let chain_vecs = chain.into_chain_vecs()
@@ -212,12 +202,12 @@ priv fn connect_tls12(
 ) -> TlsSession needs { wire.Transport, wire.CertVerifier, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } fails { Error } {
     let client_random = draw_random_array32()?
     let x25519_priv = draw_random_array32()?
+    defer std.mem.volatile_zero(mut x25519_priv)
     let p256_priv = draw_p256_scalar()?
+    defer std.mem.volatile_zero(mut p256_priv)
     let p384_priv = draw_p384_scalar()?
+    defer std.mem.volatile_zero(mut p384_priv)
     let client = Tls12Client.new(resolved_name, client_random, x25519_priv, p256_priv, p384_priv)?
-    std.mem.volatile_zero(mut x25519_priv)
-    std.mem.volatile_zero(mut p256_priv)
-    std.mem.volatile_zero(mut p384_priv)
     defer client.wipe()
 
     let rx_cipher = std.bytes.Bytes.with_capacity(TLS_CIPHERTEXT_READ_BUF_SIZE)

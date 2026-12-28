@@ -194,9 +194,6 @@ priv fn bit_reader_read_fast(mut r: BitReader, n: u64) -> u32 {
 }
 
 priv fn bit_reader_read_checked(mut r: BitReader, data: [u8], n: u64) -> u32 fails { Error } {
-    if n == 0 {
-        return 0
-    }
     if n > r.rem {
         fail .Corrupt
     }

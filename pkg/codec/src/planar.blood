@@ -134,7 +134,6 @@ priv fn ycocg_planes_to_rgba_alpha(
     shift: u8,
     cs: bool,
     v_flip: bool,
-    swap_rb: bool,
 ) {
     let n16 = width >> 4
     let vec_end = n16 << 4
@@ -158,15 +157,15 @@ priv fn ycocg_planes_to_rgba_alpha(
             let out1_off = dst_y1 * dst_stride
             let x: u64 = 0
             if n16 > 0 {
-                y_co_cg_420_row2_alpha_simd_at(y_row0, y_row1, co_row, cg_row, a_row0, a_row1, mut dst, out0_off, out1_off, n16, shift, swap_rb)
+                y_co_cg_420_row2_alpha_simd_at(y_row0, y_row1, co_row, cg_row, a_row0, a_row1, mut dst, out0_off, out1_off, n16, shift, false)
                 x = vec_end
             }
             while x < width {
                 let cx = x >> 1
                 let cov = co_row[cx]
                 let cgv = cg_row[cx]
-                let p0 = (ycocg_pixel_scalar(y_row0[x], cov, cgv, shift, swap_rb) & 0x00FFFFFF) | (a_row0[x].to_u32() << 24)
-                let p1 = (ycocg_pixel_scalar(y_row1[x], cov, cgv, shift, swap_rb) & 0x00FFFFFF) | (a_row1[x].to_u32() << 24)
+                let p0 = (ycocg_pixel_scalar(y_row0[x], cov, cgv, shift, false) & 0x00FFFFFF) | (a_row0[x].to_u32() << 24)
+                let p1 = (ycocg_pixel_scalar(y_row1[x], cov, cgv, shift, false) & 0x00FFFFFF) | (a_row1[x].to_u32() << 24)
                 write_u32_le_slice(mut dst, out0_off + x * 4, p0)
                 write_u32_le_slice(mut dst, out1_off + x * 4, p1)
                 x += 1
@@ -185,12 +184,12 @@ priv fn ycocg_planes_to_rgba_alpha(
             let out_off = dst_y * dst_stride
             let x: u64 = 0
             if n16 > 0 {
-                y_co_cg_420_row_alpha_simd(y_row, co_row, cg_row, a_row, mut dst[out_off..out_off + width * 4], n16, shift, swap_rb)
+                y_co_cg_420_row_alpha_simd(y_row, co_row, cg_row, a_row, mut dst[out_off..out_off + width * 4], n16, shift, false)
                 x = vec_end
             }
             while x < width {
                 let cx = x >> 1
-                let rgb = ycocg_pixel_scalar(y_row[x], co_row[cx], cg_row[cx], shift, swap_rb) & 0x00FFFFFF
+                let rgb = ycocg_pixel_scalar(y_row[x], co_row[cx], cg_row[cx], shift, false) & 0x00FFFFFF
                 write_u32_le_slice(mut dst, out_off + x * 4, rgb | (a_row[x].to_u32() << 24))
                 x += 1
             }
@@ -210,11 +209,11 @@ priv fn ycocg_planes_to_rgba_alpha(
         let out_off = dst_y * dst_stride
         let x: u64 = 0
         if n16 > 0 {
-            y_co_cg_444_row_alpha_simd(y_row, co_row, cg_row, a_row, mut dst[out_off..out_off + width * 4], n16, shift, swap_rb)
+            y_co_cg_444_row_alpha_simd(y_row, co_row, cg_row, a_row, mut dst[out_off..out_off + width * 4], n16, shift, false)
             x = vec_end
         }
         while x < width {
-            let rgb = ycocg_pixel_scalar(y_row[x], co_row[x], cg_row[x], shift, swap_rb) & 0x00FFFFFF
+            let rgb = ycocg_pixel_scalar(y_row[x], co_row[x], cg_row[x], shift, false) & 0x00FFFFFF
             write_u32_le_slice(mut dst, out_off + x * 4, rgb | (a_row[x].to_u32() << 24))
             x += 1
         }
@@ -361,7 +360,7 @@ priv fn planar_render_planes(
 
     let shift = cll - 1
     if has_alpha {
-        ycocg_planes_to_rgba_alpha(p0, p1, p2, p_a, width, cw, width, height, mut dst, dst_stride, shift, cs, v_flip, false)
+        ycocg_planes_to_rgba_alpha(p0, p1, p2, p_a, width, cw, width, height, mut dst, dst_stride, shift, cs, v_flip)
         return
     }
 
@@ -469,13 +468,4 @@ pub fn decode_planar(src: [u8], width: u64, height: u64) -> Vec<u8> fails { Erro
     let dst_mut = out.slice_mut(0, rgba_len)
     decode_planar_into(mut dst_mut, width * 4, src, width, height, false)?
     out
-}
-
-/// Decodes a bottom-up RDP 6.0 planar bitmap update into top-down RGBA32, or `.None` on error.
-pub fn decompress_planar(src: [u8], width: u64, height: u64) -> Option<Vec<u8>> {
-    let rgba_len = (try validate_dimensions(width, height)).ok()?
-    let out = std.Vec.zeroed_u8(rgba_len)
-    let dst_mut = out.slice_mut(0, rgba_len)
-    let res = try decode_planar_into(mut dst_mut, width * 4, src, width, height, true)
-    if res.is_ok() { .Some(out) } else { .None }
 }

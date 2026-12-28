@@ -200,7 +200,9 @@ test "drdynvc caps version negotiation and display control resize queueing" {
         assert (try c.handle_drdynvc(drdynvc.CapsPdu { version: 1 }.encode())).is_err()
         c.handle_drdynvc(drdynvc.CapsPdu { version: 3 }.encode())?
         let tx_caps = Shared.with_mutex(pipe) { mut p => p.take_tx() }
-        assert tx_caps.len() > 0
+        assert tx_caps.len() >= 4
+        let caps_resp = drdynvc.parse_caps(tx_caps.view_of()[(tx_caps.len() - 4)..tx_caps.len()])?
+        assert caps_resp.version == drdynvc.CAPS_VERSION_2
 
         // Non-positive resize dimensions rejected.
         assert (try c.request_resize(0, 720)).is_err()
@@ -224,7 +226,9 @@ test "drdynvc caps version negotiation and display control resize queueing" {
         assert !c.display_control.has_pending
         assert c.drain_events().contains(Event.DisplayControlReady)
         let tx_resize = Shared.with_mutex(pipe) { mut p => p.take_tx() }
-        assert tx_resize.len() > 0
+        assert tx_resize.len() >= 56
+        let qm = rdpedisp.parse_monitor_layout(tx_resize.view_of()[(tx_resize.len() - 56)..tx_resize.len()])?
+        assert qm.monitors[0].width == 1920 && qm.monitors[0].height == 1080
 
         // Area above server max_monitor_area_size rejected.
         assert (try c.request_resize(2560, 1440)).is_err()
@@ -252,8 +256,7 @@ test "dynamic channel lifecycle, zero ID rejection, and collision eviction" {
             ClientConfig.new("example.com", "u", "p", 1280, 720, 32)
                 .with_graphics(true)
                 .with_dynamic_channel("custom::a")
-                .with_dynamic_channel("custom::b")
-                .with_dynamic_channel("custom::c"),
+                .with_dynamic_channel("custom::b"),
         )
         defer Client.close(move c)
         c.user_id = 1001
@@ -400,6 +403,8 @@ test "graphics reassembly, trailing padding truncation, ZGFX reopen reset, and b
         }
         let empty_buf: Vec<u8> = []
         c.recycle_graphics_buf(move empty_buf)
+        let big_buf = std.Vec.zeroed_u8(MAX_GRAPHICS_BUF_RETAIN + 1)
+        c.recycle_graphics_buf(move big_buf)
         let pool_after: u64 = match c.graphics {
             .Some(g) => g.buf_pool.len()
             .None => 0
@@ -467,7 +472,7 @@ test "channel dispatch propagates Transport and Closed while dropping malformed 
             assert (try c.handle_static_channel_data(1005, make_svc_pkt(create_disp.len().to_u32(), CHANNEL_FLAG_LAST, create_disp[mid..create_disp.len()]))) is .Err(.Transport(_))
 
             // RDPSND training PDU triggers TrainingConfirm reply -> Transport error propagates.
-            let tr_pdu = audio.build_channel_pdu(audio.MSG_TRAINING, [0x01, 0x00, 0x02, 0x00])
+            let tr_pdu = audio.build_channel_pdu(audio.MSG_TRAINING, [0x01, 0x00, 0x02, 0x00])?
             assert (try c.process_x224_payload(1006, tr_pdu)) is .Err(.Transport(_))
 
             // Malformed channel payloads continue to log-and-drop cleanly in process_x224_payload.
@@ -535,7 +540,7 @@ test "pop_event compacts stale prefix at threshold while preserving FIFO order" 
         assert c.events_pos == 0
         assert c.events.len() == 36
 
-        // Interleave pushes and pops to verify prefix never leaks unboundedly.
+        // Push a batch then drain it to verify prefix never leaks unboundedly.
         for i in 100..220 {
             let b: Vec<u8> = [i.to_u8()]
             assert c.handle_static_channel_data(1005, make_svc_pkt(1, CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST, b))?

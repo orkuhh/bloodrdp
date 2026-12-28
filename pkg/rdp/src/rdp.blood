@@ -1,3 +1,0 @@
-namespace rdp
-
-pub const READY: bool = true

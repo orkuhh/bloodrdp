@@ -5,9 +5,8 @@ priv const MAX_GFX_POOL_LEN: u64 = 8
 
 /// Registers a static virtual channel before connecting.
 pub fn Client.add_channel(mut c: Client, name: str) {
-    add_unique_channel(mut c.channels, name)
+    push_unique_str(mut c.channels, name)
     c.static_channels.insert(name.clone(), StaticChannelState {
-        name: name.clone(),
         buf: std.bytes.Bytes.new(),
     })
 }
@@ -36,14 +35,11 @@ pub fn Client.enable_graphics(mut c: Client) {
     let slot = std.mem.replace(mut c.graphics, .None)
     match move slot {
         .Some(g) => {
-            g.enabled = true
             c.graphics = .Some(g)
         }
         .None => {
             c.graphics = .Some(GraphicsState {
-                enabled: true,
                 zgfx: codec_zgfx.Decompressor.new(),
-                out_buf: std.bytes.Bytes.new(),
                 buf_pool: [],
             })
         }
@@ -248,26 +244,14 @@ priv fn Client.process_static_channel_chunk(
         if st.buf.len() < st.total {
             let got = st.buf.len()
             let want = st.total
-            if st.buf.cap() > MAX_CHANNEL_BUF_RETAIN {
-                st.buf = std.bytes.Bytes.new()
-            } else {
-                st.buf.clear()
-            }
-            st.total = 0
-            st.active = false
+            reset_static_channel(mut st)
             c.static_channels.insert(ch_name.clone(), st)
             fail Error.ChannelError {
                 msg: "channel $ch_name: truncated reassembled PDU (got $got, want $want)",
             }
         }
         let completed = copy_slice_vec(st.buf.view_range(0, st.total))
-        if st.buf.cap() > MAX_CHANNEL_BUF_RETAIN {
-            st.buf = std.bytes.Bytes.new()
-        } else {
-            st.buf.clear()
-        }
-        st.total = 0
-        st.active = false
+        reset_static_channel(mut st)
         c.static_channels.insert(ch_name.clone(), st)
         if ch_name == drdynvc.CHANNEL_NAME {
             let drd_res = try c.handle_drdynvc(completed)
@@ -285,6 +269,16 @@ priv fn Client.process_static_channel_chunk(
 
     c.static_channels.insert(ch_name, st)
     true
+}
+
+priv fn reset_static_channel(mut st: StaticChannelState) {
+    if st.buf.cap() > MAX_CHANNEL_BUF_RETAIN {
+        st.buf = std.bytes.Bytes.new()
+    } else {
+        st.buf.clear()
+    }
+    st.total = 0
+    st.active = false
 }
 
 // DRDYNVC dynamic virtual channels (MS-RDPEDYC), MS-RDPEDISP, and MS-RDPEGFX.
@@ -335,11 +329,7 @@ priv fn Client.handle_drdynvc_caps(mut c: Client, data: [u8])
             msg: "unsupported DRDYNVC version ${caps.version} (need >= 2)",
         }
     }
-    let ver = if caps.version > drdynvc.CAPS_VERSION_2 {
-        drdynvc.CAPS_VERSION_2
-    } else {
-        caps.version
-    }
+    let ver = drdynvc.CAPS_VERSION_2
     let resp = drdynvc.CapsPdu { version: ver }.encode()
     c.send_drdynvc(resp)?
 }
@@ -355,7 +345,11 @@ priv fn Client.evict_dynamic_channel_id(mut c: Client, channel_id: u32) {
         c.display_control.gfx_channel_id = 0
         c.display_control.gfx_active = false
         c.display_control.gfx_total = 0
-        c.display_control.gfx_reasm.clear()
+        if c.display_control.gfx_reasm.cap() > MAX_GRAPHICS_BUF_RETAIN {
+            c.display_control.gfx_reasm = std.bytes.Bytes.new()
+        } else {
+            c.display_control.gfx_reasm.clear()
+        }
         push_event(mut c, .GraphicsClosed)
     }
     if c.display_control.custom_by_id.remove(channel_id) is .Some(prev_name) {
@@ -364,7 +358,7 @@ priv fn Client.evict_dynamic_channel_id(mut c: Client, channel_id: u32) {
         }
         push_event(mut c, .DynamicChannelClosed { name: prev_name, channel_id })
     }
-    let _ = c.display_control.partial.remove(channel_id)
+    c.display_control.reassembler.evict(channel_id)
 }
 
 priv fn Client.handle_drdynvc_create(mut c: Client, cb_ch_id: u8, data: [u8])
@@ -426,7 +420,7 @@ priv fn Client.handle_drdynvc_create(mut c: Client, cb_ch_id: u8, data: [u8])
         if c.display_control.custom_by_name.remove(name) is .Some(old_id) {
             if old_id != ch_id {
                 let _ = c.display_control.custom_by_id.remove(old_id)
-                let _ = c.display_control.partial.remove(old_id)
+                c.display_control.reassembler.evict(old_id)
                 push_event(mut c, .DynamicChannelClosed { name: name.clone(), channel_id: old_id })
             }
         }
@@ -463,7 +457,16 @@ priv fn Client.handle_drdynvc_data(
         return
     }
 
-    let .Some(msg) = c.reassemble_partial(ch_id, remaining, first, len_sel)? else {
+    let .Some(msg) = match (try {
+        if first {
+            c.display_control.reassembler.push_first(ch_id, len_sel, remaining)?
+        } else {
+            c.display_control.reassembler.push_data(ch_id, remaining)?
+        }
+    }) {
+        .Ok(v) => v
+        .Err(err) => fail Error.Drdynvc(err)
+    } else {
         return
     }
 
@@ -572,99 +575,15 @@ priv fn Client.handle_gfx_drdynvc_data(
     c.handle_graphics_data(remaining)?
 }
 
-priv fn Client.reassemble_partial(
-    mut c: Client,
-    ch_id: u32,
-    remaining: [u8],
-    first: bool,
-    len_sel: u8,
-) -> Option<Vec<u8>> fails { Error } {
-    if first {
-        let (total, payload) = match (try drdynvc.read_length(remaining, len_sel)) {
-            .Ok(v) => v
-            .Err(err) => fail Error.Drdynvc(err)
-        }
-        if total > payload.len() {
-            if total > MAX_DYNAMIC_MESSAGE {
-                let _ = c.display_control.partial.remove(ch_id)
-                fail Error.Drdynvc(drdynvc.Error.MessageTooLarge {
-                    size: total,
-                    limit: MAX_DYNAMIC_MESSAGE,
-                })
-            }
-            if !c.display_control.partial.contains(ch_id)
-                && c.display_control.partial.len() >= drdynvc.MAX_PARTIAL_MESSAGES {
-                fail Error.Drdynvc(drdynvc.Error.TooManyPartialMessages {
-                    count: c.display_control.partial.len(),
-                    limit: drdynvc.MAX_PARTIAL_MESSAGES,
-                })
-            }
-            let init_cap = if total < 65536 { total } else { 65536 }
-            let cap = if init_cap < payload.len() { payload.len() } else { init_cap }
-            let buf = std.bytes.Bytes.with_capacity(cap)
-            if payload.len() > 0 {
-                buf.push_bytes(payload)
-            }
-            c.display_control.partial.insert(ch_id, PartialDynamicMessage { buf, total })
-            return .None
-        }
-        let _ = c.display_control.partial.remove(ch_id)
-        return .Some(copy_slice_vec(payload[0..total]))
-    }
-
-    if !c.display_control.partial.contains(ch_id) {
-        return .Some(copy_slice_vec(remaining))
-    }
-    let .Some(p) = c.display_control.partial.remove(ch_id) else {
-        return .Some(copy_slice_vec(remaining))
-    }
-    if remaining.len() > MAX_DYNAMIC_MESSAGE - p.buf.len() {
-        fail Error.Drdynvc(drdynvc.Error.MessageTooLarge {
-            size: MAX_DYNAMIC_MESSAGE + 1,
-            limit: MAX_DYNAMIC_MESSAGE,
-        })
-    }
-    if remaining.len() > 0 {
-        p.buf.push_bytes(remaining)
-    }
-    if p.buf.len() < p.total {
-        c.display_control.partial.insert(ch_id, p)
-        return .None
-    }
-    p.buf.truncate(p.total)
-    .Some(std.bytes.Bytes.into_vec(move p.buf))
-}
-
 priv fn Client.handle_drdynvc_close(mut c: Client, cb_ch_id: u8, data: [u8]) fails { Error } {
     let (ch_id, _) = match (try drdynvc.read_channel_id(data, cb_ch_id)) {
         .Ok(v) => v
         .Err(err) => fail Error.Drdynvc(err)
     }
-    let emit_gfx_closed = false
-    if ch_id == c.display_control.disp_channel_id {
-        c.display_control.ready = false
-        c.display_control.disp_channel_id = 0
-        c.display_control.caps = .None
-        c.display_control.has_pending = false
+    if ch_id == 0 {
+        return
     }
-    if ch_id == c.display_control.gfx_channel_id {
-        c.display_control.gfx_channel_id = 0
-        c.display_control.gfx_active = false
-        c.display_control.gfx_total = 0
-        c.display_control.gfx_reasm = std.bytes.Bytes.new()
-        emit_gfx_closed = true
-    }
-    let custom_name = c.display_control.custom_by_id.remove(ch_id)
-    if custom_name is .Some(cname) {
-        if c.display_control.custom_by_name.get_cloned(cname) is .Some(bound) && bound == ch_id {
-            let _ = c.display_control.custom_by_name.remove(cname)
-        }
-        push_event(mut c, .DynamicChannelClosed { name: cname, channel_id: ch_id })
-    }
-    let _ = c.display_control.partial.remove(ch_id)
-    if emit_gfx_closed {
-        push_event(mut c, .GraphicsClosed)
-    }
+    c.evict_dynamic_channel_id(ch_id)
 }
 
 /// Requests a dynamic desktop resize over MS-RDPEDISP (queues if caps not yet received).
@@ -695,11 +614,9 @@ pub fn Client.request_resize(mut c: Client, width: u64, height: u64)
         }
     }
     let layout = rdpedisp.MonitorLayoutPdu.single(w, h)
-    if layout.monitors.len() > 0 {
-        let (ds, dv) = resolve_scale(c.config.desktop_scale, c.config.device_scale)
-        layout.monitors[0].desktop_scale_factor = ds
-        layout.monitors[0].device_scale_factor = dv
-    }
+    let (ds, dv) = resolve_scale(c.config.desktop_scale, c.config.device_scale)
+    layout.monitors[0].desktop_scale_factor = ds
+    layout.monitors[0].device_scale_factor = dv
     let data_pdu = drdynvc.DataPdu {
         channel_id: c.display_control.disp_channel_id,
         data: layout.encode(),
@@ -751,9 +668,6 @@ priv fn Client.send_drdynvc(mut c: Client, data: [u8])
 priv fn Client.send_dynamic_raw(mut c: Client, dyn_ch_id: u32, data: [u8])
     needs { wire.Transport }
     fails { Error } {
-    if dyn_ch_id == 0 {
-        fail Error.ChannelError { msg: "the channel isn't open" }
-    }
     let drd_ch = c.display_control.drdynvc_channel_id
     if drd_ch == 0 {
         fail Error.DisplayControl { msg: "DRDYNVC channel not initialized" }
@@ -807,7 +721,6 @@ pub fn Client.reset_graphics(mut c: Client) {
     let slot = std.mem.replace(mut c.graphics, .None)
     if move slot is .Some(g) {
         g.zgfx.reset()
-        g.out_buf.clear()
         c.graphics = .Some(g)
     }
 }

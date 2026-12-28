@@ -17,31 +17,34 @@ priv fn make_nsc_stream(color_loss: u8, subsampling: u8, p0: [u8], p1: [u8], p2:
     std.bytes.Bytes.into_vec(move out)
 }
 
+priv fn check_nsc_rle(src: [u8], expected_size: u64, want: Option<[u8]>) needs { std.test.Asserts } {
+    if want is .Some(w) {
+        let out = std.Vec.zeroed_u8(expected_size)
+        let ok = if src.len() >= expected_size {
+            let _ = std.slice.copy_bytes(mut out.slice_mut(0, expected_size), src[0..expected_size])
+            true
+        } else {
+            expected_size >= 4 && nscodec_rle_into(mut out.slice_mut(0, expected_size), src)
+        }
+        assert ok && out.view_of().eq(w)
+    } else {
+        let out = std.Vec.zeroed_u8(expected_size)
+        assert !nscodec_rle_into(mut out.slice_mut(0, expected_size), src)
+    }
+}
+
 test "NSCodec RLE decompress covers raw, runs, literals, long runs, and truncation" {
-    // Raw
-    let raw = nscodec_rle_decompress([1u8, 2, 3, 4, 5], 5)
-    assert raw is .Some(v) && v.view_of().eq([1u8, 2, 3, 4, 5])
-
-    // Run of 5 sevens + 4 raw trailing bytes
-    let run = nscodec_rle_decompress([7u8, 7, 3, 9, 8, 7, 6], 9)
-    assert run is .Some(v) && v.view_of().eq([7u8, 7, 7, 7, 7, 9, 8, 7, 6])
-
-    // Literals + run of 7 threes + 4 raw trailing bytes
-    let lit = nscodec_rle_decompress([1u8, 2, 3, 3, 5, 4, 5, 6, 7], 13)
-    assert lit is .Some(v) && v.view_of().eq([1u8, 2, 3, 3, 3, 3, 3, 3, 3, 4, 5, 6, 7])
-
-    // Long run: 0xFF followed by u32 LE 300 (0x0000012C), then 4 raw bytes
+    check_nsc_rle([1u8, 2, 3, 4, 5], 5, .Some([1u8, 2, 3, 4, 5]))
+    check_nsc_rle([7u8, 7, 3, 9, 8, 7, 6], 9, .Some([7u8, 7, 7, 7, 7, 9, 8, 7, 6]))
+    check_nsc_rle([1u8, 2, 3, 3, 5, 4, 5, 6, 7], 13, .Some([1u8, 2, 3, 3, 3, 3, 3, 3, 3, 4, 5, 6, 7]))
     let long_in: [u8; 11] = [5, 5, 0xFF, 0x2C, 0x01, 0, 0, 1, 2, 3, 4]
     let long_want = std.bytes.Bytes.with_capacity(304)
     for _ in 0..300 { long_want.push_byte(5) }
     long_want.push_bytes([1u8, 2, 3, 4])
-    let long_got = nscodec_rle_decompress(long_in, 304)
-    assert long_got is .Some(v) && v.view_of().eq(long_want.view_of())
-
-    // Truncated & bad size
-    assert nscodec_rle_decompress([7u8, 7, 9], 20) is .None
-    assert nscodec_rle_decompress([1u8, 2, 3], 0) is .None
-    assert nscodec_rle_decompress([1u8, 2], 3) is .None
+    check_nsc_rle(long_in, 304, .Some(long_want.view_of()))
+    check_nsc_rle([7u8, 7, 9], 20, .None)
+    check_nsc_rle([1u8, 2], 3, .None)
+    check_nsc_rle([1u8, 2, 3], 0, .None)
 }
 
 test "NSCodec decode covers YCoCg, color loss, subsampling, alpha, flip, and errors" {
@@ -100,8 +103,11 @@ test "NSCodec custom stride preserves padding bytes" {
     let dst = std.Vec.zeroed_u8(h * stride)
     for i in 0..dst.len() { dst[i] = 0xA5 }
     decode_nscodec_into(mut dst.slice_mut(0, h * stride), stride, stream, w, h, true)?
+    let tight = std.Vec.zeroed_u8(w * h * 4)
+    decode_nscodec_into(mut tight.slice_mut(0, w * h * 4), w * 4, stream, w, h, true)?
     for y in 0..h {
         let row_off = y * stride
+        assert dst.view_of()[row_off..row_off + w * 4].eq(tight.view_of()[y * w * 4..(y + 1) * w * 4])
         for x in (w * 4)..stride {
             assert dst[row_off + x] == 0xA5
         }

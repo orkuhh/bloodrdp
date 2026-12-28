@@ -79,10 +79,7 @@ test "EGFX caches a cropped snapshot independently of its source and clips multi
         0, 0, 21, 0, 0, 0, 22, 0,
     ])
     push_cache_store(mut b, 7, 4096, rdpegfx.Rect { left: 1, top: 1, right: 3, bottom: 3 })
-    b.push_u16_le(rdpegfx.CMD_DELETE_SURFACE)
-    b.push_u16_le(0)
-    b.push_u32_le(10)
-    b.push_u16_le(7)
+    vtear_push_delete(mut b, 7)
     push_egfx_create_and_map(mut b, 8, 4, 3)
     push_egfx_end_frame(mut b, 11)
     provide { std.Log.Null } {
@@ -263,7 +260,7 @@ test "EGFX rejects invalid slots, budgets and source rectangles without damaging
         push_cache_store(mut b, 1, 1, rdpegfx.Rect { left: 1, top: 1, right: 5, bottom: 4 })
         push_cache_store(mut b, 1, 1, rdpegfx.Rect { left: 2, top: 1, right: 1, bottom: 3 })
         let _ = fb.apply_graphics_pdus(b.view_of())
-        assert fb.bitmap_cache.used == 16 && fb.bitmap_cache.slots[0].key == 0x0123456789ABCDEF
+        assert fb.bitmap_cache.used == 16 && fb.bitmap_cache.slots[0].rgba.len() == 16
         // Simulate the other slots filling the remaining byte budget without allocating 16 MiB.
         fb.bitmap_cache.used = GFX_CACHE_BYTES
         b.clear()

@@ -88,7 +88,7 @@ priv fn build_valid_challenge(target_info: [u8], ti_offset: u32) -> Vec<u8> {
     buf.push_u32_le(ti_offset)
     // Version (8 zero bytes to reach 56-byte header)
     buf.push_u64_le(0)
-    if ti_offset.to_u64() + target_info.len() <= 56 + target_info.len() {
+    if ti_offset <= 56 {
         buf.push_bytes(target_info)
     }
     std.bytes.Bytes.into_vec(move buf)
@@ -241,17 +241,15 @@ test "ntlmv2 channel bindings mic and workstation" {
     let .Some(cv) = got_cbt else { assert false; return }
     assert std.bytes.eq(cv, cbt_copy)
 
-    // Recover ExportedSessionKey and verify MIC over NEGOTIATE || CHALLENGE || AUTH_WITH_ZERO_MIC.
+    // Without FLAG_NEGOTIATE_KEY_EXCH, EncryptedRandomSessionKey must be empty and ExportedSessionKey == SessionBaseKey.
+    assert enc_session_key.len() == 0
     let session_base_key = hmac_md5(ctx.resp_key_nt, nt_proof)
-    let exported_key: [u8; 16] = [0; 16]
-    let rc = Rc4State.new(session_base_key)?
-    rc.xor_key_stream(enc_session_key, mut exported_key)
 
     let auth_zero_mic = auth_msg.clone()
     for i in 72..88 {
         auth_zero_mic[i] = 0
     }
-    let want_mic = hmac_md5_4(exported_key, neg_msg, challenge, auth_zero_mic, b"")
+    let want_mic = hmac_md5_3(session_base_key, neg_msg, challenge, auth_zero_mic)
     assert std.bytes.eq(auth_msg.view_of()[72..88], want_mic)
 
     // Clearing channel bindings removes MIC on subsequent calls.
@@ -336,14 +334,14 @@ test "security unseal errors poison state and handle empty plaintext" {
     let seal_key: [u8; 16] = [0x33; 16]
     let sign_key: [u8; 16] = [0x44; 16]
 
-    // Valid empty plaintext succeeds for both unseal and gss_decrypt.
+    // Valid empty plaintext succeeds for unseal.
     let sender = NtlmSecurity.new(seal_key, seal_key, sign_key, sign_key)?
     let receiver = NtlmSecurity.new(seal_key, seal_key, sign_key, sign_key)?
     let empty_tok = sender.gss_encrypt(b"")
     let plain = receiver.unseal(empty_tok)?
     assert plain.len() == 0
     let empty_tok2 = sender.gss_encrypt(b"")
-    let plain2 = receiver.gss_decrypt(empty_tok2)?
+    let plain2 = receiver.unseal(empty_tok2)?
     assert plain2.len() == 0
     assert !receiver.is_poisoned()
     sender.wipe()
@@ -383,14 +381,7 @@ test "security unseal errors poison state and handle empty plaintext" {
         e => fail e,
     }
     assert ver_ok && recv_ver.is_poisoned()
-    let after_ver = try {
-        let _ = recv_ver.gss_decrypt(valid_ver_tok)?
-        false
-    } catch {
-        Error.ContextPoisoned => true,
-        e => fail e,
-    }
-    assert after_ver
+    assert (try recv_ver.unseal(valid_ver_tok)) is .Err(.ContextPoisoned)
     snd_ver.wipe()
     recv_ver.wipe()
 
@@ -407,14 +398,7 @@ test "security unseal errors poison state and handle empty plaintext" {
         e => fail e,
     }
     assert seq_ok && recv_seq.is_poisoned() && recv_seq.recv_seq_num() == 0
-    let after_seq = try {
-        let _ = recv_seq.unseal(tok0)?
-        false
-    } catch {
-        Error.ContextPoisoned => true,
-        e => fail e,
-    }
-    assert after_seq
+    assert (try recv_seq.unseal(tok0)) is .Err(.ContextPoisoned)
     snd_seq.wipe()
     recv_seq.wipe()
 
@@ -432,21 +416,15 @@ test "security unseal errors poison state and handle empty plaintext" {
         e => fail e,
     }
     assert mac_ok && recv_mac.is_poisoned() && recv_mac.recv_seq_num() == 0
-    let after_mac = try {
-        let _ = recv_mac.unseal(valid_mac_tok)?
-        false
-    } catch {
-        Error.ContextPoisoned => true,
-        e => fail e,
-    }
-    assert after_mac
+    assert (try recv_mac.unseal(valid_mac_tok)) is .Err(.ContextPoisoned)
     snd_mac.wipe()
     recv_mac.wipe()
 }
 
 test "compute_client_pub_key_auth does not alias input" {
     let pub_key: [u8; 4] = [0x01, 0x02, 0x03, 0x04]
-    let out = compute_client_pub_key_auth(4, pub_key, b"")
+    let out = compute_client_pub_key_auth(4, pub_key, b"")?
     out[0] = out[0] ^ 0xFF
     assert pub_key[0] == 0x01
+    assert (try compute_client_pub_key_auth(6, pub_key, b"")) is .Err(.MalformedDer { .. })
 }

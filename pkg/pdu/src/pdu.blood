@@ -1,8 +1,5 @@
 namespace pdu
 
-/// Indicates the `pdu` package is populated and ready for use.
-pub const READY: bool = true
-
 /// Default client name advertised in `ClientCoreData` and `ConfirmActivePDU`.
 pub const PROJECT_NAME: str = "bloodrdp"
 

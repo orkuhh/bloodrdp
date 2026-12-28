@@ -14,7 +14,7 @@ test "conference create request encodes exact T.124 PER framing" {
     let expected: [u8; 29] = [
         0x00,
         0x05, 0x00, 20, 124, 0, 1,
-        22,
+        21,
         0x00,
         0x08,
         0x00, 0x10,

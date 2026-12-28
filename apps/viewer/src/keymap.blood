@@ -144,7 +144,6 @@ priv fn map_ascii_to_scancode(ch: u32) -> Option<Scancode> {
     .Some(Scancode { code, extended: false })
 }
 
-/// Computes the centered aspect-preserving viewport rectangle inside `(avail_x, avail_y, avail_w, avail_h)`.
 @derive(Copy, Eq, Show)
 pub struct ViewportRect {
     pub x: f32
@@ -153,6 +152,7 @@ pub struct ViewportRect {
     pub h: f32
 }
 
+/// Computes the centered aspect-preserving viewport rectangle inside `(avail_x, avail_y, avail_w, avail_h)`.
 pub fn compute_viewport(
     avail_x: f32,
     avail_y: f32,

@@ -1,35 +1,21 @@
 namespace auth
 
 // NTLM negotiate flags (MS-NLMP 2.2.2.5).
-pub const FLAG_NEGOTIATE_56: u32 = 0x80000000
 pub const FLAG_NEGOTIATE_KEY_EXCH: u32 = 0x40000000
 pub const FLAG_NEGOTIATE_128: u32 = 0x20000000
 pub const FLAG_NEGOTIATE_VERSION: u32 = 0x02000000
 pub const FLAG_NEGOTIATE_TARGET_INFO: u32 = 0x00800000
-pub const FLAG_REQUEST_NON_NT_SESSION_KEY: u32 = 0x00400000
-pub const FLAG_NEGOTIATE_IDENTIFY: u32 = 0x00100000
 pub const FLAG_NEGOTIATE_EXTENDED_SESSION_SECURITY: u32 = 0x00080000
-pub const FLAG_TARGET_TYPE_SERVER: u32 = 0x00020000
-pub const FLAG_TARGET_TYPE_DOMAIN: u32 = 0x00010000
 pub const FLAG_NEGOTIATE_ALWAYS_SIGN: u32 = 0x00008000
-pub const FLAG_NEGOTIATE_OEM_WORKSTATION_SUPPLIED: u32 = 0x00002000
-pub const FLAG_NEGOTIATE_OEM_DOMAIN_SUPPLIED: u32 = 0x00001000
 pub const FLAG_NEGOTIATE_NTLM: u32 = 0x00000200
-pub const FLAG_NEGOTIATE_LM_KEY: u32 = 0x00000080
-pub const FLAG_NEGOTIATE_DATAGRAM: u32 = 0x00000040
 pub const FLAG_NEGOTIATE_SEAL: u32 = 0x00000020
 pub const FLAG_NEGOTIATE_SIGN: u32 = 0x00000010
 pub const FLAG_REQUEST_TARGET: u32 = 0x00000004
-pub const FLAG_NEGOTIATE_OEM: u32 = 0x00000002
 pub const FLAG_NEGOTIATE_UNICODE: u32 = 0x00000001
 
 // NTLM AV_PAIR attribute IDs (MS-NLMP 2.2.2.1).
 pub const AV_PAIR_EOL: u16 = 0x0000
-pub const AV_PAIR_NB_COMPUTER_NAME: u16 = 0x0001
 pub const AV_PAIR_NB_DOMAIN_NAME: u16 = 0x0002
-pub const AV_PAIR_DNS_COMPUTER_NAME: u16 = 0x0003
-pub const AV_PAIR_DNS_DOMAIN_NAME: u16 = 0x0004
-pub const AV_PAIR_DNS_TREE_NAME: u16 = 0x0005
 pub const AV_PAIR_FLAGS: u16 = 0x0006
 pub const AV_PAIR_TIMESTAMP: u16 = 0x0007
 pub const AV_PAIR_CHANNEL_BINDINGS: u16 = 0x000A
@@ -319,10 +305,6 @@ priv fn push_av_pair_eol(mut buf: std.bytes.Bytes) {
     buf.push_u32_le(0)
 }
 
-priv fn modify_target_info_for_mic(target_info: [u8]) -> Vec<u8> {
-    modify_target_info(target_info, true, b"")
-}
-
 priv fn modify_target_info(target_info: [u8], set_mic: bool, channel_bindings: [u8]) -> Vec<u8> {
     let has_cbt = channel_bindings.len() == 16
     if !set_mic && !has_cbt {
@@ -342,6 +324,7 @@ priv fn modify_target_info(target_info: [u8], set_mic: bool, channel_bindings: [
         return std.bytes.Bytes.into_vec(move buf)
     }
 
+    let buf = std.bytes.Bytes.with_capacity(target_info.len() + 32)
     let has_flags = false
     let flags_offset: u64 = 0
     let has_cb = false
@@ -356,22 +339,32 @@ priv fn modify_target_info(target_info: [u8], set_mic: bool, channel_bindings: [
         if av_len > target_info.len() - (offset + 4) {
             break
         }
-        if av_id == AV_PAIR_FLAGS && av_len >= 4 {
-            has_flags = true
-            flags_offset = offset
-        } else if av_id == AV_PAIR_CHANNEL_BINDINGS && av_len == 16 {
-            has_cb = true
-            cb_offset = offset
-        } else if av_id == AV_PAIR_EOL {
+        if av_id == AV_PAIR_EOL {
             has_eol = true
             eol_offset = offset
             break
         }
+        if av_id == AV_PAIR_FLAGS && av_len < 4 {
+            offset += 4 + av_len
+            continue
+        }
+        if av_id == AV_PAIR_CHANNEL_BINDINGS && av_len != 16 {
+            offset += 4 + av_len
+            continue
+        }
+        let dst_off = buf.len()
+        if av_id == AV_PAIR_FLAGS {
+            has_flags = true
+            flags_offset = dst_off
+        } else if av_id == AV_PAIR_CHANNEL_BINDINGS {
+            has_cb = true
+            cb_offset = dst_off
+        }
+        buf.push_bytes(target_info[offset..offset + 4 + av_len])
         offset += 4 + av_len
     }
 
-    let prefix_end = if has_eol { eol_offset } else { offset }
-    let prefix = vec_from_slice(target_info[0..prefix_end])
+    let prefix = std.bytes.Bytes.into_vec(move buf)
     if set_mic && has_flags {
         let existing = read_u32_le(prefix, flags_offset + 4)
         write_u32_le(mut prefix.items.slice_mut(0, prefix.len()), flags_offset + 4, existing | AV_FLAG_MIC_PROVIDED)
@@ -382,20 +375,19 @@ priv fn modify_target_info(target_info: [u8], set_mic: bool, channel_bindings: [
         }
     }
 
-    let buf = std.bytes.Bytes.with_capacity(target_info.len() + 32)
-    buf.push_bytes(prefix)
+    let out = std.bytes.Bytes.from_vec(move prefix)
     if set_mic && !has_flags {
-        push_av_pair_flags(mut buf, AV_FLAG_MIC_PROVIDED)
+        push_av_pair_flags(mut out, AV_FLAG_MIC_PROVIDED)
     }
     if has_cbt && !has_cb {
-        push_av_pair_cbt(mut buf, channel_bindings)
+        push_av_pair_cbt(mut out, channel_bindings)
     }
     if has_eol {
-        buf.push_bytes(target_info[eol_offset..])
+        out.push_bytes(target_info[eol_offset..])
     } else {
-        push_av_pair_eol(mut buf)
+        push_av_pair_eol(mut out)
     }
-    std.bytes.Bytes.into_vec(move buf)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn ntowfv2(password: str, user: str, domain: str) -> [u8; 16] {
@@ -442,7 +434,11 @@ priv fn make_timestamp() -> [u8; 8] needs { std.sys.Clock } {
 }
 
 priv fn encode_oem(s: str) -> Vec<u8> {
-    vec_from_slice(std.bytes.of_str(s))
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for cp in s.chars() {
+        out.push_byte(if cp < 0x80 { cp.to_u8() } else { '?' })
+    }
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// NTLM message sealing and unsealing state. Non-`Copy`; call `wipe` when finished.
@@ -503,7 +499,7 @@ pub fn NtlmSecurity.gss_encrypt(mut s: NtlmSecurity, data: [u8]) -> Vec<u8> {
 
     let seq_buf: [u8; 4] = [0; 4]
     write_u32_le(mut seq_buf, 0, s.seq_num)
-    let mac = hmac_md5_parts(s.signing_key, seq_buf, data, b"")
+    let mac = hmac_md5_3(s.signing_key, seq_buf, data, b"")
     let checksum: [u8; 8] = copy_slice_8(mac[0..8])
     std.mem.volatile_zero(mut mac)
     s.encrypt_rc4.xor_in_place(mut checksum)
@@ -549,7 +545,7 @@ pub fn NtlmSecurity.unseal(mut s: NtlmSecurity, data: [u8]) -> Vec<u8> fails { E
 
     let seq_buf: [u8; 4] = [0; 4]
     write_u32_le(mut seq_buf, 0, received_seq_num)
-    let mac = hmac_md5_parts(s.verify_key, seq_buf, decrypted, b"")
+    let mac = hmac_md5_3(s.verify_key, seq_buf, decrypted, b"")
     let expected_checksum: [u8; 8] = copy_slice_8(mac[0..8])
     std.mem.volatile_zero(mut mac)
     s.decrypt_rc4.xor_in_place(mut expected_checksum)
@@ -564,11 +560,6 @@ pub fn NtlmSecurity.unseal(mut s: NtlmSecurity, data: [u8]) -> Vec<u8> fails { E
 
     s.recv_seq_num += 1
     decrypted
-}
-
-/// Alias for `unseal` enforcing the same constant-time MAC check and permanent poison-on-error.
-pub fn NtlmSecurity.gss_decrypt(mut s: NtlmSecurity, data: [u8]) -> Vec<u8> fails { Error } {
-    s.unseal(data)?
 }
 
 /// Zeroizes all RC4 states and signing/verify keys and permanently poisons the context.
@@ -595,8 +586,6 @@ pub struct NtlmContext {
     priv enable_unicode: bool
     priv negotiate_msg: Vec<u8>
     priv challenge_raw: Vec<u8>
-    priv has_challenge: bool
-    priv auth_msg: Vec<u8>
 }
 
 /// Creates a new NTLMv2 client context and derives NTOWFv2/LMOWFv2 response keys.
@@ -614,8 +603,6 @@ pub fn NtlmContext.new(domain: str, user: str, password: str) -> NtlmContext {
         enable_unicode: false,
         negotiate_msg: [],
         challenge_raw: [],
-        has_challenge: false,
-        auth_msg: [],
     }
 }
 
@@ -665,19 +652,6 @@ pub fn NtlmContext.negotiate_message(mut ctx: NtlmContext) -> Vec<u8> {
     msg
 }
 
-/// Returns `(domain, user, password)` encoded according to the negotiated Unicode/OEM mode.
-pub fn NtlmContext.encoded_credentials(ctx: NtlmContext) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    if ctx.enable_unicode {
-        (
-            wire.encode_utf16_le(ctx.domain),
-            wire.encode_utf16_le(ctx.user),
-            wire.encode_utf16_le(ctx.password),
-        )
-    } else {
-        (encode_oem(ctx.domain), encode_oem(ctx.user), encode_oem(ctx.password))
-    }
-}
-
 /// Returns `(domain, user, password)` encoded as UTF-16LE for CredSSP `TSCredentials`.
 pub fn NtlmContext.credssp_credentials(ctx: NtlmContext) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (
@@ -693,6 +667,7 @@ priv fn compute_response_v2(
     client_challenge: [u8],
     timestamp: [u8],
     target_info: [u8],
+    has_timestamp: bool,
 ) -> (Vec<u8>, Vec<u8>, [u8; 16]) {
     let temp = std.bytes.Bytes.with_capacity(32 + target_info.len())
     temp.push_byte(0x01) // RespType
@@ -704,19 +679,25 @@ priv fn compute_response_v2(
     temp.push_bytes(target_info)
     temp.push_u32_le(0) // Reserved (4 bytes)
 
-    let nt_proof = hmac_md5_parts(ctx.resp_key_nt, server_challenge, temp, b"")
+    let nt_proof = hmac_md5_3(ctx.resp_key_nt, server_challenge, temp, b"")
     let nt_resp = std.bytes.Bytes.with_capacity(16 + temp.len())
     nt_resp.push_bytes(nt_proof)
     nt_resp.push_bytes(temp)
 
-    let lm_proof = hmac_md5_parts(ctx.resp_key_lm, server_challenge, client_challenge, b"")
-    let lm_resp = std.bytes.Bytes.with_capacity(16 + client_challenge.len())
-    lm_resp.push_bytes(lm_proof)
-    lm_resp.push_bytes(client_challenge)
+    let lm_resp = if has_timestamp {
+        // MS-NLMP 3.3.2: LmChallengeResponse is Z(24) when MsvAvTimestamp is present.
+        std.bytes.Bytes.zeroed(24)
+    } else {
+        let lm_proof = hmac_md5_3(ctx.resp_key_lm, server_challenge, client_challenge, b"")
+        let b = std.bytes.Bytes.with_capacity(16 + client_challenge.len())
+        b.push_bytes(lm_proof)
+        b.push_bytes(client_challenge)
+        std.mem.volatile_zero(mut lm_proof)
+        b
+    }
 
     let session_base_key = hmac_md5(ctx.resp_key_nt, nt_proof)
     std.mem.volatile_zero(mut nt_proof)
-    std.mem.volatile_zero(mut lm_proof)
 
     (
         std.bytes.Bytes.into_vec(move nt_resp),
@@ -793,20 +774,11 @@ priv fn compute_mic(
     auth_msg: [u8],
 ) -> [u8; 16] {
     let zero_mic: [u8; 16] = [0; 16]
-    if auth_msg.len() >= 88 {
-        let auth_zeroed = std.bytes.Bytes.with_capacity(auth_msg.len())
-        auth_zeroed.push_bytes(auth_msg[0..72])
-        auth_zeroed.push_bytes(zero_mic)
-        auth_zeroed.push_bytes(auth_msg[88..])
-        return hmac_md5_4(exported_session_key, ctx.negotiate_msg, ctx.challenge_raw, auth_zeroed, b"")
-    }
-    let auth_zeroed = vec_from_slice(auth_msg)
-    let i: u64 = 72
-    while i < auth_zeroed.len() {
-        auth_zeroed[i] = 0
-        i += 1
-    }
-    hmac_md5_4(exported_session_key, ctx.negotiate_msg, ctx.challenge_raw, auth_zeroed, b"")
+    let auth_zeroed = std.bytes.Bytes.with_capacity(auth_msg.len())
+    auth_zeroed.push_bytes(auth_msg[0..72])
+    auth_zeroed.push_bytes(zero_mic)
+    auth_zeroed.push_bytes(auth_msg[88..])
+    hmac_md5_3(exported_session_key, ctx.negotiate_msg, ctx.challenge_raw, auth_zeroed)
 }
 
 /// Deterministic variant of `authenticate_message` taking explicit client challenge,
@@ -820,7 +792,6 @@ pub fn NtlmContext.authenticate_message_with_key(
 ) -> (Vec<u8>, NtlmSecurity) fails { Error } {
     let challenge = parse_challenge_message(challenge_msg)?
     ctx.challenge_raw = challenge.raw_data.clone()
-    ctx.has_challenge = true
     ctx.enable_unicode = (challenge.negotiate_flags & FLAG_NEGOTIATE_UNICODE) != 0
 
     let ts = match challenge.timestamp {
@@ -842,16 +813,27 @@ pub fn NtlmContext.authenticate_message_with_key(
         client_challenge,
         ts,
         target_info,
+        challenge.timestamp.is_some(),
     )
+    defer std.mem.volatile_zero(mut session_base_key)
 
-    let enc_session_key: [u8; 16] = [0; 16]
-    let kex_rc4 = Rc4State.new(session_base_key)?
-    kex_rc4.xor_key_stream(exported_session_key, mut enc_session_key)
-    kex_rc4.wipe()
+    let has_kex = (challenge.negotiate_flags & FLAG_NEGOTIATE_KEY_EXCH) != 0
+    let enc_session_key_buf: [u8; 16] = [0; 16]
+    let effective_session_key = session_base_key
+    defer std.mem.volatile_zero(mut effective_session_key)
+    if has_kex {
+        let kex_rc4 = Rc4State.new(session_base_key)?
+        kex_rc4.xor_key_stream(exported_session_key, mut enc_session_key_buf)
+        kex_rc4.wipe()
+        effective_session_key = exported_session_key
+    }
     std.mem.volatile_zero(mut session_base_key)
 
-    let (domain, user, password) = ctx.encoded_credentials()
-    std.Vec.zeroize(mut password)
+    let (domain, user) = if ctx.enable_unicode {
+        (wire.encode_utf16_le(ctx.domain), wire.encode_utf16_le(ctx.user))
+    } else {
+        (encode_oem(ctx.domain), encode_oem(ctx.user))
+    }
     let workstation = if ctx.workstation.len() > 0 {
         if ctx.enable_unicode {
             wire.encode_utf16_le(ctx.workstation)
@@ -862,6 +844,7 @@ pub fn NtlmContext.authenticate_message_with_key(
         []
     }
 
+    let enc_session_key: [u8] = if has_kex { enc_session_key_buf[0..16] } else { enc_session_key_buf[0..0] }
     let auth_msg = build_authenticate_message(
         challenge.negotiate_flags,
         domain,
@@ -873,23 +856,22 @@ pub fn NtlmContext.authenticate_message_with_key(
     )?
 
     if compute_mic_flag {
-        let mic = compute_mic(ctx, exported_session_key, auth_msg)
+        let mic = compute_mic(ctx, effective_session_key, auth_msg)
         let _ = std.slice.copy_bytes(mut auth_msg.items.slice_mut(72, 88), mic)
         std.mem.volatile_zero(mut mic)
     }
 
-    ctx.auth_msg = auth_msg.clone()
-
-    let client_sign_key = derive_key(exported_session_key, CLIENT_SIGN_KEY_MAGIC)
-    let server_sign_key = derive_key(exported_session_key, SERVER_SIGN_KEY_MAGIC)
-    let client_seal_key = derive_key(exported_session_key, CLIENT_SEAL_KEY_MAGIC)
-    let server_seal_key = derive_key(exported_session_key, SERVER_SEAL_KEY_MAGIC)
+    let client_sign_key = derive_key(effective_session_key, CLIENT_SIGN_KEY_MAGIC)
+    defer std.mem.volatile_zero(mut client_sign_key)
+    let server_sign_key = derive_key(effective_session_key, SERVER_SIGN_KEY_MAGIC)
+    defer std.mem.volatile_zero(mut server_sign_key)
+    let client_seal_key = derive_key(effective_session_key, CLIENT_SEAL_KEY_MAGIC)
+    defer std.mem.volatile_zero(mut client_seal_key)
+    let server_seal_key = derive_key(effective_session_key, SERVER_SEAL_KEY_MAGIC)
+    defer std.mem.volatile_zero(mut server_seal_key)
+    std.mem.volatile_zero(mut effective_session_key)
 
     let sec = NtlmSecurity.new(client_seal_key, server_seal_key, client_sign_key, server_sign_key)?
-    std.mem.volatile_zero(mut client_seal_key)
-    std.mem.volatile_zero(mut server_seal_key)
-    std.mem.volatile_zero(mut client_sign_key)
-    std.mem.volatile_zero(mut server_sign_key)
 
     (auth_msg, sec)
 }
@@ -972,6 +954,4 @@ pub fn NtlmContext.wipe(mut ctx: NtlmContext) {
     ctx.enable_unicode = false
     std.Vec.zeroize(mut ctx.negotiate_msg)
     std.Vec.zeroize(mut ctx.challenge_raw)
-    ctx.has_challenge = false
-    std.Vec.zeroize(mut ctx.auth_msg)
 }

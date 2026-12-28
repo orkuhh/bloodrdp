@@ -369,7 +369,6 @@ priv struct VInputState {
     priv fb: Framebuffer
     priv staging: Vec<u8>
     priv prev_rev: u64
-    priv mod_shift: bool
     priv last_fail_name: str
     priv last_fail_msg: str
     priv bug_planted: bool
@@ -380,7 +379,6 @@ priv fn VInputState.new(bug: Option<str>) -> VInputState {
         fb: Framebuffer.new(4, 4),
         staging: [],
         prev_rev: 0,
-        mod_shift: false,
         last_fail_name: "",
         last_fail_msg: "",
         bug_planted: bug is .Some("planted-vinput"),
@@ -537,6 +535,10 @@ priv fn vui_act(mut st: VUiState, op: str) {
         let cmds = ui.dispatch_prepare(mut scene)
         if op == "set_host" {
             cmds = on_msg(mut st.app, .SetHost("tear.local"), move cmds)
+            if st.app.target.host != "tear.local" {
+                st.last_fail_name = "viewer-ui-set-host-failed"
+                st.last_fail_msg = "SetHost did not update target.host"
+            }
         } else if op == "toggle_nla" {
             let before = st.app.use_nla
             cmds = on_msg(mut st.app, .ToggleNla, move cmds)
@@ -663,6 +665,7 @@ priv fn vtear_build_prog_partial_fail() -> Vec<u8> {
 priv struct VFbDeepState {
     priv fb: Framebuffer
     priv mode: str
+    priv clear_seq: u8
     priv last_fail_name: str
     priv last_fail_msg: str
     priv bug_planted: bool
@@ -672,6 +675,7 @@ priv fn VFbDeepState.new(mode: str, bug: Option<str>) -> VFbDeepState {
     VFbDeepState {
         fb: Framebuffer.new(128, 64),
         mode: mode.clone(),
+        clear_seq: 0,
         last_fail_name: "",
         last_fail_msg: "",
         bug_planted: bug is .Some("planted-vfb-deep"),
@@ -766,16 +770,39 @@ priv fn vfb_deep_act(mut st: VFbDeepState, op: str) {
         } else if op == "w2s1_clear_subrect" {
             let b = std.bytes.Bytes.new()
             vtear_push_create(mut b, 1, 16, 16)
-            // Minimal raw ClearCodec 4x4 subrect at (4,4,8,8) with 0x22,0x33,0x44
-            let clr = std.bytes.Bytes.with_capacity(64)
+            // ClearCodec 4x4 RAW subcodec subrect at destination (4,4,8,8) filled with RGB (0x22,0x33,0x44).
+            let clr = std.bytes.Bytes.with_capacity(14 + 13 + 48)
             clr.push_byte(0)
+            clr.push_byte(st.clear_seq)
+            st.clear_seq = if st.clear_seq == 255 { 0 } else { st.clear_seq + 1 }
+            clr.push_u32_le(0)
+            clr.push_u32_le(0)
+            clr.push_u32_le(13 + 48)
+            clr.push_u16_le(0)
+            clr.push_u16_le(0)
+            clr.push_u16_le(4)
+            clr.push_u16_le(4)
+            clr.push_u32_le(48)
             clr.push_byte(0)
-            clr.push_u32_le(0)
-            clr.push_u32_le(0)
-            clr.push_u32_le(0)
+            for _ in 0..16 {
+                clr.push_byte(0x44)
+                clr.push_byte(0x33)
+                clr.push_byte(0x22)
+            }
             let pdu = rdpegfx.build_wire_to_surface_1(1, rdpegfx.CODEC_CLEAR, rdpegfx.PIXEL_FORMAT_XRGB8888, rdpegfx.Rect { left: 4, top: 4, right: 8, bottom: 8 }, clr.view_of())
             b.push_bytes(pdu.view_of())
             let _ = st.fb.apply_graphics_pdus(b.view_of())
+            if st.fb.surfaces.len() == 1 {
+                let p44 = (4 * 16 + 4) * 4
+                let s = st.fb.surfaces[0].rgba.view_of()
+                if s[p44] != 0x22u8 || s[p44 + 1] != 0x33u8 || s[p44 + 2] != 0x44u8 || s[p44 + 3] != 0xFFu8 {
+                    st.last_fail_name = "viewer-fb-clear-subrect-mismatch"
+                    st.last_fail_msg = "ClearCodec 4x4 subrect did not paint expected RGB (0x22,0x33,0x44) at (4,4)"
+                }
+            } else {
+                st.last_fail_name = "viewer-fb-clear-subrect-no-surface"
+                st.last_fail_msg = "ClearCodec 4x4 subrect test did not create surface 1"
+            }
         }
     }
     if st.bug_planted && (op == "map_extreme_origin" || st.mode != "edge") {

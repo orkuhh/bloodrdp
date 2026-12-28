@@ -1,8 +1,5 @@
 namespace fastpath
 
-/// Indicates the `fastpath` package is populated and ready for use.
-pub const READY: bool = true
-
 /// Default receive buffer capacity (32 KiB).
 pub const DEFAULT_RX_BUF_CAP: u64 = 32 * 1024
 
@@ -18,14 +15,6 @@ pub enum UpdatePduAction {
     X224
     /// Reserved action bit value (`0x1` or `0x2`).
     Unknown(u8)
-}
-
-pub fn UpdatePduAction.to_u8(a: UpdatePduAction) -> u8 {
-    match a {
-        .FastPath => 0x0,
-        .X224 => 0x3,
-        .Unknown(v) => v,
-    }
 }
 
 pub fn UpdatePduAction.from_u8(v: u8) -> UpdatePduAction {
@@ -216,7 +205,6 @@ pub struct Protocol {
     pub rx_buf: std.bytes.Bytes
     pub reader: wire.ByteBufReader
     pub last_action: UpdatePduAction
-    pub last_flags: UpdatePduFlag
 }
 
 pub fn Protocol.new() -> Protocol {
@@ -228,16 +216,7 @@ pub fn Protocol.with_capacity(cap: u64) -> Protocol {
         rx_buf: std.bytes.Bytes.with_capacity(cap),
         reader: wire.ByteBufReader.new(),
         last_action: .FastPath,
-        last_flags: UpdatePduFlag.none(),
     }
-}
-
-pub fn Protocol.rx_cap(p: Protocol) -> u64 {
-    p.rx_buf.cap()
-}
-
-pub fn Protocol.feed(mut p: Protocol, data: [u8]) {
-    p.reader.feed(data)
 }
 
 /// Reads one Fast-Path Update PDU from `r` into `p.rx_buf`, returning a borrowed view
@@ -246,9 +225,8 @@ pub fn Protocol.receive_from_reader(
     mut p: Protocol,
     mut r: wire.ByteBufReader,
 ) -> [u8] from { p } needs { wire.Transport } fails { Error } {
-    let (action, flags) = receive_into(mut p.rx_buf, mut r)?
+    let (action, _flags) = receive_into(mut p.rx_buf, mut r)?
     p.last_action = action
-    p.last_flags = flags
     p.rx_buf.view_of()
 }
 
@@ -257,8 +235,7 @@ pub fn Protocol.receive_from_reader(
 pub fn Protocol.receive(
     mut p: Protocol,
 ) -> [u8] from { p } needs { wire.Transport } fails { Error } {
-    let (action, flags) = receive_into(mut p.rx_buf, mut p.reader)?
+    let (action, _flags) = receive_into(mut p.rx_buf, mut p.reader)?
     p.last_action = action
-    p.last_flags = flags
     p.rx_buf.view_of()
 }

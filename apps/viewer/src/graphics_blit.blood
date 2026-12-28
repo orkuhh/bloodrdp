@@ -38,7 +38,6 @@ priv fn blits_fit(s: SurfaceBuf, w: u64, h: u64, points: [rdpegfx.Point]) -> boo
 }
 
 priv struct CachedBitmap {
-    priv key: u64 = 0
     priv width: u64 = 0
     priv height: u64 = 0
     priv rgba: Vec<u8> = []
@@ -101,7 +100,6 @@ priv fn store_bitmap(mut cache: BitmapCache, s: SurfaceBuf, pdu: rdpegfx.Surface
     // Never retain a large backing allocation after replacing an entry with a smaller one.
     if old != bytes { cache.slots[i].rgba = std.Vec.zeroed_u8(bytes) }
     snapshot_rect(s, pdu.rect_src, mut cache.slots[i].rgba)
-    cache.slots[i].key = pdu.cache_key
     cache.slots[i].width = w
     cache.slots[i].height = h
     cache.used = next

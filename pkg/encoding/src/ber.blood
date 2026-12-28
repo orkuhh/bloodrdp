@@ -1,11 +1,8 @@
 namespace encoding
 
-priv fn ber_pc(pc: bool) -> u8 {
-    if pc { PC_CONSTRUCT } else { PC_PRIMITIVE }
-}
-
 priv fn expected_universal_byte(tag: u8, pc: bool) -> u8 {
-    (CLASS_UNIVERSAL | ber_pc(pc)) | (TAG_MASK & tag)
+    let pc_bit = if pc { PC_CONSTRUCT } else { PC_PRIMITIVE }
+    (CLASS_UNIVERSAL | pc_bit) | (TAG_MASK & tag)
 }
 
 /// Reads a constructed application-class BER long-form tag byte pair (`0x7F`, `tag`).
@@ -77,21 +74,6 @@ pub fn ber_read_integer(mut r: std.bytes.Reader) -> i64 fails { Error } {
     acc.to_i64()
 }
 
-/// Reads an unsigned 16-bit big-endian integer encoded as a 2-byte BER integer.
-pub fn ber_read_integer16(mut r: std.bytes.Reader) -> u16 fails { Error } {
-    let .Some(bb) = r.u8() else { fail .UnexpectedEof }
-    let exp = expected_universal_byte(TAG_INTEGER, false)
-    if bb != exp {
-        fail .InvalidBerTag { expected: exp, got: bb }
-    }
-    let size = ber_read_length(mut r)?
-    if size != 2 {
-        fail .ExpectedInteger16 { size }
-    }
-    let .Some(num) = r.u16_be() else { fail .UnexpectedEof }
-    num
-}
-
 /// Writes a BER/DER definite length (0..=0xFFFF) into `out`.
 pub fn ber_write_length_into(size: u64, mut out: std.bytes.Bytes) fails { Error } {
     if size > 0xFFFF {
@@ -143,13 +125,6 @@ pub fn ber_write_integer_into(n: i64, mut out: std.bytes.Bytes) {
     out.push_bytes(buf[start..8])
 }
 
-/// Writes a fixed 2-byte big-endian BER integer into `out`.
-pub fn ber_write_integer16_into(n: u16, mut out: std.bytes.Bytes) {
-    out.push_byte(TAG_INTEGER)
-    out.push_byte(0x02)
-    out.push_u16_be(n)
-}
-
 /// Writes a BER/DER octet string wrapping `data` into `out`.
 pub fn ber_write_octet_string_into(data: [u8], mut out: std.bytes.Bytes) fails { Error } {
     out.push_byte(TAG_OCTET_STRING)
@@ -164,13 +139,16 @@ pub fn ber_write_sequence_into(data: [u8], mut out: std.bytes.Bytes) fails { Err
     out.push_bytes(data)
 }
 
-/// Writes a BER application tag and content length into `out`.
+/// Writes a BER constructed application tag and content length into `out`.
 pub fn ber_write_application_tag_into(tag: u8, size: u64, mut out: std.bytes.Bytes) fails { Error } {
     if tag > 30 {
-        out.push_byte(0x7F)
+        if tag > 127 {
+            fail .InvalidApplicationTag { got: tag }
+        }
+        out.push_byte((CLASS_APPLICATION | PC_CONSTRUCT) | TAG_MASK)
         out.push_byte(tag)
     } else {
-        out.push_byte(tag)
+        out.push_byte((CLASS_APPLICATION | PC_CONSTRUCT) | tag)
     }
     ber_write_length_into(size, mut out)?
 }

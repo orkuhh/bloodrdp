@@ -133,9 +133,7 @@ pub fn md4_into(data: [u8], mut out: [u8]) requires out.len() == 16 {
     }
 
     // Zeroize message schedule and padded buffer because NTLMv2 hashes UTF-16LE passwords.
-    for j in 0..16 {
-        x[j] = 0
-    }
+    std.mem.volatile_zero_slice(mut x)
     std.Vec.zeroize(mut padded)
 
     write_u32_le(mut out, 0, a)

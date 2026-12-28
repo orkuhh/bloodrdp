@@ -24,15 +24,6 @@ pub layer CertVerifier.RejectAll: CertVerifier {
     }
 }
 
-/// Opt-in insecure verifier that accepts any non-empty certificate chain.
-pub layer CertVerifier.AllowAll: CertVerifier {
-    fn verify(leaf_der: [u8], _chain_der: Vec<Vec<u8>>, _server_name: str) fails { VerifyError } {
-        if leaf_der.len() == 0 {
-            fail VerifyError { msg: "server sent empty certificate" }
-        }
-    }
-}
-
 /// Default read coalescing buffer size (64 KiB) matching high-throughput RDP streams.
 pub const DEFAULT_READ_BUF_SIZE: u64 = 65536
 
@@ -40,7 +31,6 @@ pub const DEFAULT_READ_BUF_SIZE: u64 = 65536
 pub struct ByteBufReader {
     pub rx: std.bytes.Bytes
     pub pos: u64
-    pub bytes_in: u64
     pub chunk_size: u64
 }
 
@@ -53,7 +43,6 @@ pub fn ByteBufReader.with_capacity(cap: u64) -> ByteBufReader {
     ByteBufReader {
         rx: std.bytes.Bytes.with_capacity(c),
         pos: 0,
-        bytes_in: 0,
         chunk_size: c,
     }
 }
@@ -64,17 +53,12 @@ pub fn ByteBufReader.from_bytes(src: [u8]) -> ByteBufReader {
     ByteBufReader {
         rx,
         pos: 0,
-        bytes_in: src.len(),
         chunk_size: DEFAULT_READ_BUF_SIZE,
     }
 }
 
 pub fn ByteBufReader.buffered_len(r: ByteBufReader) -> u64 {
     r.rx.len() - r.pos
-}
-
-pub fn ByteBufReader.total_bytes_in(r: ByteBufReader) -> u64 {
-    r.bytes_in
 }
 
 pub fn ByteBufReader.clear(mut r: ByteBufReader) {
@@ -88,7 +72,6 @@ pub fn ByteBufReader.feed(mut r: ByteBufReader, data: [u8]) {
         r.pos = 0
     }
     r.rx.push_bytes(data)
-    r.bytes_in += data.len()
 }
 
 pub fn ByteBufReader.compact(mut r: ByteBufReader) {
@@ -113,7 +96,6 @@ pub fn ByteBufReader.ensure(mut r: ByteBufReader, need: u64) needs { Transport }
         if n == 0 {
             fail TransportError.eof()
         }
-        r.bytes_in += n
     }
 }
 
@@ -167,7 +149,6 @@ pub struct MemPipe {
     pub tx: std.bytes.Bytes
     pub closed: bool
     pub max_chunk: u64
-    pub fail_recv: Option<TransportError>
     pub fail_send: Option<TransportError>
 }
 
@@ -178,7 +159,6 @@ pub fn MemPipe.new() -> MemPipe {
         tx: std.bytes.Bytes.new(),
         closed: false,
         max_chunk: 0,
-        fail_recv: .None,
         fail_send: .None,
     }
 }
@@ -208,9 +188,6 @@ pub layer Transport.Memory(move pipe: Shared<Mutex<MemPipe>>): Transport {
         Shared.with_mutex(pipe) { mut p =>
             if p.closed {
                 fail TransportError.closed()
-            }
-            if p.fail_recv is .Some(err) {
-                fail err.clone()
             }
             let avail = p.rx.len() - p.rx_pos
             if avail == 0 || max_bytes == 0 {

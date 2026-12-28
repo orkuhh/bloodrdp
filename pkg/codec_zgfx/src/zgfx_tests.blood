@@ -69,7 +69,7 @@ priv const REF_TOKENS: [RefToken; 40] = [
     RefToken { prefix_len: 9, prefix_code: 382, value_bits: 24, is_match: true, value_base: 17094304 },
 ]
 
-// Scalar reference decompressor mirroring ref_test.go.
+// Scalar reference decompressor.
 @derive(Copy)
 priv struct RefBits {
     priv bit: u64
@@ -419,30 +419,15 @@ test "decompress fox single and multipart" {
 
     let out = std.bytes.Bytes.new()
     let z3 = Decompressor.new()
-    let n1 = z3.decompress_single(FOX_SINGLE[1..FOX_SINGLE.len()], mut out)?
+    let n1 = z3.decompress_into(FOX_SINGLE, mut out)?
     assert n1 == FOX.len()
     assert out.view_of().eq(FOX)
 
     out.clear()
     let z4 = Decompressor.new()
-    let n2 = z4.decompress_multipart(FOX_MULTIPART[1..FOX_MULTIPART.len()], mut out)?
+    let n2 = z4.decompress_into(FOX_MULTIPART, mut out)?
     assert n2 == FOX.len()
     assert out.view_of().eq(FOX)
-}
-
-test "history carries over across calls and empty decompressor initializes lazily" {
-    let z = Decompressor.new()
-    assert z.decompress(FOX_MULTIPART)?.view_of().eq(FOX)
-    assert z.decompress(FOX_MULTIPART)?.view_of().eq(FOX)
-
-    let lazy = Decompressor.empty()
-    assert lazy.history_len() == 0
-    lazy.reset()
-    assert lazy.history_len() == 0
-    assert lazy.pos() == 0
-    assert lazy.decompress(FOX_SINGLE)?.view_of().eq(FOX)
-    assert lazy.history_len() == HISTORY_SIZE
-    assert lazy.decompress(FOX_MULTIPART)?.view_of().eq(FOX)
 }
 
 test "reset zeroes history in place without reallocating" {
@@ -451,8 +436,8 @@ test "reset zeroes history in place without reallocating" {
     assert z.pos() > 0
     z.reset()
     assert z.pos() == 0
-    assert z.history_byte(0) == 0
-    assert z.history_byte(42) == 0
+    assert z.history.byte(0) == 0
+    assert z.history.byte(42) == 0
 
     // Feed first two segments so segment 3 has matching history.
     let prefix = std.bytes.Bytes.new()
@@ -500,10 +485,15 @@ test "unencoded distance 0 run decodes raw aligned bytes" {
 test "corrupt, truncated, and oversized inputs never trap" {
     let z = Decompressor.new()
     for i in 0..FOX_SINGLE.len() {
-        let _ = try z.decompress(FOX_SINGLE[0..i])
+        if i < 2 {
+            assert (try z.decompress(FOX_SINGLE[0..i])) is .Err(.Corrupt)
+        } else {
+            let dec = z.decompress(FOX_SINGLE[0..i])?
+            assert dec.view_of().eq(FOX[0..i - 2])
+        }
     }
     for i in 0..FOX_MULTIPART.len() {
-        let _ = try z.decompress(FOX_MULTIPART[0..i])
+        assert (try z.decompress(FOX_MULTIPART[0..i])) is .Err(.Corrupt)
     }
 
     let rng: u64 = 1
@@ -522,28 +512,16 @@ test "corrupt, truncated, and oversized inputs never trap" {
         let _ = try z.decompress(buf)
     }
 
-    let unknown_ok = try {
-        let z_unk = Decompressor.new()
-        let _ = z_unk.decompress([0x00])?
-        true
-    } catch {
-        ZgfxError.Corrupt => false
-    }
-    assert !unknown_ok
+    let z_unk = Decompressor.new()
+    assert (try z_unk.decompress([0x00])) is .Err(.Corrupt)
 
     // Multipart declared size exceeding count * MAX_SEGMENT rejected.
     let bad_mp = std.bytes.Bytes.new()
     bad_mp.push_byte(SEGMENTED_MULTIPART)
     bad_mp.push_u16_le(1)
     bad_mp.push_u32_le((MAX_SEGMENT + 1).to_u32())
-    let mp_ok = try {
-        let z_mp = Decompressor.new()
-        let _ = z_mp.decompress(bad_mp)?
-        true
-    } catch {
-        ZgfxError.Corrupt => false
-    }
-    assert !mp_ok
+    let z_mp = Decompressor.new()
+    assert (try z_mp.decompress(bad_mp)) is .Err(.Corrupt)
 }
 
 test "single and multipart ui-like roundtrip" {
@@ -619,23 +597,17 @@ test "stateful multi-message differential check against scalar reference" {
 
     for _ in 0..200 {
         let pick = (rng_next(mut rng) >> 32) % 3
-        let base: Vec<u8> = if pick == 0 {
-            let v = std.bytes.Bytes.new()
-            v.push_bytes(FOX_SINGLE)
-            std.bytes.Bytes.into_vec(move v)
+        let base: [u8] = if pick == 0 {
+            FOX_SINGLE
         } else if pick == 1 {
-            let v = std.bytes.Bytes.new()
-            v.push_bytes(FOX_MULTIPART)
-            std.bytes.Bytes.into_vec(move v)
+            FOX_MULTIPART
         } else {
-            let v = std.bytes.Bytes.new()
-            v.push_bytes(seg_msg)
-            std.bytes.Bytes.into_vec(move v)
+            seg_msg.view_of()
         }
         let cut = (rng_next(mut rng) >> 32) % (base.len() + 1)
         let msg = std.bytes.Bytes.with_capacity(cut)
         if cut > 0 {
-            msg.push_bytes(base.view_of()[0..cut])
+            msg.push_bytes(base[0..cut])
         }
         let flips = (rng_next(mut rng) >> 32) % 4
         for _ in 0..flips {
@@ -694,6 +666,8 @@ test "fuzz untrusted ZGFX decompression never traps" (seed: u64, mut t: std.Tape
     let raw = t.bytes(128)
     let z = Decompressor.new()
     let out = std.bytes.Bytes.new()
-    let _ = (try z.decompress_into(raw.view_of(), mut out)).is_ok()
-    assert true
+    if (try z.decompress_into(raw.view_of(), mut out)) is .Ok(n) {
+        assert out.len() == n
+    }
+    assert z.pos() < HISTORY_SIZE
 }

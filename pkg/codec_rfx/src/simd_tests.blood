@@ -69,6 +69,31 @@ priv fn ref_unmap_sign(code: u32) -> i16 fails { Error } {
     unmap_sign_i16(code)
 }
 
+priv fn ref_read_gr_code(
+    mut r: RefBitReader,
+    data: [u8],
+    mut krp: u32,
+    mut kr: u32,
+    max_code: u64,
+) -> Option<u32> fails { Error } {
+    let gvk = ref_run(mut r, data, 1)
+    if ref_left(r) < 1 { return .None }
+    r.pos += 1
+    if ref_left(r) < kr.to_u64() { return .None }
+    let rem = ref_read(mut r, data, kr.to_u64())
+    if gvk > (max_code >> kr.to_u64()) { fail .RlgrDecode }
+    let code = (gvk.to_u32() << kr) | rem
+    if code.to_u64() > max_code { fail .RlgrDecode }
+    if gvk == 0 {
+        if krp > 2 { krp -= 2 } else { krp = 0 }
+    } else if gvk != 1 {
+        krp += gvk.to_u32()
+        if krp > KP_MAX { krp = KP_MAX }
+    }
+    kr = krp >> LS_GR
+    .Some(code)
+}
+
 priv fn rlgr_decode_ref(mode: u8, data: [u8], mut out: [i16]) fails { Error } {
     if out.len() < TILE_PIXELS || data.len() == 0 {
         fail .RlgrDecode
@@ -104,20 +129,7 @@ priv fn rlgr_decode_ref(mode: u8, data: [u8], mut out: [i16]) fails { Error } {
             run += ref_read(mut r, data, k.to_u64()).to_u64()
             if ref_left(r) < 1 { break }
             let sign = ref_read(mut r, data, 1)
-            let gvk = ref_run(mut r, data, 1)
-            if ref_left(r) < 1 { break }
-            r.pos += 1
-            if ref_left(r) < kr.to_u64() { break }
-            let rem = ref_read(mut r, data, kr.to_u64())
-            if gvk > 0xFFFF { gvk = 0xFFFF }
-            let code = (gvk.to_u32() << kr) | rem
-            if gvk == 0 {
-                if krp > 2 { krp -= 2 } else { krp = 0 }
-            } else if gvk != 1 {
-                krp += gvk.to_u32()
-                if krp > KP_MAX { krp = KP_MAX }
-            }
-            kr = krp >> LS_GR
+            let .Some(code) = ref_read_gr_code(mut r, data, mut krp, mut kr, 0x7FFEu64)? else { break }
             if kp > DN_GR { kp -= DN_GR } else { kp = 0 }
             k = kp >> LS_GR
             if code + 1 > 0x7FFF { fail .RlgrDecode }
@@ -135,20 +147,8 @@ priv fn rlgr_decode_ref(mode: u8, data: [u8], mut out: [i16]) fails { Error } {
             continue
         }
 
-        let gvk = ref_run(mut r, data, 1)
-        if ref_left(r) < 1 { break }
-        r.pos += 1
-        if ref_left(r) < kr.to_u64() { break }
-        let rem = ref_read(mut r, data, kr.to_u64())
-        if gvk > 0xFFFF { gvk = 0xFFFF }
-        let code = (gvk.to_u32() << kr) | rem
-        if gvk == 0 {
-            if krp > 2 { krp -= 2 } else { krp = 0 }
-        } else if gvk != 1 {
-            krp += gvk.to_u32()
-            if krp > KP_MAX { krp = KP_MAX }
-        }
-        kr = krp >> LS_GR
+        let max_code: u64 = if mode == RLGR3 { 0x1FFFCu64 } else { 0xFFFEu64 }
+        let .Some(code) = ref_read_gr_code(mut r, data, mut krp, mut kr, max_code)? else { break }
 
         if mode == RLGR3 {
             let nb = bit_len_u32(code)
@@ -212,12 +212,6 @@ priv fn ycbcr_to_rgba_ref(y: [i16], cb: [i16], cr: [i16], mut out: [u8]) {
     }
 }
 
-priv fn make_i16_vec(n: u64, init: i16) -> Vec<i16> {
-    let v = Vec.with_capacity<i16>(n)
-    for _ in 0..n { v.push(init) }
-    v
-}
-
 priv fn assert_slice_i16_eq(a: [i16], b: [i16]) {
     assert a.len() == b.len()
     for i in 0..a.len() {
@@ -237,9 +231,9 @@ test "SIMD kernels match scalar references bit-exactly" {
 
     // 1. ycbcr_to_rgba_simd vs ycbcr_to_rgba_scalar
     let rng1: u64 = 401
-    let y = make_i16_vec(TILE_PIXELS, 0)
-    let cb = make_i16_vec(TILE_PIXELS, 0)
-    let cr = make_i16_vec(TILE_PIXELS, 0)
+    let y = zero_i16_vec(TILE_PIXELS)
+    let cb = zero_i16_vec(TILE_PIXELS)
+    let cr = zero_i16_vec(TILE_PIXELS)
     let got_px = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
     let want_px = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
     for iter in 0..60u64 {
@@ -264,8 +258,8 @@ test "SIMD kernels match scalar references bit-exactly" {
     }
 
     // 2. shl_i16_simd vs shl_i16_scalar (guards + n in {64, 256, 1024} + sh in 0..=16)
-    let small = make_i16_vec(63, 0)
-    let small_want = make_i16_vec(63, 0)
+    let small = zero_i16_vec(63)
+    let small_want = zero_i16_vec(63)
     for i in 0..63u64 {
         small[i] = (i + 1).to_i16()
         small_want[i] = (i + 1).to_i16()
@@ -278,8 +272,8 @@ test "SIMD kernels match scalar references bit-exactly" {
     let ns: [u64; 3] = [64, 256, 1024]
     for ni in 0..3u64 {
         let n = ns[ni]
-        let got_s = make_i16_vec(n, 0)
-        let want_s = make_i16_vec(n, 0)
+        let got_s = zero_i16_vec(n)
+        let want_s = zero_i16_vec(n)
         for sh in 0..=16u64 {
             for i in 0..n {
                 let v = if i < 12 { extremes[i] } else { test_rng_i16(mut rng2) }
@@ -293,8 +287,8 @@ test "SIMD kernels match scalar references bit-exactly" {
     }
 
     // 3. idwt_vertical_simd vs idwt_vertical_scalar (guards + sw in {8, 16, 32})
-    let dummy = make_i16_vec(64, 0)
-    let dummy_want = make_i16_vec(64, 0)
+    let dummy = zero_i16_vec(64)
+    let dummy_want = zero_i16_vec(64)
     for i in 0..64u64 {
         let v = (i.to_i32() - 32).to_i16()
         dummy[i] = v
@@ -315,10 +309,10 @@ test "SIMD kernels match scalar references bit-exactly" {
         let tw = sw * 2
         let half = sw * tw
         let tot = tw * tw
-        let l_dst = make_i16_vec(half, 0)
-        let h_dst = make_i16_vec(half, 0)
-        let got_v = make_i16_vec(tot, 0)
-        let want_v = make_i16_vec(tot, 0)
+        let l_dst = zero_i16_vec(half)
+        let h_dst = zero_i16_vec(half)
+        let got_v = zero_i16_vec(tot)
+        let want_v = zero_i16_vec(tot)
         for iter in 0..50u64 {
             for i in 0..half {
                 if iter < 15 {
@@ -342,10 +336,10 @@ test "SIMD kernels match scalar references bit-exactly" {
         let tw = sw * 2
         let n2 = sw * sw
         let half = sw * tw
-        let low = make_i16_vec(n2, 0)
-        let high = make_i16_vec(n2, 0)
-        let got_h = make_i16_vec(half, 0)
-        let want_h = make_i16_vec(half, 0)
+        let low = zero_i16_vec(n2)
+        let high = zero_i16_vec(n2)
+        let got_h = zero_i16_vec(half)
+        let want_h = zero_i16_vec(half)
         for iter in 0..50u64 {
             for i in 0..n2 {
                 if iter < 15 {
@@ -365,9 +359,9 @@ test "SIMD kernels match scalar references bit-exactly" {
 
 test "ycbcr_to_rgba matches reference" {
     let rng: u64 = 1
-    let y = make_i16_vec(TILE_PIXELS, 0)
-    let cb = make_i16_vec(TILE_PIXELS, 0)
-    let cr = make_i16_vec(TILE_PIXELS, 0)
+    let y = zero_i16_vec(TILE_PIXELS)
+    let cb = zero_i16_vec(TILE_PIXELS)
+    let cr = zero_i16_vec(TILE_PIXELS)
     let a = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
     let b = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
     for iter in 0..50u64 {
@@ -392,7 +386,7 @@ test "ycbcr_to_rgba matches reference" {
 }
 
 test "rlgr3 code FFFF parity" {
-    let inp = make_i16_vec(TILE_PIXELS, 0)
+    let inp = zero_i16_vec(TILE_PIXELS)
     inp[0] = 1
     inp[1] = 1
     inp[2] = 16
@@ -404,8 +398,8 @@ test "rlgr3 code FFFF parity" {
         inp[i] = 1
     }
     let enc = rlgr_encode_test(RLGR3, inp)
-    let got = make_i16_vec(TILE_PIXELS, 0)
-    let want = make_i16_vec(TILE_PIXELS, 0)
+    let got = zero_i16_vec(TILE_PIXELS)
+    let want = zero_i16_vec(TILE_PIXELS)
     rlgr_decode(RLGR3, enc, mut got.slice_mut(0, TILE_PIXELS))?
     rlgr_decode_ref(RLGR3, enc, mut want.slice_mut(0, TILE_PIXELS))?
     assert_slice_i16_eq(got, want)
@@ -455,9 +449,9 @@ priv enum RlgrOutcome {
 
 test "rlgr_decode matches rlgr_decode_ref on seeded corpus" {
     let rng: u64 = 3
-    let a = make_i16_vec(TILE_PIXELS, 0)
-    let b = make_i16_vec(TILE_PIXELS, 0)
-    let c = make_i16_vec(TILE_PIXELS, 0)
+    let a = zero_i16_vec(TILE_PIXELS)
+    let b = zero_i16_vec(TILE_PIXELS)
+    let c = zero_i16_vec(TILE_PIXELS)
     let modes: [u8; 2] = [RLGR1, RLGR3]
 
     for it in 0..600u64 {
@@ -528,137 +522,108 @@ priv struct RlgrInput {
     priv data_len: u64
 }
 
+priv fn run_ycbcr_case(s: SimdSeed, use_simd: bool) -> Vec<u8> {
+    let rng = s.seed
+    let y = zero_i16_vec(TILE_PIXELS)
+    let cb = zero_i16_vec(TILE_PIXELS)
+    let cr = zero_i16_vec(TILE_PIXELS)
+    for i in 0..TILE_PIXELS {
+        y[i] = test_rng_i16(mut rng)
+        cb[i] = test_rng_i16(mut rng)
+        cr[i] = test_rng_i16(mut rng)
+    }
+    let out = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
+    if use_simd {
+        ycbcr_to_rgba_simd(y, cb, cr, mut out.slice_mut(0, TILE_RGBA_SIZE))
+    } else {
+        ycbcr_to_rgba_scalar(y, cb, cr, mut out.slice_mut(0, TILE_RGBA_SIZE))
+    }
+    out
+}
+
+priv fn run_rfx_shl_case(s: SimdSeed, use_simd: bool) -> Vec<i16> {
+    let ns: [u64; 3] = [64, 256, 1024]
+    let n = ns[s.sw_idx]
+    let rng = s.seed
+    let buf = zero_i16_vec(n)
+    for i in 0..n { buf[i] = test_rng_i16(mut rng) }
+    if use_simd {
+        shl_i16_simd(mut buf.slice_mut(0, n), n, s.shift)
+    } else {
+        shl_i16_scalar(mut buf.slice_mut(0, n), n, s.shift)
+    }
+    buf
+}
+
+priv fn run_idwt_pair_case(s: SimdSeed, horiz: bool, use_simd: bool) -> Vec<i16> {
+    let sws: [u64; 3] = [8, 16, 32]
+    let sw = sws[s.sw_idx]
+    let in_len = if horiz { sw * sw } else { sw * (sw * 2) }
+    let out_len = if horiz { sw * (sw * 2) } else { in_len * 2 }
+    let rng = s.seed
+    let l = zero_i16_vec(in_len)
+    let h = zero_i16_vec(in_len)
+    for i in 0..in_len {
+        l[i] = test_rng_i16(mut rng)
+        h[i] = test_rng_i16(mut rng)
+    }
+    let out = zero_i16_vec(out_len)
+    if horiz {
+        if use_simd {
+            idwt_horiz_rows_simd(l, h, mut out.slice_mut(0, out_len), sw)
+        } else {
+            idwt_horiz_rows_scalar(l, h, mut out.slice_mut(0, out_len), sw)
+        }
+    } else if use_simd {
+        idwt_vertical_simd(l, h, mut out.slice_mut(0, out_len), sw)
+    } else {
+        idwt_vertical_scalar(l, h, mut out.slice_mut(0, out_len), sw)
+    }
+    out
+}
+
+priv fn run_rlgr_case(inp: RlgrInput, use_fast: bool) -> RlgrOutcome {
+    let rng = inp.data_seed
+    let b = std.bytes.Bytes.with_capacity(inp.data_len)
+    for _ in 0..inp.data_len { b.push_byte(test_rng_u64(mut rng, 256).to_u8()) }
+    let out = zero_i16_vec(TILE_PIXELS)
+    try {
+        if use_fast {
+            rlgr_decode(inp.mode, b, mut out.slice_mut(0, TILE_PIXELS))?
+        } else {
+            rlgr_decode_ref(inp.mode, b, mut out.slice_mut(0, TILE_PIXELS))?
+        }
+        RlgrOutcome.Ok { coeffs: out }
+    } catch {
+        e => RlgrOutcome.Err(e),
+    }
+}
+
 test "verify.compare SIMD kernels and RLGR against scalar references" {
     verify.compare(
         verify.TrialOptions { seed: 501, trials: 40, name: "rfx_ycbcr_simd_vs_scalar" },
         { mut t => SimdSeed { seed: t.draw<u64>(), sw_idx: 0, shift: 0 } },
-        { s =>
-            let rng = s.seed
-            let y = make_i16_vec(TILE_PIXELS, 0)
-            let cb = make_i16_vec(TILE_PIXELS, 0)
-            let cr = make_i16_vec(TILE_PIXELS, 0)
-            for i in 0..TILE_PIXELS {
-                y[i] = test_rng_i16(mut rng)
-                cb[i] = test_rng_i16(mut rng)
-                cr[i] = test_rng_i16(mut rng)
-            }
-            let out = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
-            ycbcr_to_rgba_simd(y, cb, cr, mut out.slice_mut(0, TILE_RGBA_SIZE))
-            out
-        },
-        { s =>
-            let rng = s.seed
-            let y = make_i16_vec(TILE_PIXELS, 0)
-            let cb = make_i16_vec(TILE_PIXELS, 0)
-            let cr = make_i16_vec(TILE_PIXELS, 0)
-            for i in 0..TILE_PIXELS {
-                y[i] = test_rng_i16(mut rng)
-                cb[i] = test_rng_i16(mut rng)
-                cr[i] = test_rng_i16(mut rng)
-            }
-            let out = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(TILE_RGBA_SIZE))
-            ycbcr_to_rgba_scalar(y, cb, cr, mut out.slice_mut(0, TILE_RGBA_SIZE))
-            out
-        },
+        { s => run_ycbcr_case(s, true) },
+        { s => run_ycbcr_case(s, false) },
     )
-
     verify.compare(
         verify.TrialOptions { seed: 502, trials: 40, name: "rfx_shl_simd_vs_scalar" },
         { mut t => SimdSeed { seed: t.draw<u64>(), sw_idx: t.draw<u64>() % 3, shift: t.draw<u64>() % 17 } },
-        { s =>
-            let ns: [u64; 3] = [64, 256, 1024]
-            let n = ns[s.sw_idx]
-            let rng = s.seed
-            let buf = make_i16_vec(n, 0)
-            for i in 0..n { buf[i] = test_rng_i16(mut rng) }
-            shl_i16_simd(mut buf.slice_mut(0, n), n, s.shift)
-            buf
-        },
-        { s =>
-            let ns: [u64; 3] = [64, 256, 1024]
-            let n = ns[s.sw_idx]
-            let rng = s.seed
-            let buf = make_i16_vec(n, 0)
-            for i in 0..n { buf[i] = test_rng_i16(mut rng) }
-            shl_i16_scalar(mut buf.slice_mut(0, n), n, s.shift)
-            buf
-        },
+        { s => run_rfx_shl_case(s, true) },
+        { s => run_rfx_shl_case(s, false) },
     )
-
     verify.compare(
         verify.TrialOptions { seed: 503, trials: 40, name: "rfx_idwt_vert_simd_vs_scalar" },
         { mut t => SimdSeed { seed: t.draw<u64>(), sw_idx: t.draw<u64>() % 3, shift: 0 } },
-        { s =>
-            let sws: [u64; 3] = [8, 16, 32]
-            let sw = sws[s.sw_idx]
-            let half = sw * (sw * 2)
-            let tot = half * 2
-            let rng = s.seed
-            let l = make_i16_vec(half, 0)
-            let h = make_i16_vec(half, 0)
-            for i in 0..half {
-                l[i] = test_rng_i16(mut rng)
-                h[i] = test_rng_i16(mut rng)
-            }
-            let out = make_i16_vec(tot, 0)
-            idwt_vertical_simd(l, h, mut out.slice_mut(0, tot), sw)
-            out
-        },
-        { s =>
-            let sws: [u64; 3] = [8, 16, 32]
-            let sw = sws[s.sw_idx]
-            let half = sw * (sw * 2)
-            let tot = half * 2
-            let rng = s.seed
-            let l = make_i16_vec(half, 0)
-            let h = make_i16_vec(half, 0)
-            for i in 0..half {
-                l[i] = test_rng_i16(mut rng)
-                h[i] = test_rng_i16(mut rng)
-            }
-            let out = make_i16_vec(tot, 0)
-            idwt_vertical_scalar(l, h, mut out.slice_mut(0, tot), sw)
-            out
-        },
+        { s => run_idwt_pair_case(s, false, true) },
+        { s => run_idwt_pair_case(s, false, false) },
     )
-
     verify.compare(
         verify.TrialOptions { seed: 504, trials: 40, name: "rfx_idwt_horiz_simd_vs_scalar" },
         { mut t => SimdSeed { seed: t.draw<u64>(), sw_idx: t.draw<u64>() % 3, shift: 0 } },
-        { s =>
-            let sws: [u64; 3] = [8, 16, 32]
-            let sw = sws[s.sw_idx]
-            let n2 = sw * sw
-            let half = sw * (sw * 2)
-            let rng = s.seed
-            let l = make_i16_vec(n2, 0)
-            let h = make_i16_vec(n2, 0)
-            for i in 0..n2 {
-                l[i] = test_rng_i16(mut rng)
-                h[i] = test_rng_i16(mut rng)
-            }
-            let out = make_i16_vec(half, 0)
-            idwt_horiz_rows_simd(l, h, mut out.slice_mut(0, half), sw)
-            out
-        },
-        { s =>
-            let sws: [u64; 3] = [8, 16, 32]
-            let sw = sws[s.sw_idx]
-            let n2 = sw * sw
-            let half = sw * (sw * 2)
-            let rng = s.seed
-            let l = make_i16_vec(n2, 0)
-            let h = make_i16_vec(n2, 0)
-            for i in 0..n2 {
-                l[i] = test_rng_i16(mut rng)
-                h[i] = test_rng_i16(mut rng)
-            }
-            let out = make_i16_vec(half, 0)
-            idwt_horiz_rows_scalar(l, h, mut out.slice_mut(0, half), sw)
-            out
-        },
+        { s => run_idwt_pair_case(s, true, true) },
+        { s => run_idwt_pair_case(s, true, false) },
     )
-
     verify.compare(
         verify.TrialOptions { seed: 505, trials: 60, name: "rfx_rlgr_fast_vs_ref" },
         { mut t =>
@@ -666,29 +631,7 @@ test "verify.compare SIMD kernels and RLGR against scalar references" {
             let dlen = 1 + (t.draw<u64>() % 96)
             RlgrInput { mode, data_seed: t.draw<u64>(), data_len: dlen }
         },
-        { inp =>
-            let rng = inp.data_seed
-            let b = std.bytes.Bytes.with_capacity(inp.data_len)
-            for _ in 0..inp.data_len { b.push_byte(test_rng_u64(mut rng, 256).to_u8()) }
-            let out = make_i16_vec(TILE_PIXELS, 0)
-            try {
-                rlgr_decode(inp.mode, b, mut out.slice_mut(0, TILE_PIXELS))?
-                RlgrOutcome.Ok { coeffs: out }
-            } catch {
-                e => RlgrOutcome.Err(e),
-            }
-        },
-        { inp =>
-            let rng = inp.data_seed
-            let b = std.bytes.Bytes.with_capacity(inp.data_len)
-            for _ in 0..inp.data_len { b.push_byte(test_rng_u64(mut rng, 256).to_u8()) }
-            let out = make_i16_vec(TILE_PIXELS, 0)
-            try {
-                rlgr_decode_ref(inp.mode, b, mut out.slice_mut(0, TILE_PIXELS))?
-                RlgrOutcome.Ok { coeffs: out }
-            } catch {
-                e => RlgrOutcome.Err(e),
-            }
-        },
+        { inp => run_rlgr_case(inp, true) },
+        { inp => run_rlgr_case(inp, false) },
     )
 }

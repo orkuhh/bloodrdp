@@ -143,11 +143,6 @@ pub struct MonitorLayoutPdu {
     pub monitors: Vec<MonitorDef>
 }
 
-/// Creates a `MonitorLayoutPdu` taking ownership of `monitors`.
-pub fn MonitorLayoutPdu.new(move monitors: Vec<MonitorDef>) -> MonitorLayoutPdu {
-    MonitorLayoutPdu { monitors }
-}
-
 /// Creates a `MonitorLayoutPdu` with a single primary landscape monitor at 100% scaling.
 pub fn MonitorLayoutPdu.single(width: u32, height: u32) -> MonitorLayoutPdu {
     MonitorLayoutPdu {

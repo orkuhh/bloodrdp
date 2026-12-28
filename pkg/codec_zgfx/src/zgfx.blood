@@ -102,58 +102,15 @@ pub fn Decompressor.new() -> Decompressor {
     }
 }
 
-/// Creates a lazy ZGFX decompressor with no allocated history until first decompression.
-pub fn Decompressor.empty() -> Decompressor {
-    Decompressor {
-        history: std.bytes.Bytes.new(),
-        pos: 0,
-    }
-}
-
 /// Returns the current ring-buffer write position.
 pub fn Decompressor.pos(z: Decompressor) -> u64 {
     z.pos
 }
 
-/// Returns the allocated history buffer length (0 before initialization, `HISTORY_SIZE` after).
-pub fn Decompressor.history_len(z: Decompressor) -> u64 {
-    z.history.len()
-}
-
-/// Reads byte `i` from the history buffer.
-pub fn Decompressor.history_byte(z: Decompressor, i: u64) -> u8 {
-    z.history.byte(i)
-}
-
 /// Clears the sliding history buffer and resets `pos` to 0 without reallocating.
-/// Safe to call on an uninitialized (`empty()`) decompressor without allocating.
 pub fn Decompressor.reset(mut z: Decompressor) {
-    let n = z.history.len()
-    if n >= HISTORY_SIZE {
-        let dst = z.history.slice_mut(0, HISTORY_SIZE)
-        let i: u64 = 0
-        let z32 = std.simd.u8x32.splat(0)
-        while i + 32 <= HISTORY_SIZE {
-            std.simd.u8x32.store(z32, mut dst, i)
-            i += 32
-        }
-        while i + 8 <= HISTORY_SIZE {
-            std.bytes.store_u64_le_slice(mut dst, i, 0)
-            i += 8
-        }
-        while i < HISTORY_SIZE {
-            dst[i] = 0
-            i += 1
-        }
-    }
+    fill_history_byte(mut z.history, 0, HISTORY_SIZE, 0)
     z.pos = 0
-}
-
-priv fn ensure_history(mut z: Decompressor) {
-    if z.history.len() < HISTORY_SIZE {
-        z.history = std.bytes.Bytes.zeroed(HISTORY_SIZE)
-        z.pos = 0
-    }
 }
 
 /// Decompresses an `RDP_SEGMENTED_DATA` message and returns the decoded bytes.
@@ -166,12 +123,14 @@ pub fn Decompressor.decompress(mut z: Decompressor, data: [u8]) -> Vec<u8> fails
 /// Appends the decompressed bytes of an `RDP_SEGMENTED_DATA` message to `out` and
 /// returns the number of bytes appended. Reusing `out` after `out.clear()` performs
 /// zero steady-state heap allocations once `out` has sufficient capacity.
+/// On `.Corrupt`, `out` and `z.pos` are rolled back; for multipart messages `z.history`
+/// contents past `z.pos` may have been overwritten, so call `reset()` before continuing
+/// across untrusted streams.
 pub fn Decompressor.decompress_into(
     mut z: Decompressor,
     data: [u8],
     mut out: std.bytes.Bytes,
 ) -> u64 fails { ZgfxError } {
-    ensure_history(mut z)
     if data.len() < 1 {
         fail .Corrupt
     }
@@ -183,28 +142,6 @@ pub fn Decompressor.decompress_into(
         return decompress_multipart_inner(mut z, data[1..data.len()], mut out, data.len())?
     }
     fail .Corrupt
-}
-
-/// Decodes a single `RDP8_BULK_ENCODED_DATA` segment (without the `0xE0` descriptor byte)
-/// and appends its bytes to `out`.
-pub fn Decompressor.decompress_single(
-    mut z: Decompressor,
-    seg: [u8],
-    mut out: std.bytes.Bytes,
-) -> u64 fails { ZgfxError } {
-    ensure_history(mut z)
-    decode_segment(mut z, seg, mut out, true)?
-}
-
-/// Decodes an `RDP_SEGMENTED_DATA` multipart payload (without the `0xE1` descriptor byte)
-/// and appends its bytes to `out`.
-pub fn Decompressor.decompress_multipart(
-    mut z: Decompressor,
-    body: [u8],
-    mut out: std.bytes.Bytes,
-) -> u64 fails { ZgfxError } {
-    ensure_history(mut z)
-    decompress_multipart_inner(mut z, body, mut out, body.len() + 1)?
 }
 
 priv fn decompress_multipart_inner(
@@ -517,14 +454,10 @@ priv fn decode_segment(
         fail .Corrupt
     }
     let total_bits_raw = body_len * 8
-    if pad > total_bits_raw {
-        fail .Corrupt
-    }
-
     let out_base = out.len()
     errdefer out.truncate(out_base)
 
-    let pos = if z.pos < HISTORY_SIZE { z.pos } else { 0 }
+    let pos = z.pos
     let unflushed_start = pos
     let unflushed_len: u64 = 0
     let seg_len: u64 = 0

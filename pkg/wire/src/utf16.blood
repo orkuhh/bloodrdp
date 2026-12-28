@@ -41,10 +41,11 @@ priv fn push_utf8_scalar(cp: u32, mut out: std.bytes.Bytes) {
     }
 }
 
-/// Decodes UTF-16LE bytes into a UTF-8 string, replacing unpaired surrogates with U+FFFD.
+/// Decodes UTF-16LE bytes into a UTF-8 string, replacing unpaired surrogates
+/// and any trailing odd byte with U+FFFD.
 pub fn decode_utf16_le(data: [u8]) -> str {
     let units = data.len() / 2
-    let out = std.bytes.Bytes.with_capacity(units)
+    let out = std.bytes.Bytes.with_capacity(units + (data.len() & 1))
     let i: u64 = 0
     while i < units {
         let u = std.bytes.load_u16_le(data, i * 2).to_u32()
@@ -67,6 +68,9 @@ pub fn decode_utf16_le(data: [u8]) -> str {
         } else {
             push_utf8_scalar(u, mut out)
         }
+    }
+    if (data.len() & 1) != 0 {
+        push_utf8_scalar(0xFFFD, mut out)
     }
     std.bytes.Bytes.into_str(move out) ?? ""
 }

@@ -3,7 +3,6 @@
 // Test: pkg/codec/src/codec_tests.blood#SIMD kernels match scalar references across edge lengths and extremes
 namespace codec
 
-// Clamping lookup table for YCoCg->RGB scalar paths: index = (512 + val) & 1023.
 priv fn clamp_byte_i32(v: i32) -> u8 {
     if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() }
 }
@@ -122,18 +121,6 @@ priv const SHUF_BGR24_HI4: [u8; 16] = [
 ]
 priv const ALPHA_MASK_16: [u8; 16] = [
     0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
-]
-priv const SHUF_EVEN_16: [u8; 16] = [
-    0, 2, 4, 6, 8, 10, 12, 14, 255, 255, 255, 255, 255, 255, 255, 255,
-]
-priv const SHUF_ODD_16: [u8; 16] = [
-    1, 3, 5, 7, 9, 11, 13, 15, 255, 255, 255, 255, 255, 255, 255, 255,
-]
-priv const SHUF_EVEN_HI_16: [u8; 16] = [
-    255, 255, 255, 255, 255, 255, 255, 255, 0, 2, 4, 6, 8, 10, 12, 14,
-]
-priv const SHUF_ODD_HI_16: [u8; 16] = [
-    255, 255, 255, 255, 255, 255, 255, 255, 1, 3, 5, 7, 9, 11, 13, 15,
 ]
 priv const SHUF_DUP_LO8: [u8; 16] = [
     0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7,
@@ -410,7 +397,7 @@ pub fn y_co_cg_420_row_opaque_scalar(
     shift8: u64,
     swap_rb: bool,
 ) {
-    if n16 == 0 || shift8 < 8 || shift8 > 15 { return }
+    if n16 == 0 || n16 > std.u64.MAX / 64 || shift8 < 8 || shift8 > 15 { return }
     let pixels = n16 * 16
     let cw = n16 * 8
     if y_row.len() < pixels || co_row.len() < cw || cg_row.len() < cw || out.len() < pixels * 4 {
@@ -478,7 +465,7 @@ pub fn y_co_cg_420_row_opaque_simd(
     shift8: u64,
     swap_rb: bool,
 ) {
-    if n16 == 0 || shift8 < 8 || shift8 > 15 { return }
+    if n16 == 0 || n16 > std.u64.MAX / 64 || shift8 < 8 || shift8 > 15 { return }
     let pixels = n16 * 16
     let cw = n16 * 8
     let row_bytes = pixels * 4
@@ -505,7 +492,7 @@ pub fn y_co_cg_420_row2_opaque_scalar(
     shift8: u64,
     swap_rb: bool,
 ) {
-    if n16 == 0 || shift8 < 8 || shift8 > 15 { return }
+    if n16 == 0 || n16 > std.u64.MAX / 64 || shift8 < 8 || shift8 > 15 { return }
     let pixels = n16 * 16
     let cw = n16 * 8
     if y_row0.len() < pixels || y_row1.len() < pixels || co_row.len() < cw || cg_row.len() < cw || out0.len() < pixels * 4 || out1.len() < pixels * 4 {
@@ -596,7 +583,7 @@ priv fn y_co_cg_420_row2_opaque_simd_at(
     shift8: u64,
     swap_rb: bool,
 ) {
-    if n16 == 0 || shift8 < 8 || shift8 > 15 { return }
+    if n16 == 0 || n16 > std.u64.MAX / 64 || shift8 < 8 || shift8 > 15 { return }
     let pixels = n16 * 16
     let cw = n16 * 8
     let row_bytes = pixels * 4
@@ -683,7 +670,7 @@ pub fn y_co_cg_420_row2_opaque_simd(
     shift8: u64,
     swap_rb: bool,
 ) {
-    if n16 == 0 || shift8 < 8 || shift8 > 15 { return }
+    if n16 == 0 || n16 > std.u64.MAX / 64 || shift8 < 8 || shift8 > 15 { return }
     let pixels = n16 * 16
     let cw = n16 * 8
     let row_bytes = pixels * 4
@@ -719,7 +706,7 @@ pub fn y_co_cg_444_row_opaque_scalar(
     shift8: u64,
     swap_rb: bool,
 ) {
-    if n16 == 0 || shift8 < 8 || shift8 > 15 { return }
+    if n16 == 0 || n16 > std.u64.MAX / 64 || shift8 < 8 || shift8 > 15 { return }
     let pixels = n16 * 16
     if y_row.len() < pixels || co_row.len() < pixels || cg_row.len() < pixels || out.len() < pixels * 4 {
         return
@@ -764,7 +751,7 @@ pub fn y_co_cg_444_row_opaque_simd(
     shift8: u64,
     swap_rb: bool,
 ) {
-    if n16 == 0 || shift8 < 8 || shift8 > 15 { return }
+    if n16 == 0 || n16 > std.u64.MAX / 64 || shift8 < 8 || shift8 > 15 { return }
     let pixels = n16 * 16
     let row_bytes = pixels * 4
     if y_row.len() < pixels || co_row.len() < pixels || cg_row.len() < pixels || out.len() < row_bytes {
@@ -786,7 +773,7 @@ pub fn y_co_cg_444_row_opaque_simd(
 
 /// Scalar reference packing `n16 * 16` planar R, G, B bytes into opaque interleaved RGBA.
 pub fn planar_rgb_row_opaque_scalar(r_row: [u8], g_row: [u8], b_row: [u8], mut out: [u8], n16: u64) {
-    if n16 == 0 { return }
+    if n16 == 0 || n16 > std.u64.MAX / 64 { return }
     let pixels = n16 * 16
     if r_row.len() < pixels || g_row.len() < pixels || b_row.len() < pixels || out.len() < pixels * 4 {
         return
@@ -1017,7 +1004,7 @@ priv fn y_co_cg_420_row2_alpha_simd_at(
 
 /// Packs `n16 * 16` planar R, G, B bytes into opaque interleaved RGBA using `std.simd`.
 pub fn planar_rgb_row_opaque_simd(r_row: [u8], g_row: [u8], b_row: [u8], mut out: [u8], n16: u64) {
-    if n16 == 0 { return }
+    if n16 == 0 || n16 > std.u64.MAX / 64 { return }
     let pixels = n16 * 16
     let row_bytes = pixels * 4
     if r_row.len() < pixels || g_row.len() < pixels || b_row.len() < pixels || out.len() < row_bytes {
@@ -1030,7 +1017,7 @@ pub fn planar_rgb_row_opaque_simd(r_row: [u8], g_row: [u8], b_row: [u8], mut out
 
 /// Scalar reference converting `n8 * 8` BGRA32 pixels to opaque RGBA32.
 pub fn bgra32_to_rgba_scalar(src: [u8], mut dst: [u8], n8: u64) {
-    if n8 == 0 { return }
+    if n8 == 0 || n8 > std.u64.MAX / 32 { return }
     let nbytes = n8 * 32
     if src.len() < nbytes || dst.len() < nbytes { return }
     let i: u64 = 0
@@ -1065,7 +1052,7 @@ priv fn bgra32_to_rgba_simd_inner(src_s: [u8], mut dst_s: [u8], n8: u64) {
 
 /// Converts `n8 * 8` BGRA32 pixels to opaque RGBA32 using `std.simd` `u8x32.swizzle` (2x unrolled).
 pub fn bgra32_to_rgba_simd(src: [u8], mut dst: [u8], n8: u64) {
-    if n8 == 0 { return }
+    if n8 == 0 || n8 > std.u64.MAX / 32 { return }
     let nbytes = n8 * 32
     if src.len() < nbytes || dst.len() < nbytes { return }
     bgra32_to_rgba_simd_inner(src[0..nbytes], mut dst[0..nbytes], n8)
@@ -1075,7 +1062,7 @@ pub fn bgra32_to_rgba_simd(src: [u8], mut dst: [u8], n8: u64) {
 
 /// Scalar reference converting `n4 * 4` BGR24 pixels to opaque RGBA32.
 pub fn bgr24_to_rgba_scalar(src: [u8], mut dst: [u8], n4: u64) {
-    if n4 == 0 { return }
+    if n4 == 0 || n4 > std.u64.MAX / 16 { return }
     let src_bytes = n4 * 12
     let dst_bytes = n4 * 16
     if src.len() < src_bytes || dst.len() < dst_bytes { return }
@@ -1115,7 +1102,7 @@ priv fn bgr24_to_rgba_16_inner(src_s: [u8], mut dst_s: [u8], n16: u64)
 
 /// Converts `n4 * 4` BGR24 pixels to opaque RGBA32 using 3-load non-overlapping `u8x16.alignr`+`swizzle`.
 pub fn bgr24_to_rgba_simd(src: [u8], mut dst: [u8], n4: u64) {
-    if n4 == 0 { return }
+    if n4 == 0 || n4 > std.u64.MAX / 16 { return }
     let src_bytes = n4 * 12
     let dst_bytes = n4 * 16
     if src.len() < src_bytes || dst.len() < dst_bytes { return }
@@ -1153,7 +1140,7 @@ pub fn bgr24_to_rgba_simd(src: [u8], mut dst: [u8], n4: u64) {
 
 /// Scalar reference converting `n16 * 16` RGB565 pixels to opaque RGBA32.
 pub fn rgb565_to_rgba_scalar(src: [u8], mut dst: [u8], n16: u64) {
-    if n16 == 0 { return }
+    if n16 == 0 || n16 > std.u64.MAX / 64 { return }
     let pixels = n16 * 16
     if src.len() < pixels * 2 || dst.len() < pixels * 4 { return }
     for i in 0..pixels {
@@ -1212,7 +1199,7 @@ priv fn rgb565_to_rgba_simd_inner(src_s: [u8], mut dst_s: [u8], n16: u64)
 
 /// Converts `n16 * 16` RGB565 pixels to opaque RGBA32 using portable `u16x16` SIMD bit ops.
 pub fn rgb565_to_rgba_simd(src: [u8], mut dst: [u8], n16: u64) {
-    if n16 == 0 { return }
+    if n16 == 0 || n16 > std.u64.MAX / 64 { return }
     let src_bytes = n16 * 32
     let dst_bytes = n16 * 64
     if src.len() < src_bytes || dst.len() < dst_bytes { return }
@@ -1223,7 +1210,7 @@ pub fn rgb565_to_rgba_simd(src: [u8], mut dst: [u8], n16: u64) {
 
 /// Scalar reference converting `n16 * 16` RGB555 pixels to opaque RGBA32 (bit 15 ignored).
 pub fn rgb555_to_rgba_scalar(src: [u8], mut dst: [u8], n16: u64) {
-    if n16 == 0 { return }
+    if n16 == 0 || n16 > std.u64.MAX / 64 { return }
     let pixels = n16 * 16
     if src.len() < pixels * 2 || dst.len() < pixels * 4 { return }
     for i in 0..pixels {
@@ -1279,7 +1266,7 @@ priv fn rgb555_to_rgba_simd_inner(src_s: [u8], mut dst_s: [u8], n16: u64)
 
 /// Converts `n16 * 16` RGB555 pixels to opaque RGBA32 using portable `u16x16` SIMD bit ops (bit 15 ignored).
 pub fn rgb555_to_rgba_simd(src: [u8], mut dst: [u8], n16: u64) {
-    if n16 == 0 { return }
+    if n16 == 0 || n16 > std.u64.MAX / 64 { return }
     let src_bytes = n16 * 32
     let dst_bytes = n16 * 64
     if src.len() < src_bytes || dst.len() < dst_bytes { return }
@@ -1294,7 +1281,7 @@ pub fn rgb555_to_rgba_simd(src: [u8], mut dst: [u8], n16: u64) {
 @overflow(wrap)
 pub fn planar_decode_delta_rows_scalar(src: [u8], mut dst: [u8], w: u64, rows: u64) -> i64 {
     if w == 0 || rows == 0 { return 0 }
-    if rows > std.u64.MAX / w || (rows + 1) * w > dst.len() { return -1 }
+    if rows >= std.u64.MAX / w || (rows + 1) * w > dst.len() { return -1 }
     let src_len = src.len()
     let pos: u64 = 0
     for y in 0..rows {
@@ -1344,7 +1331,6 @@ priv fn planar_decode_delta_rows_simd_inner(src: [u8], mut dst: [u8], w: u64, ro
     let pos: u64 = 0
     let one = std.simd.u8x16.splat(1)
     let zero = std.simd.u8x16.splat(0)
-    let s1 = std.simd.u8x16.splat(1)
     for y in 0..rows {
         let prev_off = y * w
         let row_off = prev_off + w
@@ -1367,7 +1353,7 @@ priv fn planar_decode_delta_rows_simd_inner(src: [u8], mut dst: [u8], w: u64, ro
                     let p = std.simd.u8x16.load(dst, prev_off + x)
                     let odd = v & one
                     let neg_mask = std.simd.u8x16.wrapping_sub(zero, odd)
-                    let deltas = (v >> s1) ^ neg_mask
+                    let deltas = (v >> one) ^ neg_mask
                     std.simd.u8x16.store(std.simd.u8x16.wrapping_add(p, deltas), mut dst, row_off + x)
                 } else {
                     for k in 0..raw {

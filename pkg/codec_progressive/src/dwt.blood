@@ -68,41 +68,6 @@ pub fn inverse_dwt_extrapolate(mut buf: [i16], mut tmp: [i16])
     idwt_vertical_extrapolate(tmp[0..2112], tmp[2112..4096], mut buf[0..4096], 33, 31, 64)
 }
 
-/// Decodes one level (`1`, `2`, or `3`) of the reduce-extrapolate 2D DWT.
-@inline
-pub fn idwt_block_extrapolate(mut buf: [i16], mut tmp: [i16], level: u64) {
-    if level == 0 || level > 3 {
-        return
-    }
-    let n_l = (64u64 >> level) + 1
-    let n_h: u64 = if level == 1 {
-        31
-    } else {
-        (64u64 + (1u64 << (level - 1))) >> level
-    }
-    let step = n_l + n_h
-    let n_hl = n_h * n_l
-    let n_hh = n_h * n_h
-    let n_ll = n_l * n_l
-    let tot = step * step
-    if buf.len() < tot || tmp.len() < tot {
-        return
-    }
-
-    let l_len = n_l * step
-    let hl_end = n_hl
-    let lh_end = 2 * n_hl
-    let hh_end = lh_end + n_hh
-    let ll_end = hh_end + n_ll
-
-    // Horizontal: LL + HL -> L, LH + HH -> H.
-    idwt_horiz_ex_simd(buf[hh_end..ll_end], buf[0..hl_end], mut tmp[0..l_len], n_l, n_l, n_h)
-    idwt_horiz_ex_simd(buf[hl_end..lh_end], buf[lh_end..hh_end], mut tmp[l_len..tot], n_h, n_l, n_h)
-
-    // Vertical: L + H -> next level's LL at buf[0..tot].
-    idwt_vertical_extrapolate(tmp[0..l_len], tmp[l_len..tot], mut buf[0..tot], n_l, n_h, step)
-}
-
 /// Performs the row-major vertical reduce-extrapolate IDWT pass matching C truncation and clamping.
 pub fn idwt_vertical_extrapolate(
     l: [i16],
@@ -115,31 +80,15 @@ pub fn idwt_vertical_extrapolate(
     if n_h == 0 || step == 0 {
         return
     }
-    if step >= 16 {
+    let mid_tail_start: u64 = if step >= 16 {
         let vec_cols = step & ~15u64
         idwt_vertical_ex_mid_simd(l, h, mut out, n_h, step, vec_cols)
-        if vec_cols < step {
-            for x in vec_cols..step {
-                out[x] = clamp16(l[x].to_i32() - h[x].to_i32())
-            }
-            for j in 0..(n_h - 1) {
-                let l_off = (j + 1) * step
-                let hp_off = j * step
-                let hc_off = (j + 1) * step
-                let pe_off = (2 * j) * step
-                let odd_off = (2 * j + 1) * step
-                let ne_off = (2 * j + 2) * step
-                for x in vec_cols..step {
-                    let hp = h[hp_off + x].to_i32()
-                    let hc = h[hc_off + x].to_i32()
-                    let x2 = clamp16(l[l_off + x].to_i32() - trunc_div2(hp + hc))
-                    out[odd_off + x] = clamp16(trunc_div2(out[pe_off + x].to_i32() + x2.to_i32()) + 2 * hp)
-                    out[ne_off + x] = x2
-                }
-            }
-        }
+        vec_cols
     } else {
-        for x in 0..step {
+        0
+    }
+    if mid_tail_start < step {
+        for x in mid_tail_start..step {
             out[x] = clamp16(l[x].to_i32() - h[x].to_i32())
         }
         for j in 0..(n_h - 1) {
@@ -149,7 +98,7 @@ pub fn idwt_vertical_extrapolate(
             let pe_off = (2 * j) * step
             let odd_off = (2 * j + 1) * step
             let ne_off = (2 * j + 2) * step
-            for x in 0..step {
+            for x in mid_tail_start..step {
                 let hp = h[hp_off + x].to_i32()
                 let hc = h[hc_off + x].to_i32()
                 let x2 = clamp16(l[l_off + x].to_i32() - trunc_div2(hp + hc))

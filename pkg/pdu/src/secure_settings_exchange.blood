@@ -9,122 +9,14 @@ pub const INFO_FLAG_DISABLE_CTRL_ALT_DEL: u32 = 0x00000002
 pub const INFO_FLAG_AUTOLOGON: u32 = 0x00000008
 pub const INFO_FLAG_UNICODE: u32 = 0x00000010
 pub const INFO_FLAG_MAXIMIZE_SHELL: u32 = 0x00000020
-pub const INFO_FLAG_LOGON_NOTIFY: u32 = 0x00000040
 pub const INFO_FLAG_COMPRESSION: u32 = 0x00000080
 pub const INFO_FLAG_ENABLE_WINDOWS_KEY: u32 = 0x00000100
-pub const INFO_FLAG_REMOTE_CONSOLE_AUDIO: u32 = 0x00002000
-pub const INFO_FLAG_FORCE_ENCRYPTED_CS_PDU: u32 = 0x00004000
-pub const INFO_FLAG_RAIL: u32 = 0x00008000
 pub const INFO_FLAG_LOGON_ERRORS: u32 = 0x00010000
 pub const INFO_FLAG_MOUSE_HAS_WHEEL: u32 = 0x00020000
-pub const INFO_FLAG_PASSWORD_IS_SC_PIN: u32 = 0x00040000
-pub const INFO_FLAG_NO_AUDIO_PLAYBACK: u32 = 0x00080000
-pub const INFO_FLAG_USING_SAVED_CREDS: u32 = 0x00100000
-pub const INFO_FLAG_AUDIO_CAPTURE: u32 = 0x00200000
-pub const INFO_FLAG_VIDEO_DISABLE: u32 = 0x00400000
-pub const INFO_FLAG_HIDEF_RAIL_SUPPORTED: u32 = 0x02000000
 
 // Client Info compression type constants (MS-RDPBCGR 2.2.1.11.1.1).
 pub const COMPRESSION_TYPE_MASK: u32 = 0x00001E00
-pub const COMPRESSION_TYPE_8K: u32 = 0x0
 pub const COMPRESSION_TYPE_64K: u32 = 0x1
-pub const COMPRESSION_TYPE_RDP6: u32 = 0x2
-pub const COMPRESSION_TYPE_RDP61: u32 = 0x3
-
-// Extended Info performance flags (`PERF_*`, MS-RDPBCGR 2.2.1.11.1.1.1).
-pub const PERF_DISABLE_WALLPAPER: u32 = 0x00000001
-pub const PERF_DISABLE_FULLWINDOWDRAG: u32 = 0x00000002
-pub const PERF_DISABLE_MENUANIMATIONS: u32 = 0x00000004
-pub const PERF_DISABLE_THEMING: u32 = 0x00000008
-pub const PERF_DISABLE_CURSOR_SHADOW: u32 = 0x00000020
-pub const PERF_DISABLE_CURSORSETTINGS: u32 = 0x00000040
-pub const PERF_ENABLE_FONT_SMOOTHING: u32 = 0x00000080
-pub const PERF_ENABLE_DESKTOP_COMPOSITION: u32 = 0x00000100
-
-/// Windows `SYSTEMTIME` structure (MS-RDPBCGR 2.2.1.11.1.1.1).
-@derive(Copy, Eq, Show)
-pub struct SystemTime {
-    pub year: u16 = 0
-    pub month: u16 = 0
-    pub day_of_week: u16 = 0
-    pub day: u16 = 0
-    pub hour: u16 = 0
-    pub minute: u16 = 0
-    pub second: u16 = 0
-    pub milliseconds: u16 = 0
-}
-
-pub fn SystemTime.serialize_into(t: SystemTime, mut out: std.bytes.Bytes) {
-    out.push_u16_le(t.year)
-    out.push_u16_le(t.month)
-    out.push_u16_le(t.day_of_week)
-    out.push_u16_le(t.day)
-    out.push_u16_le(t.hour)
-    out.push_u16_le(t.minute)
-    out.push_u16_le(t.second)
-    out.push_u16_le(t.milliseconds)
-}
-
-pub fn SystemTime.serialize(t: SystemTime) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(16)
-    t.serialize_into(mut out)
-    std.bytes.Bytes.into_vec(move out)
-}
-
-/// Client time zone information (`TS_TIME_ZONE_INFORMATION`, 172 bytes).
-@derive(Eq, Show)
-pub struct TimeZoneInformation {
-    pub bias: u32 = 0
-    pub standard_name: [u8; 64] = [0; 64]
-    pub standard_date: SystemTime = SystemTime {}
-    pub standard_bias: u32 = 0
-    pub daylight_name: [u8; 64] = [0; 64]
-    pub daylight_date: SystemTime = SystemTime {}
-    pub daylight_bias: u32 = 0
-}
-
-pub fn TimeZoneInformation.serialize_into(tz: TimeZoneInformation, mut out: std.bytes.Bytes) {
-    out.push_u32_le(tz.bias)
-    out.push_bytes(tz.standard_name)
-    tz.standard_date.serialize_into(mut out)
-    out.push_u32_le(tz.standard_bias)
-    out.push_bytes(tz.daylight_name)
-    tz.daylight_date.serialize_into(mut out)
-    out.push_u32_le(tz.daylight_bias)
-}
-
-pub fn TimeZoneInformation.serialize(tz: TimeZoneInformation) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(172)
-    tz.serialize_into(mut out)
-    std.bytes.Bytes.into_vec(move out)
-}
-
-/// Address family values in `TS_EXTENDED_INFO_PACKET`.
-@derive(Copy, Eq, Show)
-pub enum AddressFamily {
-    /// `AF_INET` (`0x0002`).
-    Inet
-    /// `AF_INET6` (`0x0017`).
-    Inet6
-    /// Unknown address family code.
-    Unknown(u16)
-}
-
-pub fn AddressFamily.to_u16(f: AddressFamily) -> u16 {
-    match f {
-        .Inet => 0x0002,
-        .Inet6 => 0x0017,
-        .Unknown(v) => v,
-    }
-}
-
-pub fn AddressFamily.from_u16(v: u16) -> AddressFamily {
-    match v {
-        0x0002 => .Inet,
-        0x0017 => .Inet6,
-        _ => .Unknown(v),
-    }
-}
 
 /// Extended client info packet (`TS_EXTENDED_INFO_PACKET`, MS-RDPBCGR 2.2.1.11.1.1.1).
 @derive(Copy, Eq, Show)
@@ -133,7 +25,7 @@ pub struct ExtraInfo {
 }
 
 pub fn ExtraInfo.serialize_into(p: ExtraInfo, mut out: std.bytes.Bytes) {
-    out.push_u16_le(AddressFamily.to_u16(.Inet)) // ClientAddressFamily = AF_INET
+    out.push_u16_le(0x0002) // ClientAddressFamily = AF_INET
     out.push_u16_le(2)                           // cbClientAddress
     out.push_u16_le(0)                           // ClientAddress (UTF-16LE null)
     out.push_u16_le(2)                           // cbClientDir
@@ -143,14 +35,8 @@ pub fn ExtraInfo.serialize_into(p: ExtraInfo, mut out: std.bytes.Bytes) {
     out.push_u32_le(p.performance_flags)
 }
 
-pub fn ExtraInfo.serialize(p: ExtraInfo) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(190)
-    p.serialize_into(mut out)
-    std.bytes.Bytes.into_vec(move out)
-}
-
 /// Encodes an info string as null-terminated UTF-16LE, returning `(bytes, byte_len_without_nul)`.
-/// Matches Go's `encodeInfoString`: trims ASCII spaces only when `trim` is true (preserving
+/// Trims ASCII spaces only when `trim` is true (preserving
 /// password spaces) and caps the non-null payload to `0xFFFE` bytes without splitting surrogates.
 priv fn encode_info_string(s: str, trim: bool) -> (Vec<u8>, u16) {
     if s.len() == 0 {
@@ -219,6 +105,7 @@ pub fn InfoPacket.serialize(p: InfoPacket) -> Vec<u8> {
     out.push_bytes(domain)
     out.push_bytes(username)
     out.push_bytes(password)
+    std.Vec.zeroize(mut password)
     out.push_bytes(alt_shell)
     out.push_bytes(work_dir)
     p.extra_info.serialize_into(mut out)
@@ -257,7 +144,9 @@ pub fn ClientInfoPDU.new(domain: str, username: str, password: str) -> ClientInf
 
 /// Serializes the `ClientInfoPDU`, always prepending the `SEC_INFO_PKT` basic security header
 /// for XRDP/FreeRDP compatibility.
-pub fn ClientInfoPDU.serialize(pdu: ClientInfoPDU, _use_enhanced_security: bool) -> Vec<u8> {
+pub fn ClientInfoPDU.serialize(pdu: ClientInfoPDU) -> Vec<u8> {
     let info_data = pdu.info_packet.serialize()
-    wire.wrap_security_flag(SEC_INFO_PKT, info_data)
+    let wrapped = wire.wrap_security_flag(SEC_INFO_PKT, info_data)
+    std.Vec.zeroize(mut info_data)
+    wrapped
 }

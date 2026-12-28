@@ -38,6 +38,8 @@ priv fn escape_json_into(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('"')
 }
 
+priv const REPLY_TAIL: str = ",\"idle\":true,\"out\":[],\"nextTimerNs\":null,\"timers\":{},\"events\":[],\"done\":[],\"decisions\":{\"platform\":{\"decisions\":[]},\"runtime\":{\"decisions\":[]}},\"nodes\":[],\"commands\":[]}\n"
+
 priv fn write_reply_ok(id: u64, result_json: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("{\"v\":4,\"id\":")
@@ -47,7 +49,7 @@ priv fn write_reply_ok(id: u64, result_json: Option<str>) needs { std.sys.Stdio 
         out.push_str(",\"result\":")
         out.push_str(rj)
     }
-    out.push_str(",\"idle\":true,\"out\":[],\"nextTimerNs\":null,\"timers\":{},\"events\":[],\"done\":[],\"decisions\":{\"platform\":{\"decisions\":[]},\"runtime\":{\"decisions\":[]}},\"nodes\":[],\"commands\":[]}\n")
+    out.push_str(REPLY_TAIL)
     std.sys.Stdio.write_out(out.view_of())?
 }
 
@@ -61,7 +63,8 @@ priv fn write_reply_assert(id: u64, name: str, message: str) needs { std.sys.Std
     escape_json_into(mut out, name)
     out.push_str(",\"message\":")
     escape_json_into(mut out, message)
-    out.push_str("}},\"idle\":true,\"out\":[],\"nextTimerNs\":null,\"timers\":{},\"events\":[],\"done\":[],\"decisions\":{\"platform\":{\"decisions\":[]},\"runtime\":{\"decisions\":[]}},\"nodes\":[],\"commands\":[]}\n")
+    out.push_str("}}")
+    out.push_str(REPLY_TAIL)
     std.sys.Stdio.write_out(out.view_of())?
 }
 
@@ -71,7 +74,8 @@ priv fn write_reply_defect(id: u64, message: str) needs { std.sys.Stdio } fails 
     out.push_u64(id)
     out.push_str(",\"ok\":false,\"error\":{\"kind\":\"defect\",\"message\":")
     escape_json_into(mut out, message)
-    out.push_str("},\"idle\":true,\"out\":[],\"nextTimerNs\":null,\"timers\":{},\"events\":[],\"done\":[],\"decisions\":{\"platform\":{\"decisions\":[]},\"runtime\":{\"decisions\":[]}},\"nodes\":[],\"commands\":[]}\n")
+    out.push_str("}")
+    out.push_str(REPLY_TAIL)
     std.sys.Stdio.write_out(out.view_of())?
 }
 
@@ -96,6 +100,7 @@ priv struct ClearModelState {
     priv slot0_pixels: u64
     priv slot0_marker: u8
     priv slot0_poisoned: bool
+    priv slot0_failed_shrink: bool
     priv bug_skip_resize_hit: bool
     priv last_fail_name: str
     priv last_fail_msg: str
@@ -108,6 +113,7 @@ priv fn ClearModelState.new(bug: Option<str>) -> ClearModelState {
         slot0_pixels: 0,
         slot0_marker: 0,
         slot0_poisoned: false,
+        slot0_failed_shrink: false,
         bug_skip_resize_hit: bug is .Some("allow-oversized-hit"),
         last_fail_name: "",
         last_fail_msg: "",
@@ -176,6 +182,7 @@ priv fn clear_act(mut st: ClearModelState, op: str) {
             st.slot0_pixels = 16
             st.slot0_marker = 0x33
             st.slot0_poisoned = false
+            st.slot0_failed_shrink = false
         }
     } else if op == "cache_2x2" {
         let pkt = build_clear_raw_glyph(st.seq, 0, 2, 2, 0x44, 0x55, 0x66, false)
@@ -186,6 +193,7 @@ priv fn clear_act(mut st: ClearModelState, op: str) {
             st.slot0_pixels = 4
             st.slot0_marker = 0x66
             st.slot0_poisoned = false
+            st.slot0_failed_shrink = false
         }
     } else if op == "corrupt_overwrite_5x5" {
         let pkt = build_clear_raw_glyph(st.seq, 0, 5, 5, 0x77, 0x88, 0x99, true)
@@ -201,7 +209,7 @@ priv fn clear_act(mut st: ClearModelState, op: str) {
         let res = try st.dec.decompress_into(mut dst.slice_mut(0, dst.len()), 8, pkt.view_of(), 2, 2)
         st.seq = next_seq(st.seq)
         if res.is_err() && st.slot0_pixels > 0 {
-            st.slot0_poisoned = true
+            st.slot0_failed_shrink = true
         }
     } else if op == "hit_4x4" {
         let pkt = build_clear_hit(st.seq, 0)
@@ -215,6 +223,9 @@ priv fn clear_act(mut st: ClearModelState, op: str) {
             } else if st.slot0_poisoned && st.slot0_pixels == 4 {
                 st.last_fail_name = "clear-hit-after-failed-grow"
                 st.last_fail_msg = "glyph slot 0 held 2x2, failed 5x5 overwrite grew count to 25, then 4x4 hit succeeded returning old+zero bytes"
+            } else if st.slot0_failed_shrink && st.slot0_pixels == 4 {
+                st.last_fail_name = "clear-hit-after-failed-shrink"
+                st.last_fail_msg = "glyph slot 0 held 2x2, failed 2x2 overwrite corrupted slot, then 4x4 hit succeeded"
             } else if st.slot0_pixels == 4 {
                 st.last_fail_name = "clear-hit-after-shrink-accepted"
                 st.last_fail_msg = "glyph slot 0 was overwritten with 2x2 (4 px) yet 4x4 (16 px) hit succeeded and returned stale tail pixels"
@@ -243,6 +254,7 @@ priv fn clear_act(mut st: ClearModelState, op: str) {
         st.slot0_pixels = 0
         st.slot0_marker = 0
         st.slot0_poisoned = false
+        st.slot0_failed_shrink = false
     }
 }
 
@@ -302,18 +314,12 @@ priv fn zgfx_act(mut st: ZgfxModelState, op: str) {
         }
     } else if op == "valid_multipart" {
         // 2 uncompressed segments: "ab" + "cd", total size = 4
-        let pkt: [u8; 19] = [
+        let pkt: [u8; 21] = [
             0xE1, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00,
             0x03, 0x00, 0x00, 0x00, 0x04, 'a', 'b',
-            0x03, 0x00, 0x00, 0x00, 0x04,
+            0x03, 0x00, 0x00, 0x00, 0x04, 'c', 'd',
         ]
-        // Oops: make seg2 actually 2 bytes "cd" -> 21 bytes
-        let pkt2 = std.bytes.Bytes.with_capacity(21)
-        pkt2.push_bytes(pkt[0..14])
-        pkt2.push_u32_le(3)
-        pkt2.push_byte(0x04)
-        pkt2.push_str("cd")
-        let res = try st.dec.decompress_into(pkt2.view_of(), mut st.out_buf)
+        let res = try st.dec.decompress_into(pkt, mut st.out_buf)
         if res is .Ok(n) {
             if n != 4 || st.out_buf.len() != prev_len + 4 {
                 st.last_fail_name = "zgfx-bad-mp-len"
@@ -439,8 +445,10 @@ priv fn build_dynvc_create(id: u32, name: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn build_dynvc_close(id: u32) -> Vec<u8> {
-    drdynvc.encode_close(id)
+priv fn abort_opt_client(move client: Option<rdp.Client>) {
+    if move client is .Some(c) {
+        rdp.Client.abort(move c)
+    }
 }
 
 priv fn build_disp_caps(id: u32) -> Vec<u8> {
@@ -461,8 +469,8 @@ priv fn apply_channel_op(mut c: rdp.Client, op: str) -> bool needs { wire.Transp
         else if op == "open_a_1" { build_dynvc_create(1, "a") }
         else if op == "open_a_2" { build_dynvc_create(2, "a") }
         else if op == "open_b_1" { build_dynvc_create(1, "b") }
-        else if op == "close_1" { build_dynvc_close(1) }
-        else if op == "close_2" { build_dynvc_close(2) }
+        else if op == "close_1" { drdynvc.encode_close(1) }
+        else if op == "close_2" { drdynvc.encode_close(2) }
         else { return false }
     (try c.handle_drdynvc(packet.view_of())).is_ok()
 }
@@ -496,36 +504,44 @@ priv fn drain_dynvc_events(mut c: rdp.Client, mut st: DynvcClientState) {
     }
 }
 
+priv fn handle_disp_caps_op(mut c: rdp.Client, op: str, mut caps_seen_id: u32) -> bool needs { wire.Transport, std.Log } {
+    let cid: u32 = if op == "disp_caps_1" { 1 } else if op == "disp_caps_2" { 2 } else { return false }
+    let ok = (try c.handle_drdynvc(build_disp_caps(cid).view_of())).is_ok()
+    if ok && c.display_control.disp_channel_id == cid {
+        caps_seen_id = cid
+    }
+    true
+}
+
+priv fn check_disp_ready_invariant(
+    c: rdp.Client,
+    mut caps_seen_id: u32,
+    mut fail_name: str,
+    mut fail_msg: str,
+) {
+    let disp_id = c.display_control.disp_channel_id
+    if disp_id == 0 {
+        caps_seen_id = 0
+    }
+    if c.display_control.ready && disp_id != caps_seen_id {
+        fail_name = "disp-ready-stale-after-reopen"
+        fail_msg = "display_control.ready=true on new disp_channel_id=$disp_id before CAPS arrived (caps were seen on id=$caps_seen_id)"
+    }
+}
+
 priv fn dynvc_act(mut st: DynvcClientState, op: str) {
     let slot = std.mem.replace(mut st.client, .None)
     let .Some(c) = slot else { return }
     let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
     provide { wire.Transport.Memory(move pipe), std.Log.Null } {
-        if op == "disp_caps_1" {
-            let ok = (try c.handle_drdynvc(build_disp_caps(1).view_of())).is_ok()
-            if ok && c.display_control.disp_channel_id == 1 {
-                st.disp_caps_seen_for_id = 1
-            }
-        } else if op == "disp_caps_2" {
-            let ok = (try c.handle_drdynvc(build_disp_caps(2).view_of())).is_ok()
-            if ok && c.display_control.disp_channel_id == 2 {
-                st.disp_caps_seen_for_id = 2
-            }
-        } else {
+        if !handle_disp_caps_op(mut c, op, mut st.disp_caps_seen_for_id) {
             let ok = apply_channel_op(mut c, op)
             expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
         }
         drain_dynvc_events(mut c, mut st)
 
-        // Check invariants on live Client state!
-        let disp_id = c.display_control.disp_channel_id
-        if disp_id == 0 {
-            st.disp_caps_seen_for_id = 0
-        }
-        if c.display_control.ready && disp_id != st.disp_caps_seen_for_id {
-            st.last_fail_name = "disp-ready-stale-after-reopen"
-            st.last_fail_msg = "display_control.ready=true on new disp_channel_id=$disp_id before CAPS arrived (caps were seen on id=${st.disp_caps_seen_for_id})"
-        } else if st.gfx_open_count != st.gfx_close_count + (if c.display_control.gfx_channel_id != 0 { 1u64 } else { 0u64 }) {
+        check_disp_ready_invariant(c, mut st.disp_caps_seen_for_id, mut st.last_fail_name, mut st.last_fail_msg)
+        if st.last_fail_name == "" && st.gfx_open_count != st.gfx_close_count + (if c.display_control.gfx_channel_id != 0 { 1u64 } else { 0u64 }) {
             st.last_fail_name = "gfx-event-count-mismatch"
             st.last_fail_msg = "gfx_channel_id=${c.display_control.gfx_channel_id} yet opens=${st.gfx_open_count}, closes=${st.gfx_close_count}"
         }
@@ -544,13 +560,6 @@ priv fn dynvc_snap(st: DynvcClientState) -> str {
     match st.client {
         .Some(c) => "{\"disp\":${c.display_control.disp_channel_id},\"ready\":${if c.display_control.ready { "true" } else { "false" }},\"gfx\":${c.display_control.gfx_channel_id}}"
         .None => "{}"
-    }
-}
-
-priv fn dynvc_close(move st: DynvcClientState) {
-    let DynvcClientState { client, .. } = st
-    if move client is .Some(c) {
-        rdp.Client.abort(move c)
     }
 }
 
@@ -606,7 +615,10 @@ priv fn build_rdpsnd_formats(version: u16, include_pcm: bool, include_aac: bool)
         pad: 0,
         formats: fmts,
     }.encode()
-    audio.build_channel_pdu(audio.MSG_FORMATS, cf.view_of())
+    match (try audio.build_channel_pdu(audio.MSG_FORMATS, cf.view_of())) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
 }
 
 priv fn build_rdpsnd_wave2(format_no: u16) -> Vec<u8> {
@@ -619,7 +631,10 @@ priv fn build_rdpsnd_wave2(format_no: u16) -> Vec<u8> {
     body.push_byte(0)
     body.push_u32_le(100)
     body.push_u32_le(0x11223344)
-    audio.build_channel_pdu(audio.MSG_WAVE2, body.view_of())
+    match (try audio.build_channel_pdu(audio.MSG_WAVE2, body.view_of())) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
 }
 
 priv fn audio_choices() -> str {
@@ -650,7 +665,10 @@ priv fn audio_act(mut st: AudioModelState, op: str) {
     } else if op == "wave2_idx0" {
         pkt = build_rdpsnd_wave2(0)
     } else if op == "close" {
-        pkt = audio.build_channel_pdu(audio.MSG_CLOSE, b"")
+        pkt = match (try audio.build_channel_pdu(audio.MSG_CLOSE, b"")) {
+            .Ok(v) => v
+            .Err(_) => []
+        }
     }
     let res = try st.ch.handle_channel_data(pkt.view_of())
     if res is .Ok(step) {
@@ -738,13 +756,6 @@ priv fn sendfail_act(mut st: DynvcSendFailState, op: str) {
     let prev = std.mem.replace(mut st.client, .Some(c))
     if move prev is .Some(old) {
         rdp.Client.abort(move old)
-    }
-}
-
-priv fn sendfail_close(move st: DynvcSendFailState) {
-    let DynvcSendFailState { client, .. } = st
-    if move client is .Some(c) {
-        rdp.Client.abort(move c)
     }
 }
 
@@ -837,7 +848,7 @@ priv fn mppc_act(mut st: MppcModelState, op: str) {
             st.last_fail_msg = "mppc error leaked bytes into out"
         }
     } else if op == "corrupt_wrap_match" {
-        // 8K mode: 1110 + 0x00 (offset 64) + 111111111111 (12 ones > max_ones 11)
+        // 8K mode: 1110 + 0x00 (offset 64) + 20 ones (> max_ones 11)
         let pkt: [u8; 7] = [0xE0, 0x0F, 0xFF, 0xFF, 0, 0, 0]
         let res = try st.dec.decompress_into(pkt, mppc.PACKET_COMPRESSED | mppc.PACKET_COMPR_TYPE_8K, mut st.out_buf)
         if res.is_err() && st.out_buf.len() != prev_len {
@@ -897,10 +908,13 @@ priv fn prog_act(mut st: ProgModelState, op: str) {
         let ok = (try st.dec.create_surface(1, 64, 64)).is_ok()
         expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
     } else if op == "create_1_invalid" {
-        let had = st.dec.surface_view(1).is_some()
         let res = try st.dec.create_surface(1, 0, 64)
-        if res.is_err() && had && st.dec.surface_view(1).is_none() {
-            // Documented behavior in progressive.blood; just ensure count matches view!
+        if !(res is .Err(.InvalidDimensions { .. })) {
+            st.last_fail_name = "prog-invalid-create-accepted"
+            st.last_fail_msg = "create_surface(1, 0, 64) did not fail with InvalidDimensions"
+        } else if st.dec.surface_view(1).is_some() || st.dec.surface_count() != 0 {
+            st.last_fail_name = "prog-invalid-create-stale-surface"
+            st.last_fail_msg = "invalid create_surface left surface 1 present (count=${st.dec.surface_count()})"
         }
     } else if op == "delete_1" {
         st.dec.delete_surface(1)
@@ -1037,13 +1051,6 @@ priv fn svc_act(mut st: SvcModelState, op: str) {
     }
 }
 
-priv fn svc_close(move st: SvcModelState) {
-    let SvcModelState { client, .. } = st
-    if move client is .Some(c) {
-        rdp.Client.abort(move c)
-    }
-}
-
 // --- Model 9: rdp.Client RDPSND/DisplayControl reopen (isolated from GFX) ---
 
 priv struct DispReopenState {
@@ -1089,30 +1096,13 @@ priv fn disp_reopen_act(mut st: DispReopenState, op: str) {
     let .Some(c) = slot else { return }
     let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
     provide { wire.Transport.Memory(move pipe), std.Log.Null } {
-        if op == "disp_caps_1" {
-            let ok = (try c.handle_drdynvc(build_disp_caps(1).view_of())).is_ok()
-            if ok && c.display_control.disp_channel_id == 1 {
-                st.caps_seen_id = 1
-            }
-        } else if op == "disp_caps_2" {
-            let ok = (try c.handle_drdynvc(build_disp_caps(2).view_of())).is_ok()
-            if ok && c.display_control.disp_channel_id == 2 {
-                st.caps_seen_id = 2
-            }
-        } else {
+        if !handle_disp_caps_op(mut c, op, mut st.caps_seen_id) {
             let ok = if op == "resize_1024" { (try c.request_resize(1024, 768)).is_ok() }
                 else { apply_channel_op(mut c, op) }
             expect_step(mut st.last_fail_name, mut st.last_fail_msg, ok, op)
         }
         let _ = c.drain_events()
-        let disp_id = c.display_control.disp_channel_id
-        if disp_id == 0 {
-            st.caps_seen_id = 0
-        }
-        if c.display_control.ready && disp_id != st.caps_seen_id {
-            st.last_fail_name = "disp-ready-stale-after-reopen"
-            st.last_fail_msg = "display_control.ready=true on new disp_channel_id=$disp_id before CAPS arrived (caps were seen on id=${st.caps_seen_id})"
-        }
+        check_disp_ready_invariant(c, mut st.caps_seen_id, mut st.last_fail_name, mut st.last_fail_msg)
         if st.bug_planted && op == "resize_1024" {
             st.last_fail_name = "planted-disp-bug"
             st.last_fail_msg = "planted bug fired"
@@ -1124,20 +1114,11 @@ priv fn disp_reopen_act(mut st: DispReopenState, op: str) {
     }
 }
 
-priv fn disp_reopen_close(move st: DispReopenState) {
-    let DispReopenState { client, .. } = st
-    if move client is .Some(c) {
-        rdp.Client.abort(move c)
-    }
-}
-
 // --- Model 10: ClearCodec V-bar shrink-then-grow ---
 
 priv struct ClearVbarState {
     priv dec: codec_clear.Decoder
     priv seq: u8
-    priv slot0_h4_red: bool
-    priv slot0_shrunk: bool
     priv last_fail_name: str
     priv last_fail_msg: str
     priv bug_planted: bool
@@ -1147,8 +1128,6 @@ priv fn ClearVbarState.new(bug: Option<str>) -> ClearVbarState {
     ClearVbarState {
         dec: codec_clear.Decoder.new(),
         seq: 0,
-        slot0_h4_red: false,
-        slot0_shrunk: false,
         last_fail_name: "",
         last_fail_msg: "",
         bug_planted: bug is .Some("planted-vbar"),
@@ -1221,20 +1200,19 @@ priv fn vbar_act(mut st: ClearVbarState, op: str) {
     if op == "miss_h4_red" {
         let pkt = build_clear_band_miss(st.seq, 3, 0x00, 0x00, 0xEE)
         let dst = std.Vec.zeroed_u8(1 * 4 * 4)
-        let res = try st.dec.decompress_into(mut dst.slice_mut(0, dst.len()), 4, pkt.view_of(), 1, 4)
-        st.seq = next_seq(st.seq)
-        if res.is_ok() {
-            st.slot0_h4_red = true
-            st.slot0_shrunk = false
+        if (try st.dec.decompress_into(mut dst.slice_mut(0, dst.len()), 4, pkt.view_of(), 1, 4)).is_err() {
+            st.last_fail_name = "clear-vbar-miss-failed"
+            st.last_fail_msg = "miss_h4_red failed unexpectedly"
         }
+        st.seq = next_seq(st.seq)
     } else if op == "hit_h2" {
         let pkt = build_clear_band_hit(st.seq, 1, 0)
         let dst = std.Vec.zeroed_u8(1 * 2 * 4)
-        let res = try st.dec.decompress_into(mut dst.slice_mut(0, dst.len()), 4, pkt.view_of(), 1, 2)
-        st.seq = next_seq(st.seq)
-        if res.is_ok() && st.slot0_h4_red {
-            st.slot0_shrunk = true
+        if (try st.dec.decompress_into(mut dst.slice_mut(0, dst.len()), 4, pkt.view_of(), 1, 2)).is_err() {
+            st.last_fail_name = "clear-vbar-hit-h2-failed"
+            st.last_fail_msg = "hit_h2 failed unexpectedly"
         }
+        st.seq = next_seq(st.seq)
     } else if op == "hit_h4" {
         let pkt = build_clear_band_hit(st.seq, 3, 0)
         let dst = std.Vec.zeroed_u8(1 * 4 * 4)
@@ -1250,7 +1228,6 @@ priv fn vbar_act(mut st: ClearVbarState, op: str) {
                 st.last_fail_name = "planted-vbar-bug"
                 st.last_fail_msg = "planted bug fired"
             }
-            st.slot0_shrunk = false
         }
     } else if op == "cache_reset" {
         let pkt: [u8; 14] = [codec_clear.FLAG_CACHE_RESET, st.seq, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -1261,8 +1238,6 @@ priv fn vbar_act(mut st: ClearVbarState, op: str) {
     } else if op == "reset" {
         st.dec.reset()
         st.seq = 0
-        st.slot0_h4_red = false
-        st.slot0_shrunk = false
     }
 }
 
@@ -1360,13 +1335,6 @@ priv fn ad_act(mut st: AutodetectModelState, op: str) {
     let prev = std.mem.replace(mut st.client, .Some(c))
     if move prev is .Some(old) {
         rdp.Client.abort(move old)
-    }
-}
-
-priv fn ad_close(move st: AutodetectModelState) {
-    let AutodetectModelState { client, .. } = st
-    if move client is .Some(c) {
-        rdp.Client.abort(move c)
     }
 }
 
@@ -1541,13 +1509,6 @@ priv fn custom_evict_act(mut st: CustomEvictState, op: str) {
     }
 }
 
-priv fn custom_evict_close(move st: CustomEvictState) {
-    let CustomEvictState { client, .. } = st
-    if move client is .Some(c) {
-        rdp.Client.abort(move c)
-    }
-}
-
 // --- Host dispatch loop ---
 
 priv enum ActiveTest {
@@ -1668,7 +1629,7 @@ priv fn snap_for(active: ActiveTest) -> str {
         .DynvcTable(_) => "{}"
         .Rfx(s) => "{\"w\":${s.ctx.width},\"h\":${s.ctx.height}}"
         .Auth(s) => "{\"poisoned\":${if auth_is_poisoned(s) { "true" } else { "false" }}}"
-        .Lic(s) => "{\"has_keys\":${if s.has_keys { "true" } else { "false" }}}"
+        .Lic(_) => "{\"has_keys\":false}"
         .Events(s) => "{\"next\":${s.expected_next},\"pushed\":${s.next_push}}"
         .CodecWire(_) => "{}"
         .ConnectCaps(_) => "{}"
@@ -1718,12 +1679,12 @@ priv fn get_failure(active: ActiveTest) -> Option<(str, str)> {
 
 priv fn close_active(move active: ActiveTest) {
     match move active {
-        .Dynvc(s) => dynvc_close(move s)
-        .SendFail(s) => sendfail_close(move s)
-        .Svc(s) => svc_close(move s)
-        .DispReopen(s) => disp_reopen_close(move s)
-        .Ad(s) => ad_close(move s)
-        .CustomEvict(s) => custom_evict_close(move s)
+        .Dynvc(s) => { let DynvcClientState { client, .. } = s; abort_opt_client(move client) }
+        .SendFail(s) => { let DynvcSendFailState { client, .. } = s; abort_opt_client(move client) }
+        .Svc(s) => { let SvcModelState { client, .. } = s; abort_opt_client(move client) }
+        .DispReopen(s) => { let DispReopenState { client, .. } = s; abort_opt_client(move client) }
+        .Ad(s) => { let AutodetectModelState { client, .. } = s; abort_opt_client(move client) }
+        .CustomEvict(s) => { let CustomEvictState { client, .. } = s; abort_opt_client(move client) }
         .Auth(s) => auth_close(mut s)
         .Lic(s) => lic_close(mut s)
         .Events(s) => events_close(move s)

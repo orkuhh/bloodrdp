@@ -16,29 +16,19 @@ pub struct ChannelJoinConfirm {
     pub channel_id: Option<u16>
 }
 
-/// Encodes an MCS Erect Domain Request PDU into `out`.
-pub fn encode_erect_domain_into(mut out: std.bytes.Bytes) {
-    encoding.per_write_choice_into(APP_ERECT_DOMAIN_REQUEST << 2, mut out)
-    encoding.per_write_integer_into(0, mut out)
-    encoding.per_write_integer_into(0, mut out)
-}
-
 /// Encodes an MCS Erect Domain Request PDU into a new `Vec<u8>`.
 pub fn encode_erect_domain() -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(5)
-    encode_erect_domain_into(mut out)
+    encoding.per_write_choice_into(APP_ERECT_DOMAIN_REQUEST << 2, mut out)
+    encoding.per_write_integer_into(0, mut out)
+    encoding.per_write_integer_into(0, mut out)
     std.bytes.Bytes.into_vec(move out)
-}
-
-/// Encodes an MCS Attach User Request PDU into `out`.
-pub fn encode_attach_user_request_into(mut out: std.bytes.Bytes) {
-    encoding.per_write_choice_into(APP_ATTACH_USER_REQUEST << 2, mut out)
 }
 
 /// Encodes an MCS Attach User Request PDU into a new `Vec<u8>`.
 pub fn encode_attach_user_request() -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(1)
-    encode_attach_user_request_into(mut out)
+    encoding.per_write_choice_into(APP_ATTACH_USER_REQUEST << 2, mut out)
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -124,14 +114,6 @@ pub fn decode_channel_join_confirm(data: [u8]) -> ChannelJoinConfirm fails { Err
     ChannelJoinConfirm { result, initiator, requested, channel_id }
 }
 
-/// Sends an MCS Erect Domain Request PDU.
-pub fn Protocol.erect_domain(mut p: Protocol) needs { wire.Transport } fails { Error } {
-    let req = encode_erect_domain()
-    if (try p.x224.send(req)) is .Err(e) {
-        fail .X224(e)
-    }
-}
-
 priv fn validate_attach_user_confirm(pkt: [u8]) -> u16 fails { Error } {
     let confirm = decode_attach_user_confirm(pkt)?
     if confirm.result != RT_SUCCESSFUL {
@@ -156,34 +138,25 @@ pub fn Protocol.attach_user(mut p: Protocol) -> u16 needs { wire.Transport } fai
     validate_attach_user_confirm(pkt)?
 }
 
-/// Sends an MCS Attach User Request, reads the confirm via `r`, and returns the user ID.
-pub fn Protocol.attach_user_with_reader(
-    mut p: Protocol,
-    mut r: wire.ByteBufReader,
-) -> u16 needs { wire.Transport } fails { Error } {
-    let req = encode_attach_user_request()
-    if (try p.x224.send(req)) is .Err(e) {
-        fail .X224(e)
-    }
-    let pkt = match (try p.x224.receive_bytes_with_reader(mut r)) {
-        .Ok(v) => v,
-        .Err(e) => fail .X224(e),
-    }
-    validate_attach_user_confirm(pkt)?
-}
-
 priv struct ChannelEntry {
     pub name: str
     pub id: u16
 }
 
-priv fn validate_channel_join_confirm(
+/// Decodes and validates a single `ChannelJoinConfirm` PDU against `user_id`, `id_to_name`, and `remaining`.
+pub fn validate_channel_join_confirm(
     pkt: [u8],
+    user_id: u16,
     id_to_name: Map<u16, str>,
     mut remaining: Map<u16, u64>,
 ) fails { Error } {
     let confirm = decode_channel_join_confirm(pkt)?
     let req_id = confirm.requested
+    if confirm.initiator != user_id {
+        fail .Malformed {
+            msg: "mcs: channel join confirm initiator ${confirm.initiator} != user_id $user_id",
+        }
+    }
     if confirm.result != RT_SUCCESSFUL {
         let ch_name: str = match id_to_name.get_view(req_id) {
             .Some(n) => n.to_owned(),
@@ -194,6 +167,11 @@ priv fn validate_channel_join_confirm(
             channel_id: req_id,
             result: confirm.result,
         }
+    }
+    match confirm.channel_id {
+        .Some(ch) if ch == req_id => (),
+        .Some(ch) => fail .Malformed { msg: "mcs: channel join confirm channel_id $ch != requested $req_id" },
+        .None => fail .Malformed { msg: "mcs: successful channel join confirm missing channel_id" },
     }
     let .Some(name_view) = id_to_name.get_view(req_id) else {
         fail .UnexpectedChannelJoin { channel_id: req_id }
@@ -263,10 +241,7 @@ pub fn Protocol.join_channels(
             .Ok(v) => v,
             .Err(e) => fail .X224(e),
         }
-        validate_channel_join_confirm(pkt, id_to_name, mut remaining)?
-    }
-    if remaining.len() != 0 {
-        fail .Malformed { msg: "mcs: missing channel join confirms" }
+        validate_channel_join_confirm(pkt, user_id, id_to_name, mut remaining)?
     }
 }
 
@@ -285,9 +260,6 @@ pub fn Protocol.join_channels_with_reader(
             .Ok(v) => v,
             .Err(e) => fail .X224(e),
         }
-        validate_channel_join_confirm(pkt, id_to_name, mut remaining)?
-    }
-    if remaining.len() != 0 {
-        fail .Malformed { msg: "mcs: missing channel join confirms" }
+        validate_channel_join_confirm(pkt, user_id, id_to_name, mut remaining)?
     }
 }

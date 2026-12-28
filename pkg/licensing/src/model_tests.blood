@@ -147,7 +147,7 @@ impl verify.Sut<LicModelState, LicAct> for LicSut {
                     .Ok(.SendPdu { msg_type, .. }) if msg_type == LICENSE_NEW_LICENSE_REQUEST => {
                         sut.last = .SentNewRequest
                     }
-                    _ => sut.last = .RejectedBadMac
+                    _ => fail verify.Refused {}
                 }
             }
             .RecvChallengeValid => {
@@ -162,7 +162,7 @@ impl verify.Sut<LicModelState, LicAct> for LicSut {
                     }
                     .Err(.ChallengeBeforeRequest) => sut.last = .RejectedNoKeys
                     .Err(.BadMac) => sut.last = .RejectedBadMac
-                    _ => sut.last = .RejectedBadMac
+                    _ => fail verify.Refused {}
                 }
             }
             .RecvChallengeBadMac => {
@@ -170,19 +170,19 @@ impl verify.Sut<LicModelState, LicAct> for LicSut {
                     .Err(.ChallengeBeforeRequest) => sut.last = .RejectedNoKeys
                     .Err(.BadMac) => sut.last = .RejectedBadMac
                     .Ok(_) => sut.last = .SentChallengeResp
-                    _ => sut.last = .RejectedBadMac
+                    _ => fail verify.Refused {}
                 }
             }
             .RecvValidClientAlert => {
                 match (try sut.st.handle_pdu_with_random(sut.alert_ok_pdu.view_of(), "alice", "ws-01", TEST_CLIENT_RANDOM, TEST_PREMASTER)) {
                     .Ok(.Complete) => sut.last = .Completed
-                    _ => sut.last = .RejectedBadMac
+                    _ => fail verify.Refused {}
                 }
             }
             .RecvNewLicense => {
                 match (try sut.st.handle_pdu_with_random(sut.new_lic_pdu.view_of(), "alice", "ws-01", TEST_CLIENT_RANDOM, TEST_PREMASTER)) {
                     .Ok(.Complete) => sut.last = .Completed
-                    _ => sut.last = .RejectedBadMac
+                    _ => fail verify.Refused {}
                 }
             }
             .Wipe => {

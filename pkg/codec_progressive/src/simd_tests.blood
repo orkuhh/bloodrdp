@@ -57,13 +57,15 @@ test "SIMD kernels match scalar references bit-exactly" {
     idwt_horiz_ex_simd(sentinel, sentinel, mut guard_dst, 1, 9, 7)
     assert guard_dst[0] == 42 && guard_dst[1] == 43
 
-    // 2. idwt_vertical_ex_mid_simd across all 3 levels (vec_cols = 16, 32, 64).
-    let vert_cases: [[u64; 3]; 3] = [
+    // 2. idwt_vertical_ex_mid_simd across all 3 levels (vec_cols = 16, 32, 64) and fallback widths (48, 80).
+    let vert_cases: [[u64; 3]; 5] = [
         [9, 8, 17],
         [17, 16, 33],
+        [25, 24, 49],
         [33, 31, 64],
+        [41, 40, 81],
     ]
-    for ci in 0..3u64 {
+    for ci in 0..5u64 {
         let n_l = vert_cases[ci][0]
         let n_h = vert_cases[ci][1]
         let step = vert_cases[ci][2]
@@ -162,162 +164,127 @@ test "SIMD kernels match scalar references bit-exactly" {
     assert sat_a[13] == 32767 && sat_a[14] == -32768 && sat_a[15] == -1
 }
 
+priv fn run_vert_ex_mid_case(c: SimdCase, use_simd: bool) -> Vec<i16> {
+    let n_hs: [u64; 3] = [8, 16, 31]
+    let n_ls: [u64; 3] = [9, 17, 33]
+    let steps: [u64; 3] = [17, 33, 64]
+    let n_l = n_ls[c.idx]
+    let n_h = n_hs[c.idx]
+    let step = steps[c.idx]
+    let vec_cols = step & ~15u64
+    let rng = new_test_rng(c.seed)
+    let l = zero_i16_vec(n_l * step)
+    let h = zero_i16_vec(n_h * step)
+    fill_mixed_i16(mut l.slice_mut(0, n_l * step), mut rng, (c.seed & 3) == 0)
+    fill_mixed_i16(mut h.slice_mut(0, n_h * step), mut rng, (c.seed & 3) == 0)
+    let out = zero_i16_vec(step * step)
+    if use_simd {
+        idwt_vertical_ex_mid_simd(l.view_of(), h.view_of(), mut out.slice_mut(0, step * step), n_h, step, vec_cols)
+    } else {
+        idwt_vertical_ex_mid_scalar(l.view_of(), h.view_of(), mut out.slice_mut(0, step * step), n_h, step, vec_cols)
+    }
+    out
+}
+
+priv fn run_horiz_ex_case(c: SimdCase, use_simd: bool) -> Vec<i16> {
+    let n_ls: [u64; 3] = [9, 17, 33]
+    let n_hs: [u64; 3] = [8, 16, 31]
+    let n_l = n_ls[c.idx]
+    let n_h = n_hs[c.idx]
+    let rows = if c.extra == 0 { n_l } else { n_h }
+    let step = n_l + n_h
+    let rng = new_test_rng(c.seed)
+    let low = zero_i16_vec(rows * n_l)
+    let high = zero_i16_vec(rows * n_h)
+    fill_mixed_i16(mut low.slice_mut(0, rows * n_l), mut rng, (c.seed & 3) == 0)
+    fill_mixed_i16(mut high.slice_mut(0, rows * n_h), mut rng, (c.seed & 3) == 0)
+    let out = zero_i16_vec(rows * step)
+    if use_simd {
+        idwt_horiz_ex_simd(low.view_of(), high.view_of(), mut out.slice_mut(0, rows * step), rows, n_l, n_h)
+    } else {
+        idwt_horiz_ex_scalar(low.view_of(), high.view_of(), mut out.slice_mut(0, rows * step), rows, n_l, n_h)
+    }
+    out
+}
+
+priv fn run_extract_signs_case(c: SimdCase, use_simd: bool) -> Vec<u8> {
+    let ns: [u64; 5] = [0, 16, 32, 64, 4096]
+    let n = ns[c.idx]
+    let rng = new_test_rng(c.seed)
+    let src = zero_i16_vec(n)
+    fill_mixed_i16(mut src.slice_mut(0, n), mut rng, (c.seed & 1) == 0)
+    let dst = zero_u8_vec(n)
+    if use_simd {
+        extract_signs_simd(src.view_of(), mut dst.slice_mut(0, n), n)
+    } else {
+        extract_signs_scalar(src.view_of(), mut dst.slice_mut(0, n), n)
+    }
+    dst
+}
+
+priv fn run_shl_case(c: SimdCase, use_simd: bool) -> Vec<i16> {
+    let ns: [u64; 5] = [0, 16, 32, 64, 4096]
+    let n = ns[c.idx]
+    let rng = new_test_rng(c.seed)
+    let buf = zero_i16_vec(n)
+    fill_mixed_i16(mut buf.slice_mut(0, n), mut rng, (c.seed & 1) == 0)
+    if use_simd {
+        shl_i16_simd(mut buf.slice_mut(0, n), n, c.extra)
+    } else {
+        shl_i16_scalar(mut buf.slice_mut(0, n), n, c.extra)
+    }
+    buf
+}
+
+priv fn run_add_sat_case(c: SimdCase, use_simd: bool) -> Vec<i16> {
+    let ns: [u64; 5] = [0, 16, 32, 64, 4096]
+    let n = ns[c.idx]
+    let rng = new_test_rng(c.seed)
+    let buf = zero_i16_vec(n)
+    let cur = zero_i16_vec(n)
+    fill_mixed_i16(mut buf.slice_mut(0, n), mut rng, true)
+    fill_mixed_i16(mut cur.slice_mut(0, n), mut rng, true)
+    if use_simd {
+        add_saturate_i16_simd(mut buf.slice_mut(0, n), mut cur.slice_mut(0, n), n)
+    } else {
+        add_saturate_i16_scalar(mut buf.slice_mut(0, n), mut cur.slice_mut(0, n), n)
+    }
+    let out = zero_i16_vec(n * 2)
+    let _ = std.slice.copy_from(mut out.slice_mut(0, n), buf.view_of())
+    let _ = std.slice.copy_from(mut out.slice_mut(n, n * 2), cur.view_of())
+    out
+}
+
 test "differential verify.compare for all 5 progressive SIMD kernels" {
     verify.compare(
         verify.TrialOptions { seed: 601, trials: 40, name: "prog_idwt_vert_ex_mid" },
         { mut t => SimdCase { seed: t.draw<u64>(), idx: t.draw<u64>() % 3, extra: 0 } },
-        { c =>
-            let n_ls: [u64; 3] = [9, 17, 33]
-            let n_hs: [u64; 3] = [8, 16, 31]
-            let steps: [u64; 3] = [17, 33, 64]
-            let n_l = n_ls[c.idx]
-            let n_h = n_hs[c.idx]
-            let step = steps[c.idx]
-            let vec_cols = step & ~15u64
-            let rng = new_test_rng(c.seed)
-            let l = zero_i16_vec(n_l * step)
-            let h = zero_i16_vec(n_h * step)
-            fill_mixed_i16(mut l.slice_mut(0, n_l * step), mut rng, (c.seed & 3) == 0)
-            fill_mixed_i16(mut h.slice_mut(0, n_h * step), mut rng, (c.seed & 3) == 0)
-            let out = zero_i16_vec(step * step)
-            idwt_vertical_ex_mid_simd(l.view_of(), h.view_of(), mut out.slice_mut(0, step * step), n_h, step, vec_cols)
-            out
-        },
-        { c =>
-            let n_ls: [u64; 3] = [9, 17, 33]
-            let n_hs: [u64; 3] = [8, 16, 31]
-            let steps: [u64; 3] = [17, 33, 64]
-            let n_l = n_ls[c.idx]
-            let n_h = n_hs[c.idx]
-            let step = steps[c.idx]
-            let vec_cols = step & ~15u64
-            let rng = new_test_rng(c.seed)
-            let l = zero_i16_vec(n_l * step)
-            let h = zero_i16_vec(n_h * step)
-            fill_mixed_i16(mut l.slice_mut(0, n_l * step), mut rng, (c.seed & 3) == 0)
-            fill_mixed_i16(mut h.slice_mut(0, n_h * step), mut rng, (c.seed & 3) == 0)
-            let out = zero_i16_vec(step * step)
-            idwt_vertical_ex_mid_scalar(l.view_of(), h.view_of(), mut out.slice_mut(0, step * step), n_h, step, vec_cols)
-            out
-        },
+        { c => run_vert_ex_mid_case(c, true) },
+        { c => run_vert_ex_mid_case(c, false) },
     )
-
     verify.compare(
         verify.TrialOptions { seed: 602, trials: 40, name: "prog_idwt_horiz_ex" },
         { mut t => SimdCase { seed: t.draw<u64>(), idx: t.draw<u64>() % 3, extra: t.draw<u64>() & 1 } },
-        { c =>
-            let n_ls: [u64; 3] = [9, 17, 33]
-            let n_hs: [u64; 3] = [8, 16, 31]
-            let n_l = n_ls[c.idx]
-            let n_h = n_hs[c.idx]
-            let rows = if c.extra == 0 { n_l } else { n_h }
-            let step = n_l + n_h
-            let rng = new_test_rng(c.seed)
-            let low = zero_i16_vec(rows * n_l)
-            let high = zero_i16_vec(rows * n_h)
-            fill_mixed_i16(mut low.slice_mut(0, rows * n_l), mut rng, (c.seed & 3) == 0)
-            fill_mixed_i16(mut high.slice_mut(0, rows * n_h), mut rng, (c.seed & 3) == 0)
-            let out = zero_i16_vec(rows * step)
-            idwt_horiz_ex_simd(low.view_of(), high.view_of(), mut out.slice_mut(0, rows * step), rows, n_l, n_h)
-            out
-        },
-        { c =>
-            let n_ls: [u64; 3] = [9, 17, 33]
-            let n_hs: [u64; 3] = [8, 16, 31]
-            let n_l = n_ls[c.idx]
-            let n_h = n_hs[c.idx]
-            let rows = if c.extra == 0 { n_l } else { n_h }
-            let step = n_l + n_h
-            let rng = new_test_rng(c.seed)
-            let low = zero_i16_vec(rows * n_l)
-            let high = zero_i16_vec(rows * n_h)
-            fill_mixed_i16(mut low.slice_mut(0, rows * n_l), mut rng, (c.seed & 3) == 0)
-            fill_mixed_i16(mut high.slice_mut(0, rows * n_h), mut rng, (c.seed & 3) == 0)
-            let out = zero_i16_vec(rows * step)
-            idwt_horiz_ex_scalar(low.view_of(), high.view_of(), mut out.slice_mut(0, rows * step), rows, n_l, n_h)
-            out
-        },
+        { c => run_horiz_ex_case(c, true) },
+        { c => run_horiz_ex_case(c, false) },
     )
-
     verify.compare(
         verify.TrialOptions { seed: 603, trials: 40, name: "prog_extract_signs" },
         { mut t => SimdCase { seed: t.draw<u64>(), idx: t.draw<u64>() % 5, extra: 0 } },
-        { c =>
-            let ns: [u64; 5] = [0, 16, 32, 64, 4096]
-            let n = ns[c.idx]
-            let rng = new_test_rng(c.seed)
-            let src = zero_i16_vec(n)
-            fill_mixed_i16(mut src.slice_mut(0, n), mut rng, (c.seed & 1) == 0)
-            let dst = zero_u8_vec(n)
-            extract_signs_simd(src.view_of(), mut dst.slice_mut(0, n), n)
-            dst
-        },
-        { c =>
-            let ns: [u64; 5] = [0, 16, 32, 64, 4096]
-            let n = ns[c.idx]
-            let rng = new_test_rng(c.seed)
-            let src = zero_i16_vec(n)
-            fill_mixed_i16(mut src.slice_mut(0, n), mut rng, (c.seed & 1) == 0)
-            let dst = zero_u8_vec(n)
-            extract_signs_scalar(src.view_of(), mut dst.slice_mut(0, n), n)
-            dst
-        },
+        { c => run_extract_signs_case(c, true) },
+        { c => run_extract_signs_case(c, false) },
     )
-
     verify.compare(
         verify.TrialOptions { seed: 604, trials: 40, name: "prog_shl_i16" },
         { mut t => SimdCase { seed: t.draw<u64>(), idx: t.draw<u64>() % 5, extra: t.draw<u64>() % 17 } },
-        { c =>
-            let ns: [u64; 5] = [0, 16, 32, 64, 4096]
-            let n = ns[c.idx]
-            let rng = new_test_rng(c.seed)
-            let buf = zero_i16_vec(n)
-            fill_mixed_i16(mut buf.slice_mut(0, n), mut rng, (c.seed & 1) == 0)
-            shl_i16_simd(mut buf.slice_mut(0, n), n, c.extra)
-            buf
-        },
-        { c =>
-            let ns: [u64; 5] = [0, 16, 32, 64, 4096]
-            let n = ns[c.idx]
-            let rng = new_test_rng(c.seed)
-            let buf = zero_i16_vec(n)
-            fill_mixed_i16(mut buf.slice_mut(0, n), mut rng, (c.seed & 1) == 0)
-            shl_i16_scalar(mut buf.slice_mut(0, n), n, c.extra)
-            buf
-        },
+        { c => run_shl_case(c, true) },
+        { c => run_shl_case(c, false) },
     )
-
     verify.compare(
         verify.TrialOptions { seed: 605, trials: 40, name: "prog_add_saturate_i16" },
         { mut t => SimdCase { seed: t.draw<u64>(), idx: t.draw<u64>() % 5, extra: 0 } },
-        { c =>
-            let ns: [u64; 5] = [0, 16, 32, 64, 4096]
-            let n = ns[c.idx]
-            let rng = new_test_rng(c.seed)
-            let buf = zero_i16_vec(n)
-            let cur = zero_i16_vec(n)
-            fill_mixed_i16(mut buf.slice_mut(0, n), mut rng, true)
-            fill_mixed_i16(mut cur.slice_mut(0, n), mut rng, true)
-            add_saturate_i16_simd(mut buf.slice_mut(0, n), mut cur.slice_mut(0, n), n)
-            let out = zero_i16_vec(n * 2)
-            let _ = std.slice.copy_from(mut out.slice_mut(0, n), buf.view_of())
-            let _ = std.slice.copy_from(mut out.slice_mut(n, n * 2), cur.view_of())
-            out
-        },
-        { c =>
-            let ns: [u64; 5] = [0, 16, 32, 64, 4096]
-            let n = ns[c.idx]
-            let rng = new_test_rng(c.seed)
-            let buf = zero_i16_vec(n)
-            let cur = zero_i16_vec(n)
-            fill_mixed_i16(mut buf.slice_mut(0, n), mut rng, true)
-            fill_mixed_i16(mut cur.slice_mut(0, n), mut rng, true)
-            add_saturate_i16_scalar(mut buf.slice_mut(0, n), mut cur.slice_mut(0, n), n)
-            let out = zero_i16_vec(n * 2)
-            let _ = std.slice.copy_from(mut out.slice_mut(0, n), buf.view_of())
-            let _ = std.slice.copy_from(mut out.slice_mut(n, n * 2), cur.view_of())
-            out
-        },
+        { c => run_add_sat_case(c, true) },
+        { c => run_add_sat_case(c, false) },
     )
 }
 

@@ -1,15 +1,5 @@
 namespace codec
 
-priv fn ptest_rng(mut s: u64) -> u64 {
-    let x = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
-    s = x
-    x
-}
-
-priv fn ptest_rng_n(mut s: u64, bound: u64) -> u64 {
-    (ptest_rng(mut s) >> 32) % bound
-}
-
 priv fn flip_rows_rgba_copy(p: [u8], w: u64, h: u64) -> Vec<u8> {
     let out = std.Vec.zeroed_u8(p.len())
     let row = w * 4
@@ -223,7 +213,7 @@ priv fn planar_encode_test(rgba: [u8], w: u64, h: u64, o: PlanarTestOpts) -> Vec
 priv fn random_image_test(mut s: u64, w: u64, h: u64, smooth: bool) -> Vec<u8> {
     let p = std.Vec.zeroed_u8(w * h * 4)
     if !smooth {
-        for i in 0..p.len() { p[i] = (ptest_rng(mut s) >> 32).to_u8() }
+        for i in 0..p.len() { p[i] = (ctest_rng(mut s) >> 32).to_u8() }
         return p
     }
     let wm = if w > 1 { w - 1 } else { 1 }
@@ -235,9 +225,9 @@ priv fn random_image_test(mut s: u64, w: u64, h: u64, smooth: bool) -> Vec<u8> {
             p[i + 1] = (y * 255 / hm).to_u8()
             p[i + 2] = (((x / 5) * 40) ^ ((y / 3) * 17)).to_u8()
             p[i + 3] = (255 - (x & 0xFF)).to_u8()
-            if ptest_rng_n(mut s, 8) == 0 {
-                let c = ptest_rng_n(mut s, 4)
-                p[i + c] = (ptest_rng(mut s) >> 32).to_u8()
+            if ctest_rng_n(mut s, 8) == 0 {
+                let c = ctest_rng_n(mut s, 4)
+                p[i + c] = (ctest_rng(mut s) >> 32).to_u8()
             }
         }
     }
@@ -271,7 +261,6 @@ priv fn planar_skip_plane_rle_test(src: [u8], w: u64, h: u64) -> u64 fails { Err
 
 test "decode_planar rejects invalid arguments and truncated inputs" {
     assert (try decode_planar([], 4, 4)).is_err()
-    assert decompress_planar([], 4, 4) is .None
     assert (try decode_planar([PLANAR_FLAG_NO_ALPHA, 1, 2, 3], 0, 1)).is_err()
     assert (try decode_planar([PLANAR_FLAG_NO_ALPHA, 1, 2, 3], 1, 0)).is_err()
     assert (try decode_planar([PLANAR_FLAG_NO_ALPHA, 1, 2, 3], 1 << 20, 1 << 20)).is_err()
@@ -299,7 +288,9 @@ test "decode_planar raw orientation, alpha, and no-alpha" {
         22, 32, 42, 12, 23, 33, 43, 13,
         20, 30, 40, 10, 21, 31, 41, 11,
     ]
-    assert decompress_planar(src, 2, 2) is .Some(f) && f.view_of().eq(flipped)
+    let f = std.Vec.zeroed_u8(16)
+    decode_planar_into(mut f.slice_mut(0, 16), 8, src, 2, 2, true)?
+    assert f.view_of().eq(flipped)
     let got_nopad = decode_planar(src[0..17], 2, 2)?
     assert got_nopad.view_of().eq(want)
     assert (try decode_planar(src[0..16], 2, 2)).is_err()
@@ -428,7 +419,9 @@ test "decode_planar round-trips lossless and YCoCg modes" {
                 }
                 assert got.view_of().eq(want.view_of())
                 let flipped = flip_rows_rgba_copy(want.view_of(), w, h)
-                assert decompress_planar(enc.view_of(), w, h) is .Some(b) && b.view_of().eq(flipped.view_of())
+                let b = std.Vec.zeroed_u8(w * h * 4)
+                decode_planar_into(mut b.slice_mut(0, w * h * 4), w * 4, enc.view_of(), w, h, true)?
+                assert b.view_of().eq(flipped.view_of())
             }
         }
     }
@@ -492,26 +485,24 @@ test "decode_planar handles all truncated prefixes and random bytes safely" {
         let _full = decode_planar(enc.view_of(), w, h)?
         for n in 0..enc.len() {
             assert (try decode_planar(enc.view_of()[0..n], w, h)).is_err()
-            assert decompress_planar(enc.view_of()[0..n], w, h) is .None
         }
     }
 
     let rseed: u64 = 4
     let pal = Palette.default_system()
     for _ in 0..500 {
-        let n = ptest_rng_n(mut rseed, 300)
+        let n = ctest_rng_n(mut rseed, 300)
         let src = std.Vec.zeroed_u8(n)
-        for i in 0..n { src[i] = (ptest_rng(mut rseed) >> 32).to_u8() }
-        if n > 0 && ptest_rng_n(mut rseed, 2) == 0 {
+        for i in 0..n { src[i] = (ctest_rng(mut rseed) >> 32).to_u8() }
+        if n > 0 && ctest_rng_n(mut rseed, 2) == 0 {
             src[0] &= (PLANAR_RESERVED_MASK ^ 0xFF)
         }
-        let rw = 1 + ptest_rng_n(mut rseed, 40)
-        let rh = 1 + ptest_rng_n(mut rseed, 40)
+        let rw = 1 + ctest_rng_n(mut rseed, 40)
+        let rh = 1 + ctest_rng_n(mut rseed, 40)
         let res = try decode_planar(src.view_of(), rw, rh)
         if res is .Ok(out) {
             assert out.len() == rw * rh * 4
         }
-        let _ = decompress_planar(src.view_of(), rw, rh)
         let _ = process_bitmap(src.view_of(), rw, rh, 32, .CompressedNoHdr, pal)
     }
 }

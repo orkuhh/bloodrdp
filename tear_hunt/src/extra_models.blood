@@ -186,14 +186,20 @@ priv fn rfx_act(mut st: RfxModelState, op: str) {
     } else if op == "valid_rlgr1" {
         let msg = build_rfx_msg(codec_rfx.ENTROPY_RLGR1, 128, 64, false)
         let res = try codec_rfx.parse_rfx_message_into(msg.view_of(), mut st.ctx, mut st.frame)
-        if res.is_ok() && (st.ctx.entropy_mode != codec_rfx.RLGR1 || st.ctx.width != 128) {
+        if res.is_err() {
+            st.last_fail_name = "rfx-rlgr1-failed"
+            st.last_fail_msg = "valid RLGR1 message failed to parse"
+        } else if st.ctx.entropy_mode != codec_rfx.RLGR1 || st.ctx.width != 128 {
             st.last_fail_name = "rfx-rlgr1-ctx-mismatch"
             st.last_fail_msg = "ctx mismatch after RLGR1"
         }
     } else if op == "valid_rlgr3" {
         let msg = build_rfx_msg(codec_rfx.ENTROPY_RLGR3, 64, 128, false)
         let res = try codec_rfx.parse_rfx_message_into(msg.view_of(), mut st.ctx, mut st.frame)
-        if res.is_ok() && (st.ctx.entropy_mode != codec_rfx.RLGR3 || st.ctx.height != 128) {
+        if res.is_err() {
+            st.last_fail_name = "rfx-rlgr3-failed"
+            st.last_fail_msg = "valid RLGR3 message failed to parse"
+        } else if st.ctx.entropy_mode != codec_rfx.RLGR3 || st.ctx.height != 128 {
             st.last_fail_name = "rfx-rlgr3-ctx-mismatch"
             st.last_fail_msg = "ctx mismatch after RLGR3"
         }
@@ -283,9 +289,15 @@ priv fn auth_choices() -> str {
 priv fn auth_act(mut st: AuthModelState, op: str) {
     let s_opt = std.mem.replace(mut st.sender, .None)
     let r_opt = std.mem.replace(mut st.receiver, .None)
-    let .Some(sender) = s_opt else { return }
+    let .Some(sender) = s_opt else {
+        st.last_fail_name = "auth-setup-failed"
+        st.last_fail_msg = "NtlmSecurity sender initialization failed"
+        return
+    }
     let .Some(receiver) = r_opt else {
         st.sender = .Some(sender)
+        st.last_fail_name = "auth-setup-failed"
+        st.last_fail_msg = "NtlmSecurity receiver initialization failed"
         return
     }
     if op == "recv_valid" {
@@ -294,9 +306,19 @@ priv fn auth_act(mut st: AuthModelState, op: str) {
         if st.ever_poisoned && res.is_ok() {
             st.last_fail_name = "auth-poisoned-accepted"
             st.last_fail_msg = "poisoned NtlmSecurity accepted a message"
-        } else if !st.ever_poisoned && res is .Ok(plain) && !std.bytes.eq(plain.view_of(), b"tear-ntlm") {
-            st.last_fail_name = "auth-plaintext-mismatch"
-            st.last_fail_msg = "unsealed plaintext did not match"
+        } else if !st.ever_poisoned {
+            match res {
+                .Ok(plain) => {
+                    if !std.bytes.eq(plain.view_of(), b"tear-ntlm") {
+                        st.last_fail_name = "auth-plaintext-mismatch"
+                        st.last_fail_msg = "unsealed plaintext did not match"
+                    }
+                }
+                .Err(_) => {
+                    st.last_fail_name = "auth-valid-rejected"
+                    st.last_fail_msg = "unpoisoned NtlmSecurity rejected a valid message"
+                }
+            }
         }
     } else if op == "recv_bad_mac" {
         let sealed = sender.gss_encrypt(b"tear-ntlm")
@@ -331,8 +353,8 @@ priv fn auth_act(mut st: AuthModelState, op: str) {
         }
         let nonce: [u8; 4] = [1, 2, 3, 4]
         let pk: [u8; 4] = [9, 8, 7, 6]
-        let c_pka = auth.compute_client_pub_key_auth(6, pk, nonce)
-        if c_pka.len() != 32 {
+        let c_pka = try auth.compute_client_pub_key_auth(6, pk, nonce)
+        if !(c_pka is .Ok(v) && v.len() == 32) {
             st.last_fail_name = "auth-credssp-v6-pka-len"
             st.last_fail_msg = "expected 32-byte v6 pubKeyAuth hash"
         }
@@ -370,7 +392,6 @@ priv fn auth_close(mut st: AuthModelState) {
 
 priv struct LicModelState {
     priv st: licensing.State
-    priv has_keys: bool
     priv last_fail_name: str
     priv last_fail_msg: str
     priv bug_planted: bool
@@ -379,7 +400,6 @@ priv struct LicModelState {
 pub fn LicModelState.new(bug: Option<str>) -> LicModelState {
     LicModelState {
         st: licensing.State.new(),
-        has_keys: false,
         last_fail_name: "",
         last_fail_msg: "",
         bug_planted: bug is .Some("planted-lic"),
@@ -411,9 +431,9 @@ priv fn lic_act(mut s: LicModelState, op: str) {
         for _ in 0..16 { body.push_byte(0) }
         if (try licensing.encode_licensing_pdu(licensing.LICENSE_PLATFORM_CHALLENGE, body.view_of())) is .Ok(pdu) {
             let res = try s.st.handle_pdu_with_random(pdu.view_of(), "alice", "ws", cr, pm)
-            if !s.has_keys && !(res is .Err(.ChallengeBeforeRequest)) {
+            if !(res is .Err(.ChallengeBeforeRequest)) {
                 s.last_fail_name = "lic-challenge-before-request"
-                s.last_fail_msg = "expected ChallengeBeforeRequest when has_keys=false"
+                s.last_fail_msg = "expected ChallengeBeforeRequest"
             }
         }
     } else if op == "alert_valid_client" {
@@ -444,7 +464,6 @@ priv fn lic_act(mut s: LicModelState, op: str) {
         }
     } else if op == "wipe" {
         s.st.wipe()
-        s.has_keys = false
     }
     if s.bug_planted && op == "new_license" {
         s.last_fail_name = "planted-lic-bug"
@@ -611,8 +630,6 @@ priv fn events_close(move st: EventsStreamState) {
 // --- Model 19: rdpedisp, rdpegfx, fastpath, codec, tpkt/x224/mcs/gcc/encoding/wire, tls_rdp ---
 
 priv struct CodecWireState {
-    priv pal: codec.Palette
-    priv bm_scratch: codec.BitmapScratch
     priv pl_scratch: codec.PlanarScratch
     priv ns_scratch: codec.NSCodecScratch
     priv last_fail_name: str
@@ -622,8 +639,6 @@ priv struct CodecWireState {
 
 pub fn CodecWireState.new(bug: Option<str>) -> CodecWireState {
     CodecWireState {
-        pal: codec.Palette.default_system(),
-        bm_scratch: codec.BitmapScratch.new(),
         pl_scratch: codec.PlanarScratch.new(),
         ns_scratch: codec.NSCodecScratch.new(),
         last_fail_name: "",
@@ -799,7 +814,6 @@ priv fn codec_wire_act(mut st: CodecWireState, op: str) {
             st.last_fail_name = "x224-data-hdr-failed"
             st.last_fail_msg = "x224 valid data header failed"
         }
-        // wire.ByteBufReader trickle check
         let wr = wire.ByteBufReader.from_bytes([1u8, 2, 3])
         if wr.buffered_len() != 3 {
             st.last_fail_name = "wire-reader-len"

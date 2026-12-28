@@ -218,6 +218,15 @@ pub struct DemandActivePDU {
 /// Decodes a `DemandActivePDU` from `data`, returning `(pdu, bytes_consumed)`.
 pub fn DemandActivePDU.deserialize(data: [u8]) -> (DemandActivePDU, u64) fails { Error } {
     let (sch, off) = ShareControlHeader.deserialize(data)?
+    if sch.pdu_type is .DeactivateAll {
+        fail Error.DeactivateAll
+    }
+    if !(sch.pdu_type is .DemandActive) {
+        fail Error.Malformed { msg: "expected DemandActivePDU, got ${std.text.show(sch.pdu_type)}" }
+    }
+    if sch.total_length != 0 && (sch.total_length.to_u64() < 22 || sch.total_length.to_u64() > data.len()) {
+        fail Error.Malformed { msg: "invalid DemandActivePDU totalLength ${sch.total_length}" }
+    }
     let share_id = read_u32_le_at(data, off, "DemandActivePDU shareID")?
     off += 4
     let len_src = read_u16_le_at(data, off, "DemandActivePDU lengthSourceDescriptor")?
@@ -251,6 +260,11 @@ pub fn DemandActivePDU.deserialize(data: [u8]) -> (DemandActivePDU, u64) fails {
         let (cap, used) = CapabilitySet.deserialize(data[cap_off..cap_end])?
         caps.push(cap)
         cap_off += used
+    }
+    if cap_off != cap_end {
+        fail Error.Malformed {
+            msg: "DemandActivePDU capabilities length mismatch: consumed ${cap_off - off}, declared $cap_payload_len",
+        }
     }
     off = cap_end
 
