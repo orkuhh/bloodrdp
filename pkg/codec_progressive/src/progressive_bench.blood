@@ -146,3 +146,319 @@ pub fn bench_progressive_add_saturate_i16(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+/// 4K surface geometry used by the multi-rect clipping stress benchmarks.
+priv const BENCH_4K_W: u64 = 3840
+priv const BENCH_4K_H: u64 = 2160
+priv const BENCH_CLIP_TILES: u64 = 256
+
+/// Builds a 4K-surface region message with 256 solid tiles (four full tile rows plus 16 tiles
+/// of the next row) and `num_rects` overlapping rects whose distinct y edges are concentrated
+/// inside those first four tile rows so the multi-rect clip-union sweep runs on every tile.
+priv fn bench_multi_rect_4k_message(num_rects: u64) -> Vec<u8> {
+    let rects = Vec.with_capacity<Rect>(num_rects)
+    let step = 128 / num_rects
+    for i in 0..num_rects {
+        let x = ((i * 137) % 640).to_u32()
+        let y0 = i * step
+        let y1 = 128 + i * step
+        rects.push(Rect { x, y: y0.to_u32(), width: 3200, height: (y1 - y0).to_u32() })
+    }
+    let enc = encode_component(zero_i16_vec(TILE_PIXELS), true)
+    let tiles = Vec.with_capacity<Vec<u8>>(BENCH_CLIP_TILES)
+    for ty in 0..4u64 {
+        for tx in 0..60u64 {
+            tiles.push(build_simple_tile(
+                [0, 0, 0],
+                tx.to_u16(),
+                ty.to_u16(),
+                0,
+                enc.view_of(),
+                enc.view_of(),
+                enc.view_of(),
+            ))
+        }
+    }
+    for tx in 0..16u64 {
+        tiles.push(build_simple_tile(
+            [0, 0, 0],
+            tx.to_u16(),
+            4,
+            0,
+            enc.view_of(),
+            enc.view_of(),
+            enc.view_of(),
+        ))
+    }
+    let quants: [codec_rfx.Quant; 1] = [uniform_quant(6)]
+    let progs: [ProgQuant; 0] = []
+    build_message(build_region_block(
+        rects.view_of(),
+        quants,
+        progs,
+        FLAG_DWT_REDUCE_EXTRAPOLATE,
+        tiles.view_of(),
+    ))
+}
+
+priv fn bench_decode_step_stride(mut d: Decoder, msg: [u8], mut dst: [u8], stride: u64) -> u64 {
+    let ok = (try d.decompress_into(0, msg, mut dst, stride)).is_ok()
+    assert ok
+    dst[0].to_u64()
+}
+
+priv fn bench_setup_surface_dims(mut d: Decoder, w: u64, h: u64, msg: [u8], mut dst: [u8]) {
+    let ok = (try d.create_surface(0, w, h)).is_ok()
+    assert ok
+    let _ = bench_decode_step_stride(mut d, msg, mut dst, w * 4)
+}
+
+/// Benchmarks 4K-surface 256-tile `TILE_SIMPLE` decode clipped against 64 overlapping region rects.
+pub fn bench_progressive_clip_4k_r64(mut b: std.perf.Bencher) -> u64 {
+    let msg = bench_multi_rect_4k_message(64)
+    let d = Decoder.new()
+    let dst = zero_u8_vec(BENCH_4K_W * BENCH_4K_H * 4)
+    bench_setup_surface_dims(mut d, BENCH_4K_W, BENCH_4K_H, msg.view_of(), mut dst.slice_mut(0, dst.len()))
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(bench_decode_step_stride(
+            mut d,
+            msg.view_of(),
+            mut dst.slice_mut(0, dst.len()),
+            BENCH_4K_W * 4,
+        ))
+    }
+    acc
+}
+
+/// Benchmarks 4K-surface 256-tile `TILE_SIMPLE` decode clipped against 128 overlapping region rects.
+pub fn bench_progressive_clip_4k_r128(mut b: std.perf.Bencher) -> u64 {
+    let msg = bench_multi_rect_4k_message(128)
+    let d = Decoder.new()
+    let dst = zero_u8_vec(BENCH_4K_W * BENCH_4K_H * 4)
+    bench_setup_surface_dims(mut d, BENCH_4K_W, BENCH_4K_H, msg.view_of(), mut dst.slice_mut(0, dst.len()))
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(bench_decode_step_stride(
+            mut d,
+            msg.view_of(),
+            mut dst.slice_mut(0, dst.len()),
+            BENCH_4K_W * 4,
+        ))
+    }
+    acc
+}
+
+/// Builds a dense multi-pass progressive sequence: `TILE_FIRST` at shift 6 followed by three
+/// `TILE_UPGRADE` passes (shifts 4, 2, 0; two refinement bits per band per pass) for a `gw * gh` grid.
+/// Returns `[first, upgrade1, upgrade2, upgrade3]` messages.
+priv fn bench_build_upgrade_chain(gw: u64, gh: u64) -> Vec<Vec<u8>> {
+    let rng = new_test_rng(409)
+    let target = bench_rand_coeffs(mut rng, 120)
+    let coder = ProgressiveCoder { target, sent: zero_i16_vec(TILE_PIXELS), prev: ZERO_QUANT }
+    let first_stream = coder_first(mut coder, uniform_quant(6))
+    let quants: [codec_rfx.Quant; 1] = [uniform_quant(6)]
+    let w = (gw * 64).to_u32()
+    let h = (gh * 64).to_u32()
+    let rects: [Rect; 1] = [Rect { x: 0, y: 0, width: w, height: h }]
+
+    let first_progs: [ProgQuant; 1] = [ProgQuant { quality: 0, q: [uniform_quant(6); 3] }]
+    let first_tiles = Vec.with_capacity<Vec<u8>>(gw * gh)
+    for ty in 0..gh {
+        for tx in 0..gw {
+            first_tiles.push(build_first_tile(
+                [0, 0, 0],
+                tx.to_u16(),
+                ty.to_u16(),
+                0,
+                0,
+                first_stream.view_of(),
+                first_stream.view_of(),
+                first_stream.view_of(),
+            ))
+        }
+    }
+    let msgs = Vec.with_capacity<Vec<u8>>(4)
+    msgs.push(build_message(build_region_block(
+        rects,
+        quants,
+        first_progs,
+        FLAG_DWT_REDUCE_EXTRAPOLATE,
+        first_tiles.view_of(),
+    )))
+
+    let pass_shifts: [u8; 3] = [4, 2, 0]
+    for pi in 0..3u64 {
+        let ps = pass_shifts[pi]
+        let (srl, raw) = coder_upgrade(mut coder, uniform_quant(ps))
+        let progs: [ProgQuant; 1] = [ProgQuant { quality: 0, q: [uniform_quant(ps); 3] }]
+        let tiles = Vec.with_capacity<Vec<u8>>(gw * gh)
+        for ty in 0..gh {
+            for tx in 0..gw {
+                tiles.push(build_upgrade_tile(
+                    [0, 0, 0],
+                    tx.to_u16(),
+                    ty.to_u16(),
+                    0,
+                    srl.view_of(),
+                    raw.view_of(),
+                    srl.view_of(),
+                    raw.view_of(),
+                    srl.view_of(),
+                    raw.view_of(),
+                ))
+            }
+        }
+        msgs.push(build_message(build_region_block(
+            rects,
+            quants,
+            progs,
+            FLAG_DWT_REDUCE_EXTRAPOLATE,
+            tiles.view_of(),
+        )))
+    }
+    msgs
+}
+
+priv struct BenchTileSnapshot {
+    priv curs: Vec<Vec<i16>>
+    priv signs: Vec<Vec<u8>>
+    priv bit_pos: Vec<[codec_rfx.Quant; 3]>
+    priv passes: Vec<u16>
+}
+
+priv fn bench_snapshot_tiles(d: Decoder, s_idx: u64) -> BenchTileSnapshot {
+    let n = d.surfaces[s_idx].surface.tiles.len()
+    let curs = Vec.with_capacity<Vec<i16>>(n)
+    let signs = Vec.with_capacity<Vec<u8>>(n)
+    let bit_pos = Vec.with_capacity<[codec_rfx.Quant; 3]>(n)
+    let passes = Vec.with_capacity<u16>(n)
+    for ti in 0..n {
+        let t = d.surfaces[s_idx].surface.tiles[ti]
+        let c = zero_i16_vec(3 * TILE_PIXELS)
+        copy_i16_simd(mut c.slice_mut(0, 3 * TILE_PIXELS), t.current.view_of())
+        curs.push(move c)
+        let sg = zero_u8_vec(3 * TILE_PIXELS)
+        let _ = std.slice.copy_from(mut sg.slice_mut(0, 3 * TILE_PIXELS), t.sign.view_of())
+        signs.push(move sg)
+        bit_pos.push(t.bit_pos)
+        passes.push(t.pass)
+    }
+    BenchTileSnapshot { curs, signs, bit_pos, passes }
+}
+
+priv fn bench_restore_tiles(mut d: Decoder, s_idx: u64, snap: BenchTileSnapshot) {
+    let n = d.surfaces[s_idx].surface.tiles.len()
+    for ti in 0..n {
+        copy_i16_simd(
+            mut d.surfaces[s_idx].surface.tiles[ti].current.slice_mut(0, 3 * TILE_PIXELS),
+            snap.curs[ti].view_of(),
+        )
+        let _ = std.slice.copy_from(
+            mut d.surfaces[s_idx].surface.tiles[ti].sign.slice_mut(0, 3 * TILE_PIXELS),
+            snap.signs[ti].view_of(),
+        )
+        d.surfaces[s_idx].surface.tiles[ti].bit_pos = snap.bit_pos[ti]
+        d.surfaces[s_idx].surface.tiles[ti].pass = snap.passes[ti]
+    }
+}
+
+priv fn bench_setup_upgrade_chain(
+    mut d: Decoder,
+    w: u64,
+    h: u64,
+    msgs: [Vec<u8>],
+    mut dst: [u8],
+    stride: u64,
+) {
+    let ok = (try d.create_surface(0, w, h)).is_ok()
+    assert ok
+    let _ = bench_decode_step_stride(mut d, msgs[0].view_of(), mut dst, stride)
+    for mi in 1..msgs.len() {
+        let _ = bench_decode_step_stride(mut d, msgs[mi].view_of(), mut dst, stride)
+    }
+}
+
+/// Benchmarks upgrade-only decoding (3 dense `TILE_UPGRADE` passes per iteration, with tile state
+/// restored to the first-pass snapshot before each iteration) on 16 tiles.
+pub fn bench_progressive_upgrade_dense_only_16tiles(mut b: std.perf.Bencher) -> u64 {
+    let msgs = bench_build_upgrade_chain(4, 4)
+    let d = Decoder.new()
+    let dst = zero_u8_vec(256 * 256 * 4)
+    let ok = (try d.create_surface(0, 256, 256)).is_ok()
+    assert ok
+    let _ = bench_decode_step_stride(mut d, msgs[0].view_of(), mut dst.slice_mut(0, dst.len()), 256 * 4)
+    let snap = bench_snapshot_tiles(d, 0)
+    for mi in 1..msgs.len() {
+        let _ = bench_decode_step_stride(mut d, msgs[mi].view_of(), mut dst.slice_mut(0, dst.len()), 256 * 4)
+    }
+    let acc: u64 = 0
+    while b.step() {
+        bench_restore_tiles(mut d, 0, snap)
+        let v = 0u64
+        for mi in 1..msgs.len() {
+            v += bench_decode_step_stride(mut d, msgs[mi].view_of(), mut dst.slice_mut(0, dst.len()), 256 * 4)
+        }
+        acc = acc.wrapping_add(v)
+    }
+    acc
+}
+
+/// Benchmarks first-pass plus 3 dense `TILE_UPGRADE` passes on 16 tiles.
+pub fn bench_progressive_upgrade_dense_first_16tiles(mut b: std.perf.Bencher) -> u64 {
+    let msgs = bench_build_upgrade_chain(4, 4)
+    let d = Decoder.new()
+    let dst = zero_u8_vec(256 * 256 * 4)
+    bench_setup_upgrade_chain(mut d, 256, 256, msgs.view_of(), mut dst.slice_mut(0, dst.len()), 256 * 4)
+    let acc: u64 = 0
+    while b.step() {
+        let v = 0u64
+        for mi in 0..msgs.len() {
+            v += bench_decode_step_stride(mut d, msgs[mi].view_of(), mut dst.slice_mut(0, dst.len()), 256 * 4)
+        }
+        acc = acc.wrapping_add(v)
+    }
+    acc
+}
+
+/// Benchmarks upgrade-only decoding (3 dense `TILE_UPGRADE` passes per iteration, with tile state
+/// restored to the first-pass snapshot before each iteration) on 256 tiles.
+pub fn bench_progressive_upgrade_dense_only_256tiles(mut b: std.perf.Bencher) -> u64 {
+    let msgs = bench_build_upgrade_chain(16, 16)
+    let d = Decoder.new()
+    let dst = zero_u8_vec(1024 * 1024 * 4)
+    let ok = (try d.create_surface(0, 1024, 1024)).is_ok()
+    assert ok
+    let _ = bench_decode_step_stride(mut d, msgs[0].view_of(), mut dst.slice_mut(0, dst.len()), 1024 * 4)
+    let snap = bench_snapshot_tiles(d, 0)
+    for mi in 1..msgs.len() {
+        let _ = bench_decode_step_stride(mut d, msgs[mi].view_of(), mut dst.slice_mut(0, dst.len()), 1024 * 4)
+    }
+    let acc: u64 = 0
+    while b.step() {
+        bench_restore_tiles(mut d, 0, snap)
+        let v = 0u64
+        for mi in 1..msgs.len() {
+            v += bench_decode_step_stride(mut d, msgs[mi].view_of(), mut dst.slice_mut(0, dst.len()), 1024 * 4)
+        }
+        acc = acc.wrapping_add(v)
+    }
+    acc
+}
+
+/// Benchmarks first-pass plus 3 dense `TILE_UPGRADE` passes on 256 tiles.
+pub fn bench_progressive_upgrade_dense_first_256tiles(mut b: std.perf.Bencher) -> u64 {
+    let msgs = bench_build_upgrade_chain(16, 16)
+    let d = Decoder.new()
+    let dst = zero_u8_vec(1024 * 1024 * 4)
+    bench_setup_upgrade_chain(mut d, 1024, 1024, msgs.view_of(), mut dst.slice_mut(0, dst.len()), 1024 * 4)
+    let acc: u64 = 0
+    while b.step() {
+        let v = 0u64
+        for mi in 0..msgs.len() {
+            v += bench_decode_step_stride(mut d, msgs[mi].view_of(), mut dst.slice_mut(0, dst.len()), 1024 * 4)
+        }
+        acc = acc.wrapping_add(v)
+    }
+    acc
+}
