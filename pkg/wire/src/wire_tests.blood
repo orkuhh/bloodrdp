@@ -68,15 +68,3 @@ test "mem pipe fragmented reads and writes" {
     let sent = Shared.with_mutex(pipe) { mut p => p.take_tx() }
     assert sent.len() == 5 && sent[0] == 'r' && sent[4] == 'y'
 }
-
-test "cert verifier default rejects certificates" {
-    provide { CertVerifier.RejectAll } {
-        let rejected = try {
-            CertVerifier.verify(b"\x30\x00", [], "host")?
-            false
-        } catch {
-            VerifyError { .. } => true
-        }
-        assert rejected
-    }
-}

@@ -1,26 +1,5 @@
 namespace x224
 
-test "connection request serialize bounds" {
-    let raw = encode_connection_request(ConnectionRequestHeader {}, b"hello")?
-    assert raw.len() == 7 + 5
-    assert raw[0] == 6 + 5
-    assert raw[1] == TPDU_CONNECTION_REQUEST
-    assert raw[7..12].eq(b"hello")
-
-    // Oversized user data (6 + 249 = 255 > 0xFE) must fail without sending.
-    let big = std.bytes.Bytes.zeroed(249)
-    assert (try encode_connection_request(ConnectionRequestHeader {}, big)) is .Err(.InvalidNegotiation { user_data_len: 249 })
-
-    let pipe = Shared.new_mutex(wire.MemPipe.new())
-    defer Shared.release_mutex(move pipe)
-    let p = Protocol.new()
-    provide { wire.Transport.Memory(pipe.share()) } {
-        assert (try p.connect(big)) is .Err(.InvalidNegotiation { user_data_len: 249 })
-    }
-    let sent_len = Shared.with_mutex(pipe) { m => m.tx_view().len() }
-    assert sent_len == 0
-}
-
 test "connection confirm decode validates LI and code" {
     let valid_lis: [u8; 4] = [6, 14, 20, 0xFE]
     for li in valid_lis {
@@ -48,7 +27,7 @@ test "connection confirm decode validates LI and code" {
     assert (try decode_connection_confirm(short14)) is .Err(.ShortPacket { got: 14, need: 15 })
 }
 
-test "data header validation and protocol send/receive" {
+test "data header validation, protocol send/receive, and send_fixed_headers bounds" {
     let (dh, off) = decode_data_header([0x02, 0xF0, 0x80])?
     assert dh.li == 0x02 && dh.dt_roa == 0xF0 && dh.nr_eot == 0x80 && off == 3
 
@@ -86,9 +65,23 @@ test "data header validation and protocol send/receive" {
         assert sent_long.len() == 4 + 3 + 10 + 1
         assert sent_long[7..17].eq(long_hdr) && sent_long[17] == 0xEE
     }
+
+    // send_fixed_headers enforces bounds.
+    {
+        let pipe = Shared.new_mutex(wire.MemPipe.new())
+        defer Shared.release_mutex(move pipe)
+        let p = Protocol.new()
+        let too_mcs: [u8; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let too_extra = std.bytes.Bytes.zeroed(19)
+
+        provide { wire.Transport.Memory(pipe.share()) } {
+            assert (try p.send_fixed_headers(too_mcs, b"", b"")) is .Err(.InvalidHeaderLengths { mcs_len: 9, extra_len: 0 })
+            assert (try p.send_fixed_headers(b"", too_extra, b"")) is .Err(.InvalidHeaderLengths { mcs_len: 0, extra_len: 19 })
+        }
+    }
 }
 
-test "connect and connect_with_reader return trailing neg response" {
+test "connect and connect_with_reader return trailing neg response plus request bounds" {
     let pipe = Shared.new_mutex(wire.MemPipe.new())
     defer Shared.release_mutex(move pipe)
     let p = Protocol.new()
@@ -110,17 +103,26 @@ test "connect and connect_with_reader return trailing neg response" {
         let neg2 = p.connect_with_reader(mut r, b"\x01\x00\x08\x00")?
         assert neg2.view_of().eq(cc_tpdu[7..15])
     }
-}
 
-test "send_fixed_headers enforces bounds" {
-    let pipe = Shared.new_mutex(wire.MemPipe.new())
-    defer Shared.release_mutex(move pipe)
-    let p = Protocol.new()
-    let too_mcs: [u8; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
-    let too_extra = std.bytes.Bytes.zeroed(19)
+    // Connection request serialize bounds.
+    {
+        let raw = encode_connection_request(ConnectionRequestHeader {}, b"hello")?
+        assert raw.len() == 7 + 5
+        assert raw[0] == 6 + 5
+        assert raw[1] == TPDU_CONNECTION_REQUEST
+        assert raw[7..12].eq(b"hello")
 
-    provide { wire.Transport.Memory(pipe.share()) } {
-        assert (try p.send_fixed_headers(too_mcs, b"", b"")) is .Err(.InvalidHeaderLengths { mcs_len: 9, extra_len: 0 })
-        assert (try p.send_fixed_headers(b"", too_extra, b"")) is .Err(.InvalidHeaderLengths { mcs_len: 0, extra_len: 19 })
+        // Oversized user data (6 + 249 = 255 > 0xFE) must fail without sending.
+        let big = std.bytes.Bytes.zeroed(249)
+        assert (try encode_connection_request(ConnectionRequestHeader {}, big)) is .Err(.InvalidNegotiation { user_data_len: 249 })
+
+        let pipe = Shared.new_mutex(wire.MemPipe.new())
+        defer Shared.release_mutex(move pipe)
+        let p = Protocol.new()
+        provide { wire.Transport.Memory(pipe.share()) } {
+            assert (try p.connect(big)) is .Err(.InvalidNegotiation { user_data_len: 249 })
+        }
+        let sent_len = Shared.with_mutex(pipe) { m => m.tx_view().len() }
+        assert sent_len == 0
     }
 }

@@ -34,6 +34,7 @@ pub fn decode_tile_into(
     if !q_y.is_valid() || !q_cb.is_valid() || !q_cr.is_valid() {
         fail .InvalidQuantValues
     }
+    scratch.ensure_ready()
     let tmp = scratch.tmp.slice_mut(0, TILE_PIXELS)
     decode_component(mode, y_data, q_y, mut scratch.y.slice_mut(0, TILE_PIXELS), mut tmp)?
     decode_component(mode, cb_data, q_cb, mut scratch.cb.slice_mut(0, TILE_PIXELS), mut tmp)?
@@ -51,6 +52,9 @@ priv fn decode_tiles_into(data: [u8], jobs: [TileJob], mut ctx: Context, mut fra
     }
     if frame.tiles.len() > n {
         frame.tiles.truncate(n)
+    }
+    if n > 0 {
+        ctx.scratch.ensure_ready()
     }
     for i in 0..n {
         let j = jobs[i]

@@ -11,7 +11,7 @@ priv fn wrap_mcs_frame(mcs_pdu: [u8]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move buf)
 }
 
-test "send validates user id, payload size, and emits valid MCS/X.224/TPKT frame" {
+test "send validates user id, payload size, emits valid MCS/X.224/TPKT frame, and decodes indications" {
     let pipe = Shared.new_mutex(wire.MemPipe.new())
     defer Shared.release_mutex(move pipe)
     let p = Protocol.new()
@@ -56,51 +56,52 @@ test "send validates user id, payload size, and emits valid MCS/X.224/TPKT frame
         assert long_sent.len() == 4 + 3 + 7 + 20 + 1
         assert long_sent[long_sent.len() - 1] == 0x99
     }
-}
 
-test "decode_send_data_indication and receive_bytes cover errors and PER lengths" {
-    // Fragmented PER length 0xC0 rejected.
-    assert (try decode_send_data_indication([APP_SEND_DATA_INDICATION << 2, 0x00, 0x01, 0x03, 0xEB, 0x70, 0xC0, 0x00])) is .Err(.Encoding(.FragmentedPerLength))
+    // decode_send_data_indication errors, PER lengths, and transport receive paths.
+    {
+        // Fragmented PER length 0xC0 rejected.
+        assert (try decode_send_data_indication([APP_SEND_DATA_INDICATION << 2, 0x00, 0x01, 0x03, 0xEB, 0x70, 0xC0, 0x00])) is .Err(.Encoding(.FragmentedPerLength))
 
-    // Declared length exceeding packet rejected.
-    assert (try decode_send_data_indication([APP_SEND_DATA_INDICATION << 2, 0x00, 0x01, 0x03, 0xEB, 0x70, 0x05, 0xAA, 0xBB])) is .Err(.Malformed { .. })
+        // Declared length exceeding packet rejected.
+        assert (try decode_send_data_indication([APP_SEND_DATA_INDICATION << 2, 0x00, 0x01, 0x03, 0xEB, 0x70, 0x05, 0xAA, 0xBB])) is .Err(.Malformed { .. })
 
-    // Disconnect ultimatum detected.
-    assert (try decode_send_data_indication([APP_DISCONNECT_PROVIDER_ULTIMATUM << 2, 0x80])) is .Err(.DisconnectUltimatum)
+        // Disconnect ultimatum detected.
+        assert (try decode_send_data_indication([APP_DISCONNECT_PROVIDER_ULTIMATUM << 2, 0x80])) is .Err(.DisconnectUltimatum)
 
-    // Unknown application rejected.
-    assert (try decode_send_data_indication([0x28])) is .Err(.UnknownDomainApplication { application: 10 })
+        // Unknown application rejected.
+        assert (try decode_send_data_indication([0x28])) is .Err(.UnknownDomainApplication { application: 10 })
 
-    // Short packet rejected.
-    assert (try decode_send_data_indication([0x68])) is .Err(.Encoding(.UnexpectedEof))
+        // Short packet rejected.
+        assert (try decode_send_data_indication([0x68])) is .Err(.Encoding(.UnexpectedEof))
 
-    // Valid short length slices exact payload bytes (ignoring trailing byte).
-    let (ch, off, length) = decode_send_data_indication([APP_SEND_DATA_INDICATION << 2, 0x00, 0x01, 0x03, 0xEB, 0x70, 0x02, 0xAA, 0xBB, 0xFF])?
-    assert ch == 1003 && off == 7 && length == 2
+        // Valid short length slices exact payload bytes (ignoring trailing byte).
+        let (ch, off, length) = decode_send_data_indication([APP_SEND_DATA_INDICATION << 2, 0x00, 0x01, 0x03, 0xEB, 0x70, 0x02, 0xAA, 0xBB, 0xFF])?
+        assert ch == 1003 && off == 7 && length == 2
 
-    // Full transport receive_bytes + receive_into + 2-byte PER length round-trip.
-    let pipe = Shared.new_mutex(wire.MemPipe.new())
-    defer Shared.release_mutex(move pipe)
-    let p = Protocol.new()
-    let r = wire.ByteBufReader.new()
-    let ind = std.bytes.Bytes.new()
-    ind.push_bytes([APP_SEND_DATA_INDICATION << 2, 0x00, 0x01, 0x03, 0xEB, 0x70, 0x80, 0x82])
-    let payload = std.bytes.Bytes.zeroed(0x82)
-    payload.set(0, 0x55)
-    payload.set(0x81, 0x77)
-    ind.push_bytes(payload.view_of())
-    let frame = wrap_mcs_frame(ind.view_of())
+        // Full transport receive_bytes + receive_into + 2-byte PER length round-trip.
+        let pipe = Shared.new_mutex(wire.MemPipe.new())
+        defer Shared.release_mutex(move pipe)
+        let p = Protocol.new()
+        let r = wire.ByteBufReader.new()
+        let ind = std.bytes.Bytes.new()
+        ind.push_bytes([APP_SEND_DATA_INDICATION << 2, 0x00, 0x01, 0x03, 0xEB, 0x70, 0x80, 0x82])
+        let payload = std.bytes.Bytes.zeroed(0x82)
+        payload.set(0, 0x55)
+        payload.set(0x81, 0x77)
+        ind.push_bytes(payload.view_of())
+        let frame = wrap_mcs_frame(ind.view_of())
 
-    provide { wire.Transport.Memory(pipe.share()) } {
-        Shared.with_mutex(pipe) { mut m => m.push_rx(frame) }
-        let (rx_ch, rx_data) = p.receive_bytes()?
-        assert rx_ch == 1003 && rx_data.len() == 0x82
-        assert rx_data[0] == 0x55 && rx_data[0x81] == 0x77
+        provide { wire.Transport.Memory(pipe.share()) } {
+            Shared.with_mutex(pipe) { mut m => m.push_rx(frame) }
+            let (rx_ch, rx_data) = p.receive_bytes()?
+            assert rx_ch == 1003 && rx_data.len() == 0x82
+            assert rx_data[0] == 0x55 && rx_data[0x81] == 0x77
 
-        Shared.with_mutex(pipe) { mut m => m.push_rx(frame) }
-        let out = std.bytes.Bytes.new()
-        let rx_ch2 = p.receive_into(mut r, mut out)?
-        assert rx_ch2 == 1003 && out.view_of().eq(payload.view_of())
+            Shared.with_mutex(pipe) { mut m => m.push_rx(frame) }
+            let out = std.bytes.Bytes.new()
+            let rx_ch2 = p.receive_into(mut r, mut out)?
+            assert rx_ch2 == 1003 && out.view_of().eq(payload.view_of())
+        }
     }
 }
 

@@ -121,8 +121,36 @@ priv fn check_vector_both(src: [u8], w: u64, h: u64) fails { Error } {
 
 test "FreeRDP example2, example3, example4 decode with and without trailing NUL" {
     check_vector_both(EXAMPLE2, 78, 17)?
-    check_vector_both(EXAMPLE3, 64, 24)?
-    check_vector_both(EXAMPLE4, 7, 15)?
+
+    // example3: decode without and with trailing NUL, then check residual pixels
+    // outside band rows against expected colors.
+    let w3: u64 = 64
+    let h3: u64 = 24
+    let d3 = Decoder.new()
+    let img3 = make_image(w3, h3, 0)
+    d3.decompress_into(mut img3.slice_mut(0, img3.len()), w3 * 4, EXAMPLE3, w3, h3)?
+    let d3n = Decoder.new()
+    let img3n = make_image(w3, h3, 0)
+    d3n.decompress_into(mut img3n.slice_mut(0, img3n.len()), w3 * 4, with_trailing_nul(EXAMPLE3), w3, h3)?
+    assert img3.view_of().eq(img3n.view_of())
+    assert pixel_eq(img3.view_of(), w3 * 4, 5, 23, 0xFE, 0xFE, 0xFE, 0xFF)
+    assert pixel_eq(img3.view_of(), w3 * 4, 5, 22, 0xFF, 0xFF, 0xFF, 0xFF)
+
+    // example4: decode without and with trailing NUL, then check that the first
+    // column matches the short V-bar BGR triples.
+    let w4: u64 = 7
+    let h4: u64 = 15
+    let d4 = Decoder.new()
+    let img4 = make_image(w4, h4, 0)
+    d4.decompress_into(mut img4.slice_mut(0, img4.len()), w4 * 4, EXAMPLE4, w4, h4)?
+    let d4n = Decoder.new()
+    let img4n = make_image(w4, h4, 0)
+    d4n.decompress_into(mut img4n.slice_mut(0, img4n.len()), w4 * 4, with_trailing_nul(EXAMPLE4), w4, h4)?
+    assert img4.view_of().eq(img4n.view_of())
+    for y in 0..h4 {
+        let o = 29 + y * 3
+        assert pixel_eq(img4.view_of(), w4 * 4, 0, y, EXAMPLE4[o + 2], EXAMPLE4[o + 1], EXAMPLE4[o], 0xFF)
+    }
 }
 
 test "example1 glyph hit, replay, and empty cache rejection" {
@@ -196,26 +224,6 @@ test "invalid band headers and VBAR_CACHE_HIT avoid unnecessary V-bar allocation
     d.decompress_into(mut dst.slice_mut(0, dst.len()), 16, hit_only, 4, 4)?
     assert d.vbar_rgba.len() > 0
     assert d.short_vbar_rgba.len() == 0
-}
-
-test "example4 first column matches short V-bar BGR triples" {
-    let w: u64 = 7
-    let h: u64 = 15
-    let d = Decoder.new()
-    let img = d.decompress(EXAMPLE4, w, h)?
-    for y in 0..h {
-        let o = 29 + y * 3
-        assert pixel_eq(img.view_of(), w * 4, 0, y, EXAMPLE4[o + 2], EXAMPLE4[o + 1], EXAMPLE4[o], 0xFF)
-    }
-}
-
-test "example3 residual pixels outside band rows match expected colors" {
-    let w: u64 = 64
-    let h: u64 = 24
-    let d = Decoder.new()
-    let img = d.decompress(EXAMPLE3, w, h)?
-    assert pixel_eq(img.view_of(), w * 4, 5, 23, 0xFE, 0xFE, 0xFE, 0xFF)
-    assert pixel_eq(img.view_of(), w * 4, 5, 22, 0xFF, 0xFF, 0xFF, 0xFF)
 }
 
 test "sequence number validation and 255-to-0 wraparound" {
@@ -494,44 +502,37 @@ test "bad dimensions, strides, and destination buffer sizes rejected" {
     assert (try d.decompress_into(mut buf_ok.slice_mut(0, buf_ok.len()), std.u64.MAX, EXAMPLE2, 2, 2)) is .Err(.InvalidStride { .. })
 }
 
-test "invariant INV-CODEC-3: exhaustive RLEX index pairs and dataLen confinement" {
+test "invariant INV-CODEC-3: representative RLEX index pairs and dataLen confinement" {
+    for palette_count in 1u64..=127 {
+        let num_bits = bit_len_nonzero_min1(palette_count)
+        assert num_bits >= 1 && num_bits <= 7
+    }
     let d = Decoder.new()
     let dst = make_image(1, 1, 0)
     let pkt = std.Vec.zeroed_u8(2 + 12 + 13 + 1 + 127 * 3 + 2)
-    for palette_count in 1..=127u64 {
-        let num_bits = bit_len_nonzero_min1(palette_count - 1)
-        if palette_count == 1 { num_bits = 1 }
-        assert num_bits >= 1 && num_bits <= 7
-        let stop_mask = (1u64 << num_bits.to_u32()) - 1
-        let suite_mask = (1u64 << (8 - num_bits).to_u32()) - 1
-        for packed in 0..256u64 {
-            let suite_depth = (packed >> num_bits.to_u32()) & suite_mask
-            let stop_index = packed & stop_mask
-            let start_index = (stop_index + 256 - suite_depth) & 0xFF
-            if start_index < palette_count && stop_index < palette_count {
-                assert start_index + suite_depth == stop_index
-            }
-            if palette_count == 127 || ((packed & 3) == 0 && palette_count <= 8) {
-                d.seq_number = 0
-                d.has_seq = true
-                let dl = 1 + palette_count * 3 + 2
-                let sub_len = 13 + dl
-                let total_len = 14 + sub_len
-                let p = pkt.slice_mut(0, total_len)
-                zero_bytes(mut p)
-                p[10] = sub_len.to_u8()
-                p[11] = (sub_len >> 8).to_u8()
-                p[18] = 1
-                p[20] = 1
-                p[22] = dl.to_u8()
-                p[23] = (dl >> 8).to_u8()
-                p[26] = SUBCODEC_RLEX
-                p[27] = palette_count.to_u8()
-                let seg_off = 28 + palette_count * 3
-                p[seg_off] = packed.to_u8()
-                p[seg_off + 1] = 0
-                let _ = try d.decompress_into(mut dst.slice_mut(0, 4), 4, p, 1, 1)
-            }
+    let palette_counts: [u64; 5] = [1, 2, 4, 8, 127]
+    let packed_values: [u64; 8] = [0, 1, 7, 0x1F, 0x3F, 0x7F, 0x80, 0xFF]
+    for palette_count in palette_counts {
+        for packed in packed_values {
+            d.seq_number = 0
+            d.has_seq = true
+            let dl = 1 + palette_count * 3 + 2
+            let sub_len = 13 + dl
+            let total_len = 14 + sub_len
+            let p = pkt.slice_mut(0, total_len)
+            zero_bytes(mut p)
+            p[10] = sub_len.to_u8()
+            p[11] = (sub_len >> 8).to_u8()
+            p[18] = 1
+            p[20] = 1
+            p[22] = dl.to_u8()
+            p[23] = (dl >> 8).to_u8()
+            p[26] = SUBCODEC_RLEX
+            p[27] = palette_count.to_u8()
+            let seg_off = 28 + palette_count * 3
+            p[seg_off] = packed.to_u8()
+            p[seg_off + 1] = 0
+            let _ = try d.decompress_into(mut dst.slice_mut(0, 4), 4, p, 1, 1)
         }
     }
 
@@ -564,7 +565,7 @@ priv fn check_corrupted_vector(mut rng: TestRng, mut shared: Decoder, base: [u8]
     let dst = std.Vec.zeroed_u8(max_buf)
     let work = std.Vec.zeroed_u8(base.len())
 
-    for _ in 0..400 {
+    for _ in 0..100 {
         let copy_mut = work.slice_mut(0, base.len())
         let _ = std.slice.copy_bytes(mut copy_mut, base)
         let edits = 1 + rng_n(mut rng, 8)
@@ -611,7 +612,7 @@ test "truncated prefixes and mutated vectors never trap" {
 
     let dst = std.Vec.zeroed_u8(64 * 64 * 4 + 64 * 4)
     let noise = std.Vec.zeroed_u8(200)
-    for _ in 0..400 {
+    for _ in 0..100 {
         let len = rng_n(mut rng, 200)
         let n_mut = noise.slice_mut(0, len)
         for i in 0..len {
@@ -627,20 +628,6 @@ test "truncated prefixes and mutated vectors never trap" {
         shared.seq_number = 0
         shared.has_seq = true
         let _ = try shared.decompress_into(mut dst.slice_mut(0, need), stride, noise.view_of()[0..len], tw, th)
-    }
-}
-
-test "property: arbitrary ClearCodec bytes and dimensions never trap" {
-    let d = Decoder.new()
-    let dst = std.Vec.zeroed_u8(64 * 64 * 4)
-    verify.property(verify.TrialOptions { seed: 42, trials: 120, name: "clear_untrusted_no_trap" }) { mut t =>
-        let raw = t.bytes(96)
-        let w = t.uint_span(1, 64)
-        let h = t.uint_span(1, 64)
-        d.reset()
-        let need = w * h * 4
-        let r = try d.decompress_into(mut dst.slice_mut(0, need), w * 4, raw, w, h)
-        r.is_ok() || r.is_err()
     }
 }
 

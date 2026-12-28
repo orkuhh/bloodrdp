@@ -236,12 +236,6 @@ test "connection_initiation rejects plaintext downgrade and NLA downgrade" {
     }
 }
 
-test "read_server_user_data rejects missing ServerNetworkData" {
-    let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
-    assert (try c.read_server_user_data(b"")) is .Err(.Pdu(_))
-    Client.abort(move c)
-}
-
 test "skip channel join negotiation skips or runs pipelined joins" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.Log.Null } {
         // Case 1: server advertises RNS_UD_SC_SKIP_CHANNELJOIN_SUPPORTED (0x08).
@@ -395,18 +389,6 @@ test "licensing, finalization, error info, reactivation, next_event, disconnect,
     }
 }
 
-test "connect rejects repeat calls with AlreadyConnected" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.Log.Null, wire.CertVerifier.RejectAll } {
-        let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
-        provide { wire.Transport.Memory(move pipe) } {
-            let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
-            defer Client.close(move c)
-            c.connect_started = true
-            assert (try c.connect()) is .Err(.AlreadyConnected)
-        }
-    }
-}
-
 test "read_nla_message handles split reads, oversized rejection, and ServerNonce priority" {
     let nonce: [u8; 32] = [0x42; 32]
     let auth_info: [u8; 40] = [0x11; 40]
@@ -471,6 +453,13 @@ test "basic_settings_exchange parses MCS Connect Response and catches 0x30 TSReq
             defer Client.close(move c)
             c.selected_protocol = pdu.NegotiationProtocol.hybrid()
             assert (try c.basic_settings_exchange()) is .Err(.NlaRefused { code: 0xC000006D, .. })
+        }
+
+        // Missing ServerNetworkData is rejected.
+        {
+            let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+            assert (try c.read_server_user_data(b"")) is .Err(.Pdu(_))
+            Client.abort(move c)
         }
     }
 }

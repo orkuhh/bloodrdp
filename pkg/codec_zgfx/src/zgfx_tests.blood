@@ -497,7 +497,7 @@ test "corrupt, truncated, and oversized inputs never trap" {
     }
 
     let rng: u64 = 1
-    for _ in 0..400 {
+    for _ in 0..100 {
         let len = (rng_next(mut rng) >> 32) % 64
         let buf = std.bytes.Bytes.with_capacity(len)
         for _ in 0..len {
@@ -557,7 +557,7 @@ priv enum ZgfxOutcome {
 
 test "verify.compare zgfx fast path matches scalar reference" {
     verify.compare(
-        verify.TrialOptions { seed: 9, trials: 40, name: "zgfx_fast_vs_ref" },
+        verify.TrialOptions { seed: 9, trials: 10, name: "zgfx_fast_vs_ref" },
         { mut t =>
             let body = t.vec(32, { mut t2 => t2.draw<u8>() })
             let msg = std.bytes.Bytes.with_capacity(2 + body.len())

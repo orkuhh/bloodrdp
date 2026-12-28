@@ -5,147 +5,152 @@ priv fn assert_der_int(val: i64, want: [u8]) {
     assert std.bytes.eq(got, want)
 }
 
-test "encode_integer der minimal two's complement" {
-    assert_der_int(0, [0x02, 0x01, 0x00])
-    assert_der_int(127, [0x02, 0x01, 0x7F])
-    assert_der_int(128, [0x02, 0x02, 0x00, 0x80])
-    assert_der_int(255, [0x02, 0x02, 0x00, 0xFF])
-    assert_der_int(0x7FFF, [0x02, 0x02, 0x7F, 0xFF])
-    assert_der_int(0x8000, [0x02, 0x03, 0x00, 0x80, 0x00])
-    assert_der_int(0xFFFF, [0x02, 0x03, 0x00, 0xFF, 0xFF])
-    assert_der_int(0x7FFFFF, [0x02, 0x03, 0x7F, 0xFF, 0xFF])
-    assert_der_int(0x800000, [0x02, 0x04, 0x00, 0x80, 0x00, 0x00])
-    assert_der_int(0xFFFFFF, [0x02, 0x04, 0x00, 0xFF, 0xFF, 0xFF])
-    assert_der_int(0x7FFFFFFF, [0x02, 0x04, 0x7F, 0xFF, 0xFF, 0xFF])
-    assert_der_int(-1, [0x02, 0x01, 0xFF])
-    assert_der_int(-128, [0x02, 0x01, 0x80])
-    assert_der_int(-129, [0x02, 0x02, 0xFF, 0x7F])
-    assert_der_int(-32768, [0x02, 0x02, 0x80, 0x00])
-    assert_der_int(-32769, [0x02, 0x03, 0xFF, 0x7F, 0xFF])
-    assert_der_int(-8388609, [0x02, 0x04, 0xFF, 0x7F, 0xFF, 0xFF])
-    assert_der_int(-2147483648, [0x02, 0x04, 0x80, 0x00, 0x00, 0x00])
-    assert_der_int(0x80000000, [0x02, 0x05, 0x00, 0x80, 0x00, 0x00, 0x00])
-}
+test "credssp der integer ntstatus tag and ts_request strict validation" {
+    // encode_integer emits minimal DER two's complement.
+    {
+        assert_der_int(0, [0x02, 0x01, 0x00])
+        assert_der_int(127, [0x02, 0x01, 0x7F])
+        assert_der_int(128, [0x02, 0x02, 0x00, 0x80])
+        assert_der_int(255, [0x02, 0x02, 0x00, 0xFF])
+        assert_der_int(0x7FFF, [0x02, 0x02, 0x7F, 0xFF])
+        assert_der_int(0x8000, [0x02, 0x03, 0x00, 0x80, 0x00])
+        assert_der_int(0xFFFF, [0x02, 0x03, 0x00, 0xFF, 0xFF])
+        assert_der_int(0x7FFFFF, [0x02, 0x03, 0x7F, 0xFF, 0xFF])
+        assert_der_int(0x800000, [0x02, 0x04, 0x00, 0x80, 0x00, 0x00])
+        assert_der_int(0xFFFFFF, [0x02, 0x04, 0x00, 0xFF, 0xFF, 0xFF])
+        assert_der_int(0x7FFFFFFF, [0x02, 0x04, 0x7F, 0xFF, 0xFF, 0xFF])
+        assert_der_int(-1, [0x02, 0x01, 0xFF])
+        assert_der_int(-128, [0x02, 0x01, 0x80])
+        assert_der_int(-129, [0x02, 0x02, 0xFF, 0x7F])
+        assert_der_int(-32768, [0x02, 0x02, 0x80, 0x00])
+        assert_der_int(-32769, [0x02, 0x03, 0xFF, 0x7F, 0xFF])
+        assert_der_int(-8388609, [0x02, 0x04, 0xFF, 0x7F, 0xFF, 0xFF])
+        assert_der_int(-2147483648, [0x02, 0x04, 0x80, 0x00, 0x00, 0x00])
+        assert_der_int(0x80000000, [0x02, 0x05, 0x00, 0x80, 0x00, 0x00, 0x00])
+    }
 
-test "parse_integer_strict canonical checks" {
-    let invalid: [Vec<u8>; 7] = [
-        vec_from_slice([0x02, 0x01, 0xFF]),
-        vec_from_slice([0x02, 0x01, 0x80]),
-        vec_from_slice([0x02, 0x02, 0xFF, 0x7F]),
-        vec_from_slice([0x02, 0x02, 0x00, 0x01]),
-        vec_from_slice([0x02, 0x02, 0x00, 0x7F]),
-        vec_from_slice([0x02, 0x02, 0xFF, 0x80]),
-        vec_from_slice([0x02, 0x02, 0xFF, 0xFF]),
-    ]
-    for i in 0..invalid.len() {
-        let raw = invalid[i].view_of()
-        let r1 = try {
-            let _ = parse_integer_strict(raw)?
-            false
-        } catch {
-            Error.MalformedDer { .. } => true,
-            e => fail e,
+    // parse_integer_strict rejects non-canonical encodings.
+    {
+        let invalid: [Vec<u8>; 7] = [
+            vec_from_slice([0x02, 0x01, 0xFF]),
+            vec_from_slice([0x02, 0x01, 0x80]),
+            vec_from_slice([0x02, 0x02, 0xFF, 0x7F]),
+            vec_from_slice([0x02, 0x02, 0x00, 0x01]),
+            vec_from_slice([0x02, 0x02, 0x00, 0x7F]),
+            vec_from_slice([0x02, 0x02, 0xFF, 0x80]),
+            vec_from_slice([0x02, 0x02, 0xFF, 0xFF]),
+        ]
+        for i in 0..invalid.len() {
+            let raw = invalid[i].view_of()
+            let r1 = try {
+                let _ = parse_integer_strict(raw)?
+                false
+            } catch {
+                Error.MalformedDer { .. } => true,
+                e => fail e,
+            }
+            assert r1
         }
-        assert r1
-    }
-}
-
-test "parse_ntstatus_strict and decode_ts_request error_code" {
-    let valid_raws: [Vec<u8>; 6] = [
-        vec_from_slice([0x02, 0x01, 0x00]),
-        vec_from_slice([0x02, 0x01, 0x07]),
-        vec_from_slice([0x02, 0x01, 0xFF]),
-        vec_from_slice([0x02, 0x04, 0xC0, 0x00, 0x00, 0x6D]),
-        vec_from_slice([0x02, 0x04, 0x80, 0x09, 0x03, 0x0C]),
-        vec_from_slice([0x02, 0x05, 0x00, 0xC0, 0x00, 0x00, 0x6D]),
-    ]
-    let valid_wants: [u32; 6] = [0x00000000, 0x00000007, 0xFFFFFFFF, 0xC000006D, 0x8009030C, 0xC000006D]
-
-    for i in 0..valid_raws.len() {
-        let raw = valid_raws[i].view_of()
-        assert parse_ntstatus_strict(raw)? == valid_wants[i]
-        let inner = std.bytes.Bytes.new()
-        let v_tag = encode_context_tag(0, encode_integer_u32(6))
-        let e_tag = encode_context_tag(4, raw)
-        inner.push_bytes(v_tag)
-        inner.push_bytes(e_tag)
-        let req = decode_ts_request(encode_sequence(inner))?
-        assert req.error_code == valid_wants[i]
     }
 
-    let invalid_raws: [Vec<u8>; 8] = [
-        vec_from_slice([0x02, 0x00]),
-        vec_from_slice([0x04, 0x04, 0xC0, 0x00, 0x00, 0x6D]),
-        vec_from_slice([0x02, 0x02, 0x00, 0x01]),
-        vec_from_slice([0x02, 0x02, 0xFF, 0xFF]),
-        vec_from_slice([0x02, 0x05, 0x00, 0x7F, 0xFF, 0xFF, 0xFF]),
-        vec_from_slice([0x02, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00]),
-        vec_from_slice([0x02, 0x05, 0xFF, 0x80, 0x00, 0x00, 0x00]),
-        vec_from_slice([0x02, 0x06, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x6D]),
-    ]
-    for i in 0..invalid_raws.len() {
-        let raw = invalid_raws[i].view_of()
-        let r1 = try {
-            let _ = parse_ntstatus_strict(raw)?
-            false
-        } catch {
-            Error.MalformedDer { .. } => true,
-            e => fail e,
+    // parse_ntstatus_strict and decode_ts_request error_code.
+    {
+        let valid_raws: [Vec<u8>; 6] = [
+            vec_from_slice([0x02, 0x01, 0x00]),
+            vec_from_slice([0x02, 0x01, 0x07]),
+            vec_from_slice([0x02, 0x01, 0xFF]),
+            vec_from_slice([0x02, 0x04, 0xC0, 0x00, 0x00, 0x6D]),
+            vec_from_slice([0x02, 0x04, 0x80, 0x09, 0x03, 0x0C]),
+            vec_from_slice([0x02, 0x05, 0x00, 0xC0, 0x00, 0x00, 0x6D]),
+        ]
+        let valid_wants: [u32; 6] = [0x00000000, 0x00000007, 0xFFFFFFFF, 0xC000006D, 0x8009030C, 0xC000006D]
+
+        for i in 0..valid_raws.len() {
+            let raw = valid_raws[i].view_of()
+            assert parse_ntstatus_strict(raw)? == valid_wants[i]
+            let inner = std.bytes.Bytes.new()
+            let v_tag = encode_context_tag(0, encode_integer_u32(6))
+            let e_tag = encode_context_tag(4, raw)
+            inner.push_bytes(v_tag)
+            inner.push_bytes(e_tag)
+            let req = decode_ts_request(encode_sequence(inner))?
+            assert req.error_code == valid_wants[i]
         }
-        let inner = std.bytes.Bytes.new()
-        inner.push_bytes(encode_context_tag(0, encode_integer_u32(6)))
-        inner.push_bytes(encode_context_tag(4, raw))
-        let r2 = try {
-            let _ = decode_ts_request(encode_sequence(inner))?
-            false
-        } catch {
-            Error.MalformedDer { .. } => true,
-            e => fail e,
-        }
-        assert r1 && r2
-    }
-}
 
-test "parse_tag_exact canonical and truncated errors" {
-    let long128 = std.bytes.Bytes.with_capacity(132)
-    long128.push_bytes([0x04, 0x82, 0x00, 0x80])
-    for _ in 0..128 {
-        long128.push_byte(0)
-    }
-    let non_canon: [Vec<u8>; 3] = [
-        vec_from_slice([0x04, 0x81, 0x05, 1, 2, 3, 4, 5]),
-        vec_from_slice([0x04, 0x81, 0x7F]),
-        std.bytes.Bytes.into_vec(move long128),
-    ]
-    for i in 0..non_canon.len() {
-        let ok = try {
-            let _ = parse_tag_exact(non_canon[i])?
-            false
-        } catch {
-            Error.MalformedDer { .. } => true,
-            e => fail e,
+        let invalid_raws: [Vec<u8>; 8] = [
+            vec_from_slice([0x02, 0x00]),
+            vec_from_slice([0x04, 0x04, 0xC0, 0x00, 0x00, 0x6D]),
+            vec_from_slice([0x02, 0x02, 0x00, 0x01]),
+            vec_from_slice([0x02, 0x02, 0xFF, 0xFF]),
+            vec_from_slice([0x02, 0x05, 0x00, 0x7F, 0xFF, 0xFF, 0xFF]),
+            vec_from_slice([0x02, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00]),
+            vec_from_slice([0x02, 0x05, 0xFF, 0x80, 0x00, 0x00, 0x00]),
+            vec_from_slice([0x02, 0x06, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x6D]),
+        ]
+        for i in 0..invalid_raws.len() {
+            let raw = invalid_raws[i].view_of()
+            let r1 = try {
+                let _ = parse_ntstatus_strict(raw)?
+                false
+            } catch {
+                Error.MalformedDer { .. } => true,
+                e => fail e,
+            }
+            let inner = std.bytes.Bytes.new()
+            inner.push_bytes(encode_context_tag(0, encode_integer_u32(6)))
+            inner.push_bytes(encode_context_tag(4, raw))
+            let r2 = try {
+                let _ = decode_ts_request(encode_sequence(inner))?
+                false
+            } catch {
+                Error.MalformedDer { .. } => true,
+                e => fail e,
+            }
+            assert r1 && r2
         }
-        assert ok
     }
 
-    let trunc: [Vec<u8>; 3] = [
-        vec_from_slice([0x30]),
-        vec_from_slice([0x30, 0x81]),
-        vec_from_slice([0x30, 0x05, 0x01, 0x02]),
-    ]
-    for i in 0..trunc.len() {
-        let ok = try {
-            let _ = parse_tag_exact(trunc[i])?
-            false
-        } catch {
-            Error.MalformedDer { .. } => true,
-            e => fail e,
+    // parse_tag_exact canonical and truncated errors.
+    {
+        let long128 = std.bytes.Bytes.with_capacity(132)
+        long128.push_bytes([0x04, 0x82, 0x00, 0x80])
+        for _ in 0..128 {
+            long128.push_byte(0)
         }
-        assert ok
-    }
-}
+        let non_canon: [Vec<u8>; 3] = [
+            vec_from_slice([0x04, 0x81, 0x05, 1, 2, 3, 4, 5]),
+            vec_from_slice([0x04, 0x81, 0x7F]),
+            std.bytes.Bytes.into_vec(move long128),
+        ]
+        for i in 0..non_canon.len() {
+            let ok = try {
+                let _ = parse_tag_exact(non_canon[i])?
+                false
+            } catch {
+                Error.MalformedDer { .. } => true,
+                e => fail e,
+            }
+            assert ok
+        }
 
-test "decode_ts_request duplicate tags size limit and version downgrade" {
+        let trunc: [Vec<u8>; 3] = [
+            vec_from_slice([0x30]),
+            vec_from_slice([0x30, 0x81]),
+            vec_from_slice([0x30, 0x05, 0x01, 0x02]),
+        ]
+        for i in 0..trunc.len() {
+            let ok = try {
+                let _ = parse_tag_exact(trunc[i])?
+                false
+            } catch {
+                Error.MalformedDer { .. } => true,
+                e => fail e,
+            }
+            assert ok
+        }
+    }
+
+    // Duplicate tags, size limit, and version downgrade.
     let dup_tags: [u8; 5] = [0, 2, 3, 4, 5]
     for i in 0..dup_tags.len() {
         let tag = dup_tags[i]
@@ -287,6 +292,15 @@ test "credssp v2 v3 v5 v6 round-trip binding nonce and credentials" {
     let inner_seq = parse_octet_string_strict(outer[s0 + v1s..s0 + v1e])?
     let (it, _, _, istep) = parse_tag_exact(inner_seq)?
     assert it == 0x30 && istep == inner_seq.len()
+
+    // compute_client_pub_key_auth does not alias input and rejects v6 empty nonce.
+    {
+        let input_pub_key: [u8; 4] = [0x01, 0x02, 0x03, 0x04]
+        let out = compute_client_pub_key_auth(4, input_pub_key, b"")?
+        out[0] = out[0] ^ 0xFF
+        assert input_pub_key[0] == 0x01
+        assert (try compute_client_pub_key_auth(6, input_pub_key, b"")) is .Err(.MalformedDer { .. })
+    }
 }
 
 test "parse_challenge_message validation and non-aliasing" {
@@ -413,12 +427,65 @@ test "unseal sequence verification and permanent poisoning" {
     }
     assert after_replay
 
+    // Valid empty plaintext succeeds for unseal.
+    {
+        let empty_seal_key: [u8; 16] = [0x33; 16]
+        let empty_sign_key: [u8; 16] = [0x44; 16]
+        let empty_sender = NtlmSecurity.new(empty_seal_key, empty_seal_key, empty_sign_key, empty_sign_key)?
+        let empty_receiver = NtlmSecurity.new(empty_seal_key, empty_seal_key, empty_sign_key, empty_sign_key)?
+        let empty_tok = empty_sender.gss_encrypt(b"")
+        let plain = empty_receiver.unseal(empty_tok)?
+        assert plain.len() == 0
+        let empty_tok2 = empty_sender.gss_encrypt(b"")
+        let plain2 = empty_receiver.unseal(empty_tok2)?
+        assert plain2.len() == 0
+        assert !empty_receiver.is_poisoned()
+        empty_sender.wipe()
+        empty_receiver.wipe()
+    }
+
+    // UnsupportedSealVersion fails AND poisons.
+    {
+        let ver_seal_key: [u8; 16] = [0x33; 16]
+        let ver_sign_key: [u8; 16] = [0x44; 16]
+        let snd_ver = NtlmSecurity.new(ver_seal_key, ver_seal_key, ver_sign_key, ver_sign_key)?
+        let recv_ver = NtlmSecurity.new(ver_seal_key, ver_seal_key, ver_sign_key, ver_sign_key)?
+        let valid_ver_tok = snd_ver.gss_encrypt(b"hi")
+        let bad_ver = valid_ver_tok.clone()
+        write_u32_le(mut bad_ver.items.slice_mut(0, bad_ver.len()), 0, 2)
+        let ver_ok = try {
+            let _ = recv_ver.unseal(bad_ver)?
+            false
+        } catch {
+            Error.UnsupportedSealVersion { .. } => true,
+            e => fail e,
+        }
+        assert ver_ok && recv_ver.is_poisoned()
+        assert (try recv_ver.unseal(valid_ver_tok)) is .Err(.ContextPoisoned)
+        snd_ver.wipe()
+        recv_ver.wipe()
+    }
+
+    // Truncated token fails with .Truncated AND poisons.
+    {
+        let trunc_seal_key: [u8; 16] = [0x33; 16]
+        let trunc_sign_key: [u8; 16] = [0x44; 16]
+        let snd_short = NtlmSecurity.new(trunc_seal_key, trunc_seal_key, trunc_sign_key, trunc_sign_key)?
+        let recv_short = NtlmSecurity.new(trunc_seal_key, trunc_seal_key, trunc_sign_key, trunc_sign_key)?
+        let valid_short_tok = snd_short.gss_encrypt(b"hi")
+        assert (try recv_short.unseal([0u8; 15])) is .Err(.Truncated)
+        assert recv_short.is_poisoned()
+        assert (try recv_short.unseal(valid_short_tok)) is .Err(.ContextPoisoned)
+        snd_short.wipe()
+        recv_short.wipe()
+    }
+
     sender.wipe()
     receiver.wipe()
     recv_replay.wipe()
 }
 
-test "build_authenticate_message rejects field over max u16" {
+test "build_authenticate_message rejects field over max u16 and make_timestamp encodes windows filetime" {
     let too_long = std.Vec.zeroed_u8(65536)
     let ok = try {
         let _ = build_authenticate_message(0, too_long, b"", b"", b"", b"", b"")?
@@ -428,20 +495,20 @@ test "build_authenticate_message rejects field over max u16" {
         e => fail e,
     }
     assert ok
-}
 
-test "make_timestamp encodes windows filetime" {
-    let ts_fixed = provide { std.sys.Clock.Fixed } {
-        make_timestamp()
-    }
-    assert read_u64_le(ts_fixed, 0) == 11644473600 * 10_000_000
+    {
+        let ts_fixed = provide { std.sys.Clock.Fixed } {
+            make_timestamp()
+        }
+        assert read_u64_le(ts_fixed, 0) == 11644473600 * 10_000_000
 
-    let ts_live = provide { std.sys.Clock.Live } {
-        make_timestamp()
+        let ts_live = provide { std.sys.Clock.Live } {
+            make_timestamp()
+        }
+        let ft = read_u64_le(ts_live, 0)
+        // Must be past 2020-01-01 in FILETIME.
+        assert ft > 132224832000000000
     }
-    let ft = read_u64_le(ts_live, 0)
-    // Must be past 2020-01-01 in FILETIME.
-    assert ft > 132224832000000000
 }
 
 test "md4 rfc 1320 vectors and no mutation" {

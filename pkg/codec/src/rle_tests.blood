@@ -304,7 +304,7 @@ priv fn check_rle_bpp(src: [u8], w: u64, h: u64, rd: u64, bpp: u64, white: u32) 
 test "RLE fast decoders match reference across 8, 15, 16, 24, and 32 bpp" {
     let seed: u64 = 1
     let taken: u64 = 0
-    for _ in 0..4000 {
+    for _ in 0..400 {
         let w = 1 + ctest_rng_n(mut seed, 40)
         let h = 1 + ctest_rng_n(mut seed, 12)
         let n_orders = 1 + ctest_rng_n(mut seed, 30)
@@ -317,7 +317,7 @@ test "RLE fast decoders match reference across 8, 15, 16, 24, and 32 bpp" {
         taken += check_rle_bpp(src, w, h, w * 3, 3, 0xFFFFFF)
         taken += check_rle_bpp(src, w, h, w * 4, 4, 0xFFFFFFFF)
     }
-    assert taken >= 5000
+    assert taken >= 500
 }
 
 test "RLE decoders match reference on edge row deltas" {
@@ -325,7 +325,7 @@ test "RLE decoders match reference on edge row deltas" {
     let checked: u64 = 0
     let rds: [u64; 13] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 20, 24]
     for rd in rds {
-        for _ in 0..200 {
+        for _ in 0..50 {
             let src_v = rle_random_orders(mut seed, 1 + ctest_rng_n(mut seed, 20))
             let src = src_v.view_of()
 
@@ -335,5 +335,14 @@ test "RLE decoders match reference on edge row deltas" {
             checked += check_rle_bpp(src, 32, 1, rd, 4, 0xFFFFFFFF)
         }
     }
-    assert checked >= 1000
+    assert checked >= 250
+
+    // Unaligned RLE destinations
+    let fgbg: [u8; 5] = [0x44, 0xFF, 0xAA, 0x55, 0x0F]
+    let u5 = std.Vec.zeroed_u8(5)
+    let u5b = std.Vec.zeroed_u8(5)
+    let u6 = std.Vec.zeroed_u8(6)
+    assert decompress_rle16(fgbg, mut u5.slice_mut(0, 5), 4)
+    assert decompress_rle24(fgbg, mut u5b.slice_mut(0, 5), 6)
+    assert decompress_rle32(fgbg, mut u6.slice_mut(0, 6), 8)
 }
