@@ -32,3 +32,206 @@ pub fn bench_mppc_rle_64k(mut b: std.perf.Bencher) -> u64 {
     }
     run_mppc_bench(mut b, src.view_of())
 }
+
+priv fn bench_put_match_64k(mut w: BitWriter, offset: u64, length: u64) {
+    if offset < 64 {
+        bw_put(mut w, 0b11111, 5)
+        bw_put(mut w, offset.to_u32(), 6)
+    } else if offset < 320 {
+        bw_put(mut w, 0b11110, 5)
+        bw_put(mut w, (offset - 64).to_u32(), 8)
+    } else if offset < 2368 {
+        bw_put(mut w, 0b1110, 4)
+        bw_put(mut w, (offset - 320).to_u32(), 11)
+    } else {
+        bw_put(mut w, 0b110, 3)
+        bw_put(mut w, (offset - 2368).to_u32(), 16)
+    }
+    if length == 3 {
+        bw_put(mut w, 0, 1)
+    } else {
+        let k: u64 = 0
+        while (1u64 << (k + 2)) <= length {
+            k += 1
+        }
+        for _ in 0..k {
+            bw_put(mut w, 1, 1)
+        }
+        bw_put(mut w, 0, 1)
+        bw_put(mut w, (length - (1u64 << (k + 1))).to_u32(), k + 1)
+    }
+}
+
+priv fn run_mppc_stream_bench(
+    mut b: std.perf.Bencher,
+    enc: [u8],
+    out_len: u64,
+) -> u64 {
+    let d = Decompressor.new()
+    let out = std.bytes.Bytes.with_capacity(out_len)
+    let flags = PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K
+    b.set_bytes_per_iter(out_len)
+    let total: u64 = 0
+    while b.step() {
+        out.clear()
+        let res = try d.decompress_into(enc, flags, mut out)
+        assert res is .Ok(_)
+        if res is .Ok(n) {
+            assert n == out_len
+            total = total.wrapping_add(n)
+        }
+    }
+    total
+}
+
+priv fn run_mppc_wrapped_bench(
+    mut b: std.perf.Bencher,
+    start_pos: u64,
+    offset: u64,
+    length: u64,
+) -> u64 {
+    let d = Decompressor.new()
+    d.set_type(true)
+    let hist = d.history.slice_mut(0, HISTORY_64K)
+    let i: u64 = 0
+    while i < HISTORY_64K {
+        hist[i] = ((i * 37 + (i >> 8) * 11 + 5) & 0xFF).to_u8()
+        i += 1
+    }
+    let w = bw_new()
+    bench_put_match_64k(mut w, offset, length)
+    let enc = bw_flush(move w)
+    let out = std.bytes.Bytes.with_capacity(length)
+    let flags = PACKET_COMPRESSED | PACKET_COMPR_TYPE_64K
+    b.set_bytes_per_iter(length)
+    let total: u64 = 0
+    while b.step() {
+        d.pos = start_pos
+        out.clear()
+        let res = try d.decompress_into(enc.view_of(), flags, mut out)
+        assert res is .Ok(_)
+        if res is .Ok(n) {
+            assert n == length
+            total = total.wrapping_add(n)
+        }
+    }
+    total
+}
+
+/// Benchmarks a 1 KiB wrapped match spanning the 64K ring boundary (64 + 960 byte runs).
+pub fn bench_mppc_wrapped_1kb(mut b: std.perf.Bencher) -> u64 {
+    run_mppc_wrapped_bench(mut b, 4096, 4160, 1024)
+}
+
+/// Benchmarks a 16 KiB wrapped match spanning the 64K ring boundary (4 KiB + 12 KiB runs).
+pub fn bench_mppc_wrapped_16kb(mut b: std.perf.Bencher) -> u64 {
+    run_mppc_wrapped_bench(mut b, 20000, 24096, 16384)
+}
+
+/// Benchmarks a 50 KiB wrapped match spanning the 64K ring boundary (49536 + 464 byte runs).
+pub fn bench_mppc_wrapped_50kb(mut b: std.perf.Bencher) -> u64 {
+    run_mppc_wrapped_bench(mut b, 14000, 63536, 50000)
+}
+
+/// Benchmarks a 1 KiB wrapped match whose source wraps into its own output (64-byte overlap).
+pub fn bench_mppc_wrapped_overlap_1kb(mut b: std.perf.Bencher) -> u64 {
+    run_mppc_wrapped_bench(mut b, 0, 64, 1024)
+}
+
+/// Benchmarks decompressing 60 KiB of ASCII `0x41` literals with MPPC 64K.
+pub fn bench_mppc_literal_ascii_60kb(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 60 * 1024
+    let enc = std.bytes.Bytes.zeroed(n)
+    for i in 0..n {
+        enc.set(i, 0x41)
+    }
+    let out_len = n
+    let d = Decompressor.new()
+    let out = std.bytes.Bytes.with_capacity(out_len)
+    let flags = PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K
+    b.set_bytes_per_iter(out_len)
+    let total: u64 = 0
+    while b.step() {
+        out.clear()
+        let res = try d.decompress_into(enc.view_of(), flags, mut out)
+        assert res is .Ok(_)
+        if res is .Ok(n2) {
+            assert n2 == out_len
+            total = total.wrapping_add(n2)
+        }
+    }
+    total
+}
+
+/// Benchmarks decompressing 60 KiB of high-bit `0xC1` escaped literals with MPPC 64K.
+pub fn bench_mppc_literal_escaped_60kb(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 60 * 1024
+    let w = bw_new()
+    for _ in 0..n {
+        bw_put(mut w, 0b10, 2)
+        bw_put(mut w, 0x41, 7)
+    }
+    let enc = bw_flush(move w)
+    run_mppc_stream_bench(mut b, enc.view_of(), n)
+}
+
+/// Benchmarks decompressing a 4 KiB FastPath-like stream of ASCII, escaped literals, and matches.
+pub fn bench_mppc_fastpath_4kb_mixed(mut b: std.perf.Bencher) -> u64 {
+    let w = bw_new()
+    let produced: u64 = 0
+    let i: u64 = 0
+    while produced < 4096 {
+        if produced >= 64 && (i % 8) == 7 && produced + 4 <= 4096 {
+            bench_put_match_64k(mut w, 64, 4)
+            produced += 4
+        } else if (i % 11) == 5 {
+            bw_put(mut w, 0b10, 2)
+            bw_put(mut w, (0x40 | (i & 0x3F)).to_u32(), 7)
+            produced += 1
+        } else {
+            bw_put(mut w, ((i * 5 + 3) & 0x7F).to_u32(), 8)
+            produced += 1
+        }
+        i += 1
+    }
+    let enc = bw_flush(move w)
+    run_mppc_stream_bench(mut b, enc.view_of(), 4096)
+}
+
+priv fn run_mppc_short_match_bench(
+    mut b: std.perf.Bencher,
+    offset: u64,
+    length: u64,
+) -> u64 {
+    let total_len: u64 = 60 * 1024
+    let w = bw_new()
+    let produced: u64 = 0
+    while produced < total_len {
+        if produced + length <= total_len {
+            bench_put_match_64k(mut w, offset, length)
+            produced += length
+        } else {
+            while produced < total_len {
+                bw_put(mut w, 0x41, 8)
+                produced += 1
+            }
+        }
+    }
+    let enc = bw_flush(move w)
+    run_mppc_stream_bench(mut b, enc.view_of(), total_len)
+}
+
+/// Benchmarks 60 KiB of length-3 offset-5 short matches with MPPC 64K.
+pub fn bench_mppc_short_len3_off5_60kb(mut b: std.perf.Bencher) -> u64 {
+    run_mppc_short_match_bench(mut b, 5, 3)
+}
+
+/// Benchmarks 60 KiB of length-4 offset-5 short matches with MPPC 64K.
+pub fn bench_mppc_short_len4_off5_60kb(mut b: std.perf.Bencher) -> u64 {
+    run_mppc_short_match_bench(mut b, 5, 4)
+}
+
+/// Benchmarks 60 KiB of length-7 offset-32 short matches with MPPC 64K.
+pub fn bench_mppc_short_len7_off32_60kb(mut b: std.perf.Bencher) -> u64 {
+    run_mppc_short_match_bench(mut b, 32, 7)
+}
