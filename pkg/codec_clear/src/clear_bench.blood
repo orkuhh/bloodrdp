@@ -330,3 +330,67 @@ pub fn bench_clear_composite_ide_1080p_stride(mut b: std.perf.Bencher) -> u64 {
     let pkt = make_composition(0, 1, res, bands, sub)
     run_clear_bench_loop(mut b, mut dec, mut dst, dst_stride, mut pkt, w, h, 1)
 }
+
+/// Benchmarks full-width 1920x208 V-bar hits (52-row bands, 4K stride).
+pub fn bench_clear_bands_vbar_hit_4k_stride(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 1920
+    let h: u64 = 208
+    let band_h: u64 = 52
+    let n_bands = h / band_h
+    let dst_stride: u64 = 3840 * 4
+    let rng = TestRng { state: 108 }
+    let dec = Decoder.new()
+    let dst = std.Vec.zeroed_u8(h * dst_stride)
+
+    let warm_bands = build_bench_band_miss(mut rng, 512, band_h, 1)
+    let warm_pkt = make_composition(0, 0, [], warm_bands, [])
+    bench_decode(mut dec, mut dst.slice_mut(0, dst.len()), dst_stride, warm_pkt, w, h)
+
+    let hit_bands = build_bench_band_hit(mut rng, w, band_h, n_bands, 512)
+    let pkt = make_composition(0, 1, [], hit_bands, [])
+    run_clear_bench_loop(mut b, mut dec, mut dst, dst_stride, mut pkt, w, h, 1)
+}
+
+/// Benchmarks full-width 3840x156 V-bar hits (52-row bands, 4K stride).
+pub fn bench_clear_bands_vbar_hit_3840_4k_stride(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 3840
+    let h: u64 = 156
+    let band_h: u64 = 52
+    let n_bands = h / band_h
+    let dst_stride: u64 = 3840 * 4
+    let rng = TestRng { state: 109 }
+    let dec = Decoder.new()
+    let dst = std.Vec.zeroed_u8(h * dst_stride)
+
+    let warm_bands = build_bench_band_miss(mut rng, 512, band_h, 1)
+    let warm_pkt = make_composition(0, 0, [], warm_bands, [])
+    bench_decode(mut dec, mut dst.slice_mut(0, dst.len()), dst_stride, warm_pkt, w, h)
+
+    let hit_bands = build_bench_band_hit(mut rng, w, band_h, n_bands, 512)
+    let pkt = make_composition(0, 1, [], hit_bands, [])
+    run_clear_bench_loop(mut b, mut dec, mut dst, dst_stride, mut pkt, w, h, 1)
+}
+
+/// Benchmarks full-width 1920x52 short V-bar misses (52-row band, 4K stride).
+pub fn bench_clear_bands_vbar_miss_4k_stride(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 1920
+    let h: u64 = 52
+    let band_h: u64 = 52
+    let dst_stride: u64 = 3840 * 4
+    let rng = TestRng { state: 110 }
+    let miss_bands = build_bench_band_miss(mut rng, w, band_h, 1)
+    let pkt = make_composition(FLAG_CACHE_RESET, 0, [], miss_bands, [])
+    run_clear_bench_loop(mut b, mut Decoder.new(), mut std.Vec.zeroed_u8(h * dst_stride), dst_stride, mut pkt, w, h, 0)
+}
+
+/// Benchmarks antialiased text RLEX with short runs on a 4K stride.
+pub fn bench_clear_rlex_text_short_runs_4k_stride(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 512
+    let h: u64 = 128
+    let dst_stride: u64 = 3840 * 4
+    let rng = TestRng { state: 111 }
+    let rlex_payload = build_bench_text_rlex(mut rng, w, h)
+    let sub = make_subcodec_rect(0, 0, w.to_u16(), h.to_u16(), SUBCODEC_RLEX, rlex_payload)
+    let pkt = make_composition(0, 0, [], [], sub)
+    run_clear_bench_loop(mut b, mut Decoder.new(), mut std.Vec.zeroed_u8(h * dst_stride), dst_stride, mut pkt, w, h, 0)
+}

@@ -25,6 +25,41 @@ priv const OPAQUE_BLACK: u32 = 0xFF000000
 priv const OPAQUE_ALPHA_MASK_32: u32 = 0xFF000000
 priv const OPAQUE_ALPHA_MASK_64: u64 = 0xFF000000FF000000
 
+// Lane-local 32-byte swizzle masks for emulating u32 unpack/shuffle on
+// `simd<u8, 32>` (each 128-bit lane permutes its own 4 RGBA pixels; 255 zeroes).
+priv const VBAR_SWZ_LO32_A: [u8; 32] = [
+    0, 1, 2, 3, 255, 255, 255, 255, 4, 5, 6, 7, 255, 255, 255, 255,
+    0, 1, 2, 3, 255, 255, 255, 255, 4, 5, 6, 7, 255, 255, 255, 255,
+]
+priv const VBAR_SWZ_LO32_B: [u8; 32] = [
+    255, 255, 255, 255, 0, 1, 2, 3, 255, 255, 255, 255, 4, 5, 6, 7,
+    255, 255, 255, 255, 0, 1, 2, 3, 255, 255, 255, 255, 4, 5, 6, 7,
+]
+priv const VBAR_SWZ_HI32_A: [u8; 32] = [
+    8, 9, 10, 11, 255, 255, 255, 255, 12, 13, 14, 15, 255, 255, 255, 255,
+    8, 9, 10, 11, 255, 255, 255, 255, 12, 13, 14, 15, 255, 255, 255, 255,
+]
+priv const VBAR_SWZ_HI32_B: [u8; 32] = [
+    255, 255, 255, 255, 8, 9, 10, 11, 255, 255, 255, 255, 12, 13, 14, 15,
+    255, 255, 255, 255, 8, 9, 10, 11, 255, 255, 255, 255, 12, 13, 14, 15,
+]
+priv const VBAR_SWZ_LO64_A: [u8; 32] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 255, 255, 255, 255, 255, 255, 255, 255,
+    0, 1, 2, 3, 4, 5, 6, 7, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+priv const VBAR_SWZ_LO64_B: [u8; 32] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 4, 5, 6, 7,
+    255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 4, 5, 6, 7,
+]
+priv const VBAR_SWZ_HI64_A: [u8; 32] = [
+    8, 9, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255,
+    8, 9, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+priv const VBAR_SWZ_HI64_B: [u8; 32] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 8, 9, 10, 11, 12, 13, 14, 15,
+    255, 255, 255, 255, 255, 255, 255, 255, 8, 9, 10, 11, 12, 13, 14, 15,
+]
+
 /// Failure returned by ClearCodec decoding (MS-RDPEGFX 2.2.4.1).
 @derive(Eq, Show)
 pub enum Error {
@@ -156,27 +191,27 @@ priv fn min_u64(a: u64, b: u64) -> u64 {
 }
 
 @inline(always)
-priv fn read_u16_le_slice(src: [u8], at: u64) -> u16 {
+priv fn read_u16_le_slice(src: [u8], at: u64) -> u16 requires src.len() >= at + 2 {
     std.bytes.load_u16_le(src, at)
 }
 
 @inline(always)
-priv fn read_u32_le_slice(src: [u8], at: u64) -> u32 {
+priv fn read_u32_le_slice(src: [u8], at: u64) -> u32 requires src.len() >= at + 4 {
     std.bytes.load_u32_le(src, at)
 }
 
 @inline(always)
-priv fn read_u64_le_slice(src: [u8], at: u64) -> u64 {
+priv fn read_u64_le_slice(src: [u8], at: u64) -> u64 requires src.len() >= at + 8 {
     std.bytes.load_u64_le(src, at)
 }
 
 @inline(always)
-priv fn write_u32_le_slice(mut dst: [u8], at: u64, v: u32) {
+priv fn write_u32_le_slice(mut dst: [u8], at: u64, v: u32) requires dst.len() >= at + 4 {
     std.bytes.store_u32_le_slice(mut dst, at, v)
 }
 
 @inline(always)
-priv fn write_u64_le_slice(mut dst: [u8], at: u64, v: u64) {
+priv fn write_u64_le_slice(mut dst: [u8], at: u64, v: u64) requires dst.len() >= at + 8 {
     std.bytes.store_u64_le_slice(mut dst, at, v)
 }
 
@@ -237,17 +272,8 @@ priv fn fill_rgba32(mut dst: [u8], off: u64, count: u64, px: u32) {
             return
         }
         let px64 = px.to_u64() | (px.to_u64() << 32)
-        if count == 2 {
-            std.bytes.store_u64_le_slice(mut dst, off, px64)
-            return
-        }
-        if count == 3 {
-            std.bytes.store_u64_le_slice(mut dst, off, px64)
-            std.bytes.store_u32_le_slice(mut dst, off + 8, px)
-            return
-        }
         std.bytes.store_u64_le_slice(mut dst, off, px64)
-        std.bytes.store_u64_le_slice(mut dst, off + 8, px64)
+        std.bytes.store_u64_le_slice(mut dst, off + count * 4 - 8, px64)
         return
     }
     fill_rgba32_slice(mut dst[off..off + count * 4], px)
@@ -336,6 +362,103 @@ priv fn vbar_set_count(mut vbar_rgba: [u8], mut vbar_count: [u8], mut vbar_size:
 }
 
 @inline(always)
+priv fn vbar_unpack_lo32(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    std.simd.u8x32.swizzle(a, std.simd.u8x32.from_array(VBAR_SWZ_LO32_A)) |
+        std.simd.u8x32.swizzle(b, std.simd.u8x32.from_array(VBAR_SWZ_LO32_B))
+}
+
+@inline(always)
+priv fn vbar_unpack_hi32(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    std.simd.u8x32.swizzle(a, std.simd.u8x32.from_array(VBAR_SWZ_HI32_A)) |
+        std.simd.u8x32.swizzle(b, std.simd.u8x32.from_array(VBAR_SWZ_HI32_B))
+}
+
+@inline(always)
+priv fn vbar_unpack_lo64(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    std.simd.u8x32.swizzle(a, std.simd.u8x32.from_array(VBAR_SWZ_LO64_A)) |
+        std.simd.u8x32.swizzle(b, std.simd.u8x32.from_array(VBAR_SWZ_LO64_B))
+}
+
+@inline(always)
+priv fn vbar_unpack_hi64(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    std.simd.u8x32.swizzle(a, std.simd.u8x32.from_array(VBAR_SWZ_HI64_A)) |
+        std.simd.u8x32.swizzle(b, std.simd.u8x32.from_array(VBAR_SWZ_HI64_B))
+}
+
+// Transposes 8 columns x 8 RGBA32 rows into 8 interleaved 32-byte destination rows.
+@inline(always)
+priv fn vbar_transpose8x8_store(
+    mut dst: [u8],
+    dst_off: u64,
+    dst_stride: u64,
+    s0: [u8],
+    s1: [u8],
+    s2: [u8],
+    s3: [u8],
+    s4: [u8],
+    s5: [u8],
+    s6: [u8],
+    s7: [u8],
+    src_off: u64,
+) requires dst_off + 7 * dst_stride + 32 <= dst.len()
+        && src_off + 32 <= s0.len()
+        && src_off + 32 <= s1.len()
+        && src_off + 32 <= s2.len()
+        && src_off + 32 <= s3.len()
+        && src_off + 32 <= s4.len()
+        && src_off + 32 <= s5.len()
+        && src_off + 32 <= s6.len()
+        && src_off + 32 <= s7.len()
+{
+    let c0 = std.simd.u8x32.load(s0, src_off)
+    let c1 = std.simd.u8x32.load(s1, src_off)
+    let c2 = std.simd.u8x32.load(s2, src_off)
+    let c3 = std.simd.u8x32.load(s3, src_off)
+    let t0 = vbar_unpack_lo32(c0, c1)
+    let t1 = vbar_unpack_hi32(c0, c1)
+    let t2 = vbar_unpack_lo32(c2, c3)
+    let t3 = vbar_unpack_hi32(c2, c3)
+    let a0 = vbar_unpack_lo64(t0, t2)
+    let a1 = vbar_unpack_hi64(t0, t2)
+    let a2 = vbar_unpack_lo64(t1, t3)
+    let a3 = vbar_unpack_hi64(t1, t3)
+
+    let c4 = std.simd.u8x32.load(s4, src_off)
+    let c5 = std.simd.u8x32.load(s5, src_off)
+    let c6 = std.simd.u8x32.load(s6, src_off)
+    let c7 = std.simd.u8x32.load(s7, src_off)
+    let u0 = vbar_unpack_lo32(c4, c5)
+    let u1 = vbar_unpack_hi32(c4, c5)
+    let u2 = vbar_unpack_lo32(c6, c7)
+    let u3 = vbar_unpack_hi32(c6, c7)
+    let b0 = vbar_unpack_lo64(u0, u2)
+    let b1 = vbar_unpack_hi64(u0, u2)
+    let b2 = vbar_unpack_lo64(u1, u3)
+    let b3 = vbar_unpack_hi64(u1, u3)
+
+    // Row r (for r in 0..4): low halves of a_r || b_r; row r+4: high halves.
+    let a0s = std.simd.u8x32.alignr(a0, a0, 16)
+    let b0s = std.simd.u8x32.alignr(b0, b0, 16)
+    std.simd.u8x32.store(std.simd.u8x32.alignr(a0s, b0, 16), mut dst, dst_off)
+    std.simd.u8x32.store(std.simd.u8x32.alignr(a0, b0s, 16), mut dst, dst_off + 4 * dst_stride)
+
+    let a1s = std.simd.u8x32.alignr(a1, a1, 16)
+    let b1s = std.simd.u8x32.alignr(b1, b1, 16)
+    std.simd.u8x32.store(std.simd.u8x32.alignr(a1s, b1, 16), mut dst, dst_off + dst_stride)
+    std.simd.u8x32.store(std.simd.u8x32.alignr(a1, b1s, 16), mut dst, dst_off + 5 * dst_stride)
+
+    let a2s = std.simd.u8x32.alignr(a2, a2, 16)
+    let b2s = std.simd.u8x32.alignr(b2, b2, 16)
+    std.simd.u8x32.store(std.simd.u8x32.alignr(a2s, b2, 16), mut dst, dst_off + 2 * dst_stride)
+    std.simd.u8x32.store(std.simd.u8x32.alignr(a2, b2s, 16), mut dst, dst_off + 6 * dst_stride)
+
+    let a3s = std.simd.u8x32.alignr(a3, a3, 16)
+    let b3s = std.simd.u8x32.alignr(b3, b3, 16)
+    std.simd.u8x32.store(std.simd.u8x32.alignr(a3s, b3, 16), mut dst, dst_off + 3 * dst_stride)
+    std.simd.u8x32.store(std.simd.u8x32.alignr(a3, b3s, 16), mut dst, dst_off + 7 * dst_stride)
+}
+
+@inline(always)
 @overflow(wrap)
 priv fn flush_vbar_batch8_inner(
     mut dst: [u8],
@@ -363,7 +486,51 @@ priv fn flush_vbar_batch8_inner(
         && start_off + (count - 1) * dst_stride + 32 <= dst.len()
 {
     let row_off = start_off
-    for y in 0..count {
+    let y: u64 = 0
+    if count >= 8 {
+        while y + 8 <= count {
+            let yo = y * 4
+            vbar_transpose8x8_store(
+                mut dst,
+                row_off,
+                dst_stride,
+                s0,
+                s1,
+                s2,
+                s3,
+                s4,
+                s5,
+                s6,
+                s7,
+                yo,
+            )
+            row_off += dst_stride * 8
+            y += 8
+        }
+        // Overlapping final 8-row block when 4..7 rows remain.
+        let rem = count - y
+        if rem >= 4 {
+            let y_tail = count - 8
+            vbar_transpose8x8_store(
+                mut dst,
+                start_off + y_tail * dst_stride,
+                dst_stride,
+                s0,
+                s1,
+                s2,
+                s3,
+                s4,
+                s5,
+                s6,
+                s7,
+                y_tail * 4,
+            )
+            // The overlapping block already wrote rows y_tail..count-1,
+            // including the rows covered by the scalar tail.
+            return
+        }
+    }
+    while y < count {
         let yo = y * 4
         let p0 = read_u32_le_slice(s0, yo).to_u64()
         let p1 = read_u32_le_slice(s1, yo).to_u64()
@@ -378,6 +545,7 @@ priv fn flush_vbar_batch8_inner(
         write_u64_le_slice(mut dst, row_off + 16, p4 | (p5 << 32))
         write_u64_le_slice(mut dst, row_off + 24, p6 | (p7 << 32))
         row_off += dst_stride
+        y += 1
     }
 }
 
@@ -421,6 +589,124 @@ priv fn flush_vbar_batch(
             write_u32_le_slice(mut dst, row_off + k * 4, px)
         }
         row_off += dst_stride
+    }
+}
+
+// Flushes up to 64 hit columns row-major (8-row strips) for better write locality.
+@inline(always)
+@overflow(wrap)
+priv fn flush_vbar_hit_chunk(
+    mut dst: [u8],
+    dst_stride: u64,
+    bx_start: u64,
+    y_start: u64,
+    count: u64,
+    vbar_rgba: [u8],
+    bases: [u64; 64],
+    n: u64,
+) requires count > 0
+        && n > 0
+        && n <= 64
+        && (y_start + count - 1) * dst_stride + (bx_start + n) * 4 <= dst.len()
+{
+    let col_bytes = count * 4
+    let y: u64 = 0
+    while y + 8 <= count {
+        let row_off = (y_start + y) * dst_stride
+        let src_off = y * 4
+        let k: u64 = 0
+        while k + 8 <= n {
+            let b0 = bases[k & 63]
+            let b1 = bases[(k + 1) & 63]
+            let b2 = bases[(k + 2) & 63]
+            let b3 = bases[(k + 3) & 63]
+            let b4 = bases[(k + 4) & 63]
+            let b5 = bases[(k + 5) & 63]
+            let b6 = bases[(k + 6) & 63]
+            let b7 = bases[(k + 7) & 63]
+            let s0 = vbar_rgba[b0..b0 + col_bytes]
+            let s1 = vbar_rgba[b1..b1 + col_bytes]
+            let s2 = vbar_rgba[b2..b2 + col_bytes]
+            let s3 = vbar_rgba[b3..b3 + col_bytes]
+            let s4 = vbar_rgba[b4..b4 + col_bytes]
+            let s5 = vbar_rgba[b5..b5 + col_bytes]
+            let s6 = vbar_rgba[b6..b6 + col_bytes]
+            let s7 = vbar_rgba[b7..b7 + col_bytes]
+            vbar_transpose8x8_store(
+                mut dst,
+                row_off + (bx_start + k) * 4,
+                dst_stride,
+                s0, s1, s2, s3, s4, s5, s6, s7,
+                src_off,
+            )
+            k += 8
+        }
+        while k < n {
+            let eb = bases[k & 63]
+            let x_off = row_off + (bx_start + k) * 4
+            let r: u64 = 0
+            while r < 8 {
+                write_u32_le_slice(mut dst, x_off + r * dst_stride, read_u32_le_slice(vbar_rgba, eb + src_off + r * 4))
+                r += 1
+            }
+            k += 1
+        }
+        y += 8
+    }
+    let rem = count - y
+    if rem >= 4 && count >= 8 {
+        let y_tail = count - 8
+        let row_off = (y_start + y_tail) * dst_stride
+        let src_off = y_tail * 4
+        let k: u64 = 0
+        while k + 8 <= n {
+            let b0 = bases[k & 63]
+            let b1 = bases[(k + 1) & 63]
+            let b2 = bases[(k + 2) & 63]
+            let b3 = bases[(k + 3) & 63]
+            let b4 = bases[(k + 4) & 63]
+            let b5 = bases[(k + 5) & 63]
+            let b6 = bases[(k + 6) & 63]
+            let b7 = bases[(k + 7) & 63]
+            let s0 = vbar_rgba[b0..b0 + col_bytes]
+            let s1 = vbar_rgba[b1..b1 + col_bytes]
+            let s2 = vbar_rgba[b2..b2 + col_bytes]
+            let s3 = vbar_rgba[b3..b3 + col_bytes]
+            let s4 = vbar_rgba[b4..b4 + col_bytes]
+            let s5 = vbar_rgba[b5..b5 + col_bytes]
+            let s6 = vbar_rgba[b6..b6 + col_bytes]
+            let s7 = vbar_rgba[b7..b7 + col_bytes]
+            vbar_transpose8x8_store(
+                mut dst,
+                row_off + (bx_start + k) * 4,
+                dst_stride,
+                s0, s1, s2, s3, s4, s5, s6, s7,
+                src_off,
+            )
+            k += 8
+        }
+        while k < n {
+            let eb = bases[k & 63]
+            let x_off = row_off + (bx_start + k) * 4
+            let r: u64 = 0
+            while r < 8 {
+                write_u32_le_slice(mut dst, x_off + r * dst_stride, read_u32_le_slice(vbar_rgba, eb + src_off + r * 4))
+                r += 1
+            }
+            k += 1
+        }
+        return
+    }
+    while y < count {
+        let row_off = (y_start + y) * dst_stride
+        let src_off = y * 4
+        let k: u64 = 0
+        while k < n {
+            let eb = bases[k & 63]
+            write_u32_le_slice(mut dst, row_off + (bx_start + k) * 4, read_u32_le_slice(vbar_rgba, eb + src_off))
+            k += 1
+        }
+        y += 1
     }
 }
 
@@ -518,11 +804,110 @@ priv fn decode_residual(
 priv const SHUF_BGR24_16: [u8; 16] = [
     2, 1, 0, 255, 5, 4, 3, 255, 8, 7, 6, 255, 11, 10, 9, 255,
 ]
+priv const SHUF_BGR24_HI4: [u8; 16] = [
+    6, 5, 4, 255, 9, 8, 7, 255, 12, 11, 10, 255, 15, 14, 13, 255,
+]
 priv const ALPHA_MASK_16: [u8; 16] = [
     0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
 ]
 
+@inline(always)
+@overflow(wrap)
+priv fn bgr24_unpack4(src: [u8], src_off: u64, mut dst: [u8], dst_off: u64)
+    requires dst.len() >= dst_off + 16 && src.len() >= src_off + 16
+{
+    let shuf = std.simd.u8x16.from_array(SHUF_BGR24_16)
+    let amask = std.simd.u8x16.from_array(ALPHA_MASK_16)
+    let v = std.simd.u8x16.load(src, src_off)
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(v, shuf) | amask, mut dst, dst_off)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bgr24_unpack16(
+    src: [u8],
+    src_off: u64,
+    mut dst: [u8],
+    dst_off: u64,
+) requires dst.len() >= dst_off + 64 && src.len() >= src_off + 48 {
+    let shuf = std.simd.u8x16.from_array(SHUF_BGR24_16)
+    let shuf_hi = std.simd.u8x16.from_array(SHUF_BGR24_HI4)
+    let amask = std.simd.u8x16.from_array(ALPHA_MASK_16)
+    let a = std.simd.u8x16.load(src, src_off)
+    let b = std.simd.u8x16.load(src, src_off + 16)
+    let c = std.simd.u8x16.load(src, src_off + 32)
+    let p0 = std.simd.u8x16.swizzle(a, shuf) | amask
+    let p1 = std.simd.u8x16.swizzle(std.simd.u8x16.alignr(a, b, 12), shuf) | amask
+    let p2 = std.simd.u8x16.swizzle(std.simd.u8x16.alignr(b, c, 8), shuf) | amask
+    let p3 = std.simd.u8x16.swizzle(c, shuf_hi) | amask
+    std.simd.u8x16.store(p0, mut dst, dst_off)
+    std.simd.u8x16.store(p1, mut dst, dst_off + 16)
+    std.simd.u8x16.store(p2, mut dst, dst_off + 32)
+    std.simd.u8x16.store(p3, mut dst, dst_off + 48)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bgr24_unpack16_dual(
+    src: [u8],
+    src_off: u64,
+    mut d0: [u8],
+    d0_off: u64,
+    mut d1: [u8],
+    d1_off: u64,
+) requires d0.len() >= d0_off + 64
+        && d1.len() >= d1_off + 64
+        && src.len() >= src_off + 48
+{
+    let shuf = std.simd.u8x16.from_array(SHUF_BGR24_16)
+    let shuf_hi = std.simd.u8x16.from_array(SHUF_BGR24_HI4)
+    let amask = std.simd.u8x16.from_array(ALPHA_MASK_16)
+    let a = std.simd.u8x16.load(src, src_off)
+    let b = std.simd.u8x16.load(src, src_off + 16)
+    let c = std.simd.u8x16.load(src, src_off + 32)
+    let p0 = std.simd.u8x16.swizzle(a, shuf) | amask
+    let p1 = std.simd.u8x16.swizzle(std.simd.u8x16.alignr(a, b, 12), shuf) | amask
+    let p2 = std.simd.u8x16.swizzle(std.simd.u8x16.alignr(b, c, 8), shuf) | amask
+    let p3 = std.simd.u8x16.swizzle(c, shuf_hi) | amask
+    std.simd.u8x16.store(p0, mut d0, d0_off)
+    std.simd.u8x16.store(p1, mut d0, d0_off + 16)
+    std.simd.u8x16.store(p2, mut d0, d0_off + 32)
+    std.simd.u8x16.store(p3, mut d0, d0_off + 48)
+    std.simd.u8x16.store(p0, mut d1, d1_off)
+    std.simd.u8x16.store(p1, mut d1, d1_off + 16)
+    std.simd.u8x16.store(p2, mut d1, d1_off + 32)
+    std.simd.u8x16.store(p3, mut d1, d1_off + 48)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bgr24_unpack4_dual(
+    src: [u8],
+    src_off: u64,
+    mut d0: [u8],
+    d0_off: u64,
+    mut d1: [u8],
+    d1_off: u64,
+) requires d0.len() >= d0_off + 16
+        && d1.len() >= d1_off + 16
+        && src.len() >= src_off + 16
+{
+    let shuf = std.simd.u8x16.from_array(SHUF_BGR24_16)
+    let amask = std.simd.u8x16.from_array(ALPHA_MASK_16)
+    let v = std.simd.u8x16.load(src, src_off)
+    let p = std.simd.u8x16.swizzle(v, shuf) | amask
+    std.simd.u8x16.store(p, mut d0, d0_off)
+    std.simd.u8x16.store(p, mut d1, d1_off)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_bgr_at(src: [u8], off: u64) -> u32 requires src.len() >= off + 3 {
+    pack_bgr_opaque(src[off], src[off + 1], src[off + 2])
+}
+
 @inline(never)
+@overflow(wrap)
 priv fn decode_bands(
     mut d: Decoder,
     sub: [u8],
@@ -531,9 +916,10 @@ priv fn decode_bands(
     width: u64,
     height: u64,
 ) fails { Error } {
+    let sub_len = sub.len()
     let sp: u64 = 0
-    while sp < sub.len() {
-        if sub.len() - sp < 11 {
+    while sp < sub_len {
+        if sub_len - sp < 11 {
             fail .Truncated { msg: "truncated band header" }
         }
         let x_start = read_u16_le_slice(sub, sp).to_u64()
@@ -556,7 +942,7 @@ priv fn decode_bands(
         if vbar_height > MAX_VBAR_HEIGHT {
             fail .InvalidBand { msg: "V-bar height $vbar_height exceeds $MAX_VBAR_HEIGHT" }
         }
-        if sub.len() - sp < 2 {
+        if sub_len - sp < 2 {
             fail .Truncated { msg: "truncated V-bar header" }
         }
         ensure_vbar_storage(mut d)
@@ -569,9 +955,62 @@ priv fn decode_bands(
         let nb: u64 = 0
         let batch_x = x_start
         let batch_has_hit = false
+        let hit_bases: [u64; 64] = [0; 64]
+        let n_hits: u64 = 0
+        let hit_x_start = x_start
+        let upd_bases: [u64; 64] = [0; 64]
+        let n_upd: u64 = 0
+        let upd_x = x_start
 
-        for i in 0..vbar_count {
-            if sub.len() - sp < 2 {
+        let i: u64 = 0
+        while i < vbar_count {
+            // Hot path: gather consecutive in-bounds VBAR_CACHE_HITs into a
+            // row-major chunk flush for write locality.
+            if fast_bounds && nb == 0 {
+                while n_hits < 64 && i < vbar_count && sub_len - sp >= 2 {
+                    let peek = read_u16_le_slice(sub, sp)
+                    if (peek & 0x8000) == 0 {
+                        break
+                    }
+                    let hit_idx = (peek & 0x7FFF).to_u64()
+                    if d.vbar_count[hit_idx].to_u64() != vbar_height {
+                        break
+                    }
+                    if n_hits == 0 {
+                        if n_upd > 0 {
+                            flush_vbar_hit_chunk(mut dst, dst_stride, upd_x, y_start, vbar_height, d.vbar_rgba.view_of(), upd_bases, n_upd)
+                            n_upd = 0
+                        }
+                        hit_x_start = x_start + i
+                        if nb > 0 {
+                            flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
+                            nb = 0
+                            batch_has_hit = false
+                        }
+                    }
+                    hit_bases[n_hits & 63] = hit_idx * VBAR_SLOT_BYTES
+                    n_hits += 1
+                    sp += 2
+                    i += 1
+                }
+                if n_hits == 64 {
+                    flush_vbar_hit_chunk(mut dst, dst_stride, hit_x_start, y_start, vbar_height, d.vbar_rgba.view_of(), hit_bases, 64)
+                    n_hits = 0
+                    if i >= vbar_count {
+                        break
+                    }
+                    continue
+                }
+                if i >= vbar_count {
+                    break
+                }
+                if n_hits > 0 {
+                    flush_vbar_hit_chunk(mut dst, dst_stride, hit_x_start, y_start, vbar_height, d.vbar_rgba.view_of(), hit_bases, n_hits)
+                    n_hits = 0
+                }
+            }
+
+            if sub_len - sp < 2 {
                 if nb > 0 {
                     flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
                 }
@@ -579,12 +1018,17 @@ priv fn decode_bands(
             }
             let header = read_u16_le_slice(sub, sp)
             sp += 2
+            if (header & 0x8000) != 0 && n_upd > 0 {
+                flush_vbar_hit_chunk(mut dst, dst_stride, upd_x, y_start, vbar_height, d.vbar_rgba.view_of(), upd_bases, n_upd)
+                n_upd = 0
+            }
 
             let entry_idx: u64 = 0
             let short_idx: u64 = 0
             let y_on: u64 = 0
             let short_count: u64 = 0
             let is_update = false
+            let prewritten = false
 
             if (header & 0x8000) != 0 {
                 // VBAR_CACHE_HIT
@@ -593,7 +1037,7 @@ priv fn decode_bands(
                 // SHORT_VBAR_CACHE_HIT
                 ensure_short_vbar_storage(mut d)
                 short_idx = (header & 0x3FFF).to_u64()
-                if sub.len() - sp < 1 {
+                if sub_len - sp < 1 {
                     if nb > 0 {
                         flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
                     }
@@ -621,7 +1065,7 @@ priv fn decode_bands(
                     fail .InvalidBand { msg: "short V-bar count $short_count exceeds $MAX_VBAR_HEIGHT" }
                 }
                 let need_bytes = short_count * 3
-                if sub.len() - sp < need_bytes {
+                if sub_len - sp < need_bytes {
                     if nb > 0 {
                         flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
                     }
@@ -630,31 +1074,85 @@ priv fn decode_bands(
                 ensure_short_vbar_storage(mut d)
                 short_idx = d.short_cursor & (SHORT_VBAR_STORAGE_SIZE - 1)
                 let short_base = short_idx * VBAR_SLOT_BYTES
-                let s_dst = d.short_vbar_rgba.slice_mut(short_base, short_base + VBAR_SLOT_BYTES)
-                let y: u64 = 0
-                let sub_len = sub.len()
-                if short_count >= 4 && sp + 16 <= sub_len {
-                    let shuf = std.simd.u8x16.from_array(SHUF_BGR24_16)
-                    let amask = std.simd.u8x16.from_array(ALPHA_MASK_16)
-                    while y + 4 <= short_count && sp + y * 3 + 16 <= sub_len {
-                        let v = std.simd.u8x16.load(sub, sp + y * 3)
-                        let rgba = std.simd.u8x16.swizzle(v, shuf) | amask
-                        std.simd.u8x16.store(rgba, mut s_dst, y * 4)
-                        y += 4
+                let copy_lim: u64 = if y_on < vbar_height {
+                    min_u64(short_count, vbar_height - y_on)
+                } else {
+                    0
+                }
+                if copy_lim == short_count {
+                    // Common case: unpack BGR24 directly into both the short cache slot
+                    // and the V-bar cache slot, avoiding a second copy pass.
+                    if nb > 0 && batch_has_hit {
+                        flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
+                        nb = 0
+                        batch_has_hit = false
                     }
+                    entry_idx = d.vbar_cursor
+                    let entry_base = entry_idx * VBAR_SLOT_BYTES
+                    let top_n = min_u64(y_on, vbar_height)
+                    let er = d.vbar_rgba.slice_mut(entry_base, entry_base + VBAR_SLOT_BYTES)
+                    if top_n > 0 {
+                        fill_rgba32(mut er, 0, top_n, bg_px)
+                    }
+                    let tail_start = top_n + short_count
+                    if tail_start < vbar_height {
+                        fill_rgba32(mut er, tail_start * 4, vbar_height - tail_start, bg_px)
+                    }
+                    let s_dst = d.short_vbar_rgba.slice_mut(short_base, short_base + VBAR_SLOT_BYTES)
+                    let er_off = top_n * 4
+                    let y: u64 = 0
+                    while y + 16 <= short_count {
+                        bgr24_unpack16_dual(sub, sp + y * 3, mut s_dst, y * 4, mut er, er_off + y * 4)
+                        y += 16
+                    }
+                    if short_count - y >= 4 && sp + y * 3 + 16 <= sub_len {
+                        while y + 4 <= short_count && sp + y * 3 + 16 <= sub_len {
+                            bgr24_unpack4_dual(sub, sp + y * 3, mut s_dst, y * 4, mut er, er_off + y * 4)
+                            y += 4
+                        }
+                    }
+                    while y < short_count {
+                        let o = sp + y * 3
+                        let px = pack_bgr_at(sub, o)
+                        write_u32_le_slice(mut s_dst, y * 4, px)
+                        write_u32_le_slice(mut er, er_off + y * 4, px)
+                        y += 1
+                    }
+                    d.short_vbar_count[short_idx] = short_count.to_u8()
+                    sp += need_bytes
+                    d.short_cursor = (d.short_cursor + 1) & (SHORT_VBAR_STORAGE_SIZE - 1)
+                    d.vbar_count[entry_idx] = vbar_height.to_u8()
+                    if vbar_height.to_u8() > d.vbar_size[entry_idx] {
+                        d.vbar_size[entry_idx] = vbar_height.to_u8()
+                    }
+                    d.vbar_cursor = (d.vbar_cursor + 1) & (VBAR_STORAGE_SIZE - 1)
+                    is_update = true
+                    prewritten = true
+                } else {
+                    let s_dst = d.short_vbar_rgba.slice_mut(short_base, short_base + VBAR_SLOT_BYTES)
+                    let y: u64 = 0
+                    while y + 16 <= short_count {
+                        bgr24_unpack16(sub, sp + y * 3, mut s_dst, y * 4)
+                        y += 16
+                    }
+                    if short_count - y >= 4 && sp + y * 3 + 16 <= sub_len {
+                        while y + 4 <= short_count && sp + y * 3 + 16 <= sub_len {
+                            bgr24_unpack4(sub, sp + y * 3, mut s_dst, y * 4)
+                            y += 4
+                        }
+                    }
+                    while y < short_count {
+                        write_u32_le_slice(mut s_dst, y * 4, pack_bgr_at(sub, sp + y * 3))
+                        y += 1
+                    }
+                    d.short_vbar_count[short_idx] = short_count.to_u8()
+                    sp += need_bytes
+                    d.short_cursor = (d.short_cursor + 1) & (SHORT_VBAR_STORAGE_SIZE - 1)
+                    is_update = true
                 }
-                while y < short_count {
-                    let o = sp + y * 3
-                    write_u32_le_slice(mut s_dst, y * 4, pack_bgr_opaque(sub[o], sub[o + 1], sub[o + 2]))
-                    y += 1
-                }
-                d.short_vbar_count[short_idx] = short_count.to_u8()
-                sp += need_bytes
-                d.short_cursor = (d.short_cursor + 1) & (SHORT_VBAR_STORAGE_SIZE - 1)
-                is_update = true
             }
 
-            if is_update {
+            if is_update && !prewritten {
                 // Only flush if a buffered VBAR_CACHE_HIT could alias d.vbar_cursor;
                 // consecutive update entries occupy distinct ring slots (8 << 32768).
                 if nb > 0 && batch_has_hit {
@@ -703,7 +1201,7 @@ priv fn decode_bands(
                 d.vbar_cursor = (d.vbar_cursor + 1) & (VBAR_STORAGE_SIZE - 1)
             }
 
-            if d.vbar_count[entry_idx].to_u64() != vbar_height {
+            if !is_update && d.vbar_count[entry_idx].to_u64() != vbar_height {
                 if nb > 0 {
                     flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
                     nb = 0
@@ -720,19 +1218,31 @@ priv fn decode_bands(
 
             let entry_base = entry_idx * VBAR_SLOT_BYTES
             if fast_bounds {
+                if is_update {
+                    if n_upd == 0 {
+                        upd_x = x_start + i
+                    }
+                    upd_bases[n_upd & 63] = entry_base
+                    n_upd += 1
+                    if n_upd == 64 {
+                        flush_vbar_hit_chunk(mut dst, dst_stride, upd_x, y_start, vbar_height, d.vbar_rgba.view_of(), upd_bases, 64)
+                        n_upd = 0
+                    }
+                    i += 1
+                    continue
+                }
                 if nb == 0 {
                     batch_x = x_start + i
                 }
-                batch_base[nb] = entry_base
-                if !is_update {
-                    batch_has_hit = true
-                }
+                batch_base[nb & 7] = entry_base
+                batch_has_hit = true
                 nb += 1
                 if nb == 8 {
                     flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, 8)
                     nb = 0
                     batch_has_hit = false
                 }
+                i += 1
                 continue
             }
 
@@ -750,6 +1260,15 @@ priv fn decode_bands(
                 let px = read_u32_le_slice(v_view, entry_base + y * 4)
                 write_u32_le_slice(mut dst, (y_start + y) * dst_stride + x * 4, px)
             }
+            i += 1
+        }
+        if n_upd > 0 {
+            flush_vbar_hit_chunk(mut dst, dst_stride, upd_x, y_start, vbar_height, d.vbar_rgba.view_of(), upd_bases, n_upd)
+            n_upd = 0
+        }
+        if n_hits > 0 {
+            flush_vbar_hit_chunk(mut dst, dst_stride, hit_x_start, y_start, vbar_height, d.vbar_rgba.view_of(), hit_bases, n_hits)
+            n_hits = 0
         }
         if nb > 0 {
             flush_vbar_batch(mut dst, dst_stride, batch_x, y_start, vbar_height, d.vbar_rgba.view_of(), batch_base, nb)
@@ -759,40 +1278,135 @@ priv fn decode_bands(
 
 @inline(always)
 @overflow(wrap)
-priv fn write_rlex_suite_bytes(mut dst: [u8], dst_off: u64, pal_bytes: [u8; 512], src_off: u64, nbytes: u64)
-    requires src_off + nbytes <= 512 && dst_off + nbytes <= dst.len()
+priv fn rlex_suite_4(mut dst: [u8], dst_off: u64, pal_bytes: [u8; 576], src_off: u64)
+    requires dst.len() >= dst_off + 4 && pal_bytes.len() >= src_off + 4
 {
+    write_u32_le_slice(mut dst, dst_off, read_u32_le_slice(pal_bytes, src_off))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rlex_suite_8(mut dst: [u8], dst_off: u64, pal_bytes: [u8; 576], src_off: u64)
+    requires dst.len() >= dst_off + 8 && pal_bytes.len() >= src_off + 8
+{
+    write_u64_le_slice(mut dst, dst_off, read_u64_le_slice(pal_bytes, src_off))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rlex_suite_12(mut dst: [u8], dst_off: u64, pal_bytes: [u8; 576], src_off: u64)
+    requires dst.len() >= dst_off + 12 && pal_bytes.len() >= src_off + 12
+{
+    write_u64_le_slice(mut dst, dst_off, read_u64_le_slice(pal_bytes, src_off))
+    write_u32_le_slice(mut dst, dst_off + 8, read_u32_le_slice(pal_bytes, src_off + 8))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rlex_suite_16_32(
+    mut dst: [u8],
+    dst_off: u64,
+    pal_bytes: [u8; 576],
+    src_off: u64,
+    nbytes: u64,
+) requires dst.len() >= dst_off + nbytes
+        && dst.len() >= dst_off + 16
+        && pal_bytes.len() >= src_off + nbytes
+        && pal_bytes.len() >= src_off + 16
+        && nbytes >= 16
+        && nbytes <= 32
+{
+    let head = pal_bytes[src_off..src_off + 16]
+    let tail = pal_bytes[src_off + nbytes - 16..src_off + nbytes]
+    let v0 = std.simd.u8x16.load(head, 0)
+    let v1 = std.simd.u8x16.load(tail, 0)
+    std.simd.u8x16.store(v0, mut dst, dst_off)
+    std.simd.u8x16.store(v1, mut dst, dst_off + nbytes - 16)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_rlex_suite_bytes(mut dst: [u8], dst_off: u64, pal_bytes: [u8; 576], src_off: u64, nbytes: u64)
+    requires dst.len() >= dst_off + nbytes
+        && pal_bytes.len() >= src_off + nbytes
+        && nbytes >= 4
+        && (nbytes & 3) == 0
+{
+    if nbytes == 4 {
+        rlex_suite_4(mut dst, dst_off, pal_bytes, src_off)
+        return
+    }
     if nbytes == 8 {
-        write_u64_le_slice(mut dst, dst_off, read_u64_le_slice(pal_bytes, src_off))
+        rlex_suite_8(mut dst, dst_off, pal_bytes, src_off)
         return
     }
     if nbytes == 12 {
-        write_u64_le_slice(mut dst, dst_off, read_u64_le_slice(pal_bytes, src_off))
-        write_u32_le_slice(mut dst, dst_off + 8, read_u32_le_slice(pal_bytes, src_off + 8))
+        rlex_suite_12(mut dst, dst_off, pal_bytes, src_off)
         return
     }
-    if nbytes == 16 {
-        std.simd.u8x16.store(std.simd.u8x16.load(pal_bytes, src_off), mut dst, dst_off)
+    if nbytes >= 16 && nbytes <= 32 {
+        rlex_suite_16_32(mut dst, dst_off, pal_bytes, src_off, nbytes)
         return
     }
-    if nbytes <= 32 {
-        let v0 = std.simd.u8x16.load(pal_bytes, src_off)
-        let v1 = std.simd.u8x16.load(pal_bytes, src_off + nbytes - 16)
-        std.simd.u8x16.store(v0, mut dst, dst_off)
-        std.simd.u8x16.store(v1, mut dst, dst_off + nbytes - 16)
-        return
+    if nbytes > 32 {
+        let k: u64 = 0
+        while k + 32 <= nbytes {
+            std.simd.u8x32.store(std.simd.u8x32.load(pal_bytes, src_off + k), mut dst, dst_off + k)
+            k += 32
+        }
+        if k < nbytes {
+            std.simd.u8x32.store(std.simd.u8x32.load(pal_bytes, src_off + nbytes - 32), mut dst, dst_off + nbytes - 32)
+        }
     }
-    let k: u64 = 0
-    while k + 32 <= nbytes {
-        std.simd.u8x32.store(std.simd.u8x32.load(pal_bytes, src_off + k), mut dst, dst_off + k)
-        k += 32
+}
+
+@cold
+priv fn rlex_err_truncated_header() fails { Error } {
+    fail .Truncated { msg: "truncated RLEX segment header" }
+}
+
+@cold
+priv fn rlex_err_stop_index(stop_index: u64, palette_count: u64) fails { Error } {
+    fail .InvalidSubcodec {
+        id: SUBCODEC_RLEX,
+        msg: "RLEX stop index $stop_index >= $palette_count",
     }
-    if k < nbytes {
-        std.simd.u8x32.store(std.simd.u8x32.load(pal_bytes, src_off + nbytes - 32), mut dst, dst_off + nbytes - 32)
+}
+
+@cold
+priv fn rlex_err_start_index(start_index: u64, palette_count: u64) fails { Error } {
+    fail .InvalidSubcodec {
+        id: SUBCODEC_RLEX,
+        msg: "RLEX start index $start_index >= $palette_count",
+    }
+}
+
+@cold
+priv fn rlex_err_run(run: u64, pixel_index: u64, pixel_count: u64) fails { Error } {
+    fail .InvalidSubcodec {
+        id: SUBCODEC_RLEX,
+        msg: "RLEX run of $run at pixel $pixel_index exceeds $pixel_count",
+    }
+}
+
+@cold
+priv fn rlex_err_suite(suite_len: u64, pixel_index: u64, pixel_count: u64) fails { Error } {
+    fail .InvalidSubcodec {
+        id: SUBCODEC_RLEX,
+        msg: "RLEX suite of $suite_len at pixel $pixel_index exceeds $pixel_count",
+    }
+}
+
+@cold
+priv fn rlex_err_coverage(pixel_index: u64, pixel_count: u64) fails { Error } {
+    fail .InvalidSubcodec {
+        id: SUBCODEC_RLEX,
+        msg: "RLEX covers $pixel_index of $pixel_count pixels",
     }
 }
 
 @inline(never)
+@overflow(wrap)
 priv fn decode_rlex(
     payload: [u8],
     x0: u64,
@@ -816,10 +1430,12 @@ priv fn decode_rlex(
     if offset > payload.len() {
         fail .Truncated { msg: "truncated RLEX palette" }
     }
-    let pal_bytes: [u8; 512] = [0; 512]
+    // Palette pixels start at byte 32 so 16-byte SIMD reads at/before a suite
+    // start stay in bounds; 576 bytes leaves tail padding for the same reason.
+    let pal_bytes: [u8; 576] = [0; 576]
     for i in 0..palette_count {
         let o = 1 + i * 3
-        write_u32_le_slice(mut pal_bytes, i * 4, pack_bgr_opaque(payload[o], payload[o + 1], payload[o + 2]))
+        write_u32_le_slice(mut pal_bytes, 32 + i * 4, pack_bgr_opaque(payload[o], payload[o + 1], payload[o + 2]))
     }
 
     let pixel_count = w * h
@@ -834,56 +1450,51 @@ priv fn decode_rlex(
 
     while sp < payload.len() {
         if payload.len() - sp < 2 {
-            fail .Truncated { msg: "truncated RLEX segment header" }
+            rlex_err_truncated_header()?
         }
-        let packed = payload[sp].to_u64()
-        let first = payload[sp + 1].to_u32()
+        let hdr16 = read_u16_le_slice(payload, sp)
+        let packed = (hdr16 & 0xFF).to_u64()
+        let first = (hdr16 >> 8).to_u32()
         sp += 2
         let run = read_run_length(payload, mut sp, first)?
 
         let suite_depth = (packed >> num_bits.to_u32()) & suite_mask
         let stop_index = packed & stop_mask
         if stop_index >= palette_count {
-            fail .InvalidSubcodec {
-                id: SUBCODEC_RLEX,
-                msg: "RLEX stop index $stop_index >= $palette_count",
-            }
+            rlex_err_stop_index(stop_index, palette_count)?
         }
         if suite_depth > stop_index {
             let start_index = (stop_index + 256 - suite_depth) & 0xFF
-            fail .InvalidSubcodec {
-                id: SUBCODEC_RLEX,
-                msg: "RLEX start index $start_index >= $palette_count",
-            }
+            rlex_err_start_index(start_index, palette_count)?
         }
-        let start_index = stop_index - suite_depth
+        let start_index = (stop_index - suite_depth) & 127
         let rem_pixels = pixel_count - pixel_index
         if run > rem_pixels {
-            fail .InvalidSubcodec {
-                id: SUBCODEC_RLEX,
-                msg: "RLEX run of $run at pixel $pixel_index exceeds $pixel_count",
-            }
+            rlex_err_run(run, pixel_index, pixel_count)?
         }
         let suite_len = suite_depth + 1
         if suite_len > rem_pixels - run {
-            fail .InvalidSubcodec {
-                id: SUBCODEC_RLEX,
-                msg: "RLEX suite of $suite_len at pixel $pixel_index exceeds $pixel_count",
-            }
+            rlex_err_suite(suite_len, pixel_index, pixel_count)?
         }
 
         let seg_pixels = run + suite_len
-        let px = read_u32_le_slice(pal_bytes, start_index * 4)
+        let pal_off = 32 + start_index * 4
+        let px = read_u32_le_slice(pal_bytes, pal_off)
         if x + seg_pixels <= w {
-            if suite_depth == 0 {
-                fill_rgba32(mut dst, row_off + x * 4, seg_pixels, px)
-            } else {
-                if run > 0 {
-                    fill_rgba32(mut dst, row_off + x * 4, run, px)
+            if run > 0 {
+                let base = row_off + x * 4
+                if run <= 4 && seg_pixels >= 4 {
+                    // 16-byte fill covers the whole short run; the suite write
+                    // below overwrites any extra pixels within the segment.
+                    let px64 = px.to_u64() | (px.to_u64() << 32)
+                    write_u64_le_slice(mut dst, base, px64)
+                    write_u64_le_slice(mut dst, base + 8, px64)
+                } else {
+                    fill_rgba32(mut dst, base, run, px)
                 }
-                let base = row_off + (x + run) * 4
-                write_rlex_suite_bytes(mut dst, base, pal_bytes, start_index * 4, suite_len * 4)
             }
+            let base = row_off + (x + run) * 4
+            write_rlex_suite_bytes(mut dst, base, pal_bytes, pal_off, suite_len * 4)
             x += seg_pixels
             if x == w {
                 x = 0
@@ -902,7 +1513,7 @@ priv fn decode_rlex(
                 }
             }
             for i in 0..suite_len {
-                let spx = read_u32_le_slice(pal_bytes, (start_index + i) * 4)
+                let spx = read_u32_le_slice(pal_bytes, 32 + (start_index + i) * 4)
                 write_u32_le_slice(mut dst, row_off + x * 4, spx)
                 x += 1
                 if x == w {
@@ -915,10 +1526,7 @@ priv fn decode_rlex(
     }
 
     if pixel_index != pixel_count {
-        fail .InvalidSubcodec {
-            id: SUBCODEC_RLEX,
-            msg: "RLEX covers $pixel_index of $pixel_count pixels",
-        }
+        rlex_err_coverage(pixel_index, pixel_count)?
     }
 }
 
