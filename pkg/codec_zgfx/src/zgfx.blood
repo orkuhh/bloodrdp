@@ -92,6 +92,8 @@ priv const TOK_TABLE: [u64; 256] = [
 pub struct Decompressor {
     priv history: std.bytes.Bytes
     priv pos: u64
+    // Low 40 bits: last 5 history bytes; high bits: matching write position stamp.
+    priv tail5: u64
 }
 
 /// Allocates a new ZGFX decompressor with a zeroed 2.5 MiB history buffer.
@@ -99,6 +101,7 @@ pub fn Decompressor.new() -> Decompressor {
     Decompressor {
         history: std.bytes.Bytes.zeroed(HISTORY_SIZE),
         pos: 0,
+        tail5: 0,
     }
 }
 
@@ -109,8 +112,10 @@ pub fn Decompressor.pos(z: Decompressor) -> u64 {
 
 /// Clears the sliding history buffer and resets `pos` to 0 without reallocating.
 pub fn Decompressor.reset(mut z: Decompressor) {
-    fill_history_byte(mut z.history, 0, HISTORY_SIZE, 0)
+    let hist = z.history.slice_mut(0, HISTORY_SIZE)
+    fill_history_byte(mut hist, 0, HISTORY_SIZE, 0)
     z.pos = 0
+    z.tail5 = 0
 }
 
 /// Decompresses an `RDP_SEGMENTED_DATA` message and returns the decoded bytes.
@@ -198,7 +203,7 @@ priv fn decompress_multipart_inner(
 
 priv fn append_history(
     mut out: std.bytes.Bytes,
-    history: std.bytes.Bytes,
+    history: [u8],
     seg_start: u64,
     end_pos: u64,
     seg_len: u64,
@@ -214,10 +219,10 @@ priv fn append_history(
         }
     }
     if seg_start + seg_len <= HISTORY_SIZE {
-        out.push_bytes(history.view_range(seg_start, seg_start + seg_len))
+        out.push_bytes(history[seg_start..seg_start + seg_len])
     } else {
-        out.push_bytes(history.view_range(seg_start, HISTORY_SIZE))
-        out.push_bytes(history.view_range(0, end_pos))
+        out.push_bytes(history[seg_start..HISTORY_SIZE])
+        out.push_bytes(history[0..end_pos])
     }
     seg_len
 }
@@ -248,73 +253,185 @@ priv fn write_history(mut history: std.bytes.Bytes, pos: u64, data: [u8]) -> u64
     cur_pos
 }
 
-@inline(always)
-priv fn refill_bits(
-    body: [u8],
-    body_len: u64,
-    mut bi: u64,
-    mut buf: u64,
-    mut nbits: u64,
-) {
-    if body_len >= 8 && bi <= body_len - 8 {
-        buf |= std.bytes.load_u64_be(body, bi) >> nbits
-        bi += (63 - nbits) >> 3
-        nbits |= 56
-        return
+priv fn write_history_slice(mut history: [u8], pos: u64, data: [u8]) -> u64 {
+    if data.len() <= HISTORY_SIZE - pos {
+        let _ = std.slice.copy_bytes(mut history[pos..pos + data.len()], data)
+        let next = pos + data.len()
+        return if next == HISTORY_SIZE { 0 } else { next }
     }
-    refill_bits_tail(body, body_len, mut bi, mut buf, mut nbits)
+    let p = data
+    if p.len() >= HISTORY_SIZE {
+        p = p[p.len() - HISTORY_SIZE..p.len()]
+    }
+    let cur_pos = pos
+    let off: u64 = 0
+    while off < p.len() {
+        let rem = p.len() - off
+        let space = HISTORY_SIZE - cur_pos
+        let n = if rem < space { rem } else { space }
+        let _ = std.slice.copy_bytes(mut history[cur_pos..cur_pos + n], p[off..off + n])
+        off += n
+        cur_pos += n
+        if cur_pos == HISTORY_SIZE {
+            cur_pos = 0
+        }
+    }
+    cur_pos
 }
 
+@overflow(wrap)
+@inline(always)
+priv fn refill_bits(body: [u8], nextpos: u64, buf: u64, nbits: u64) -> (u64, u64, u64) {
+    let body_len = body.len()
+    let byte = nextpos >> 3
+    if body_len >= 9 && byte <= body_len - 9 {
+        let shift = nextpos & 7
+        let lo = std.bytes.load_u64_be(body, byte)
+        let tail = body[byte + 8].to_u64()
+        let w = (lo << shift.to_u32()) | (tail >> (8 - shift).to_u32())
+        let take = 64 - nbits
+        return (nextpos + take, buf | (w >> nbits.to_u32()), 64)
+    }
+    refill_bits_tail(body, nextpos, buf, nbits)
+}
+
+@overflow(wrap)
 @inline(never)
-priv fn refill_bits_tail(
-    body: [u8],
-    body_len: u64,
-    mut bi: u64,
-    mut buf: u64,
-    mut nbits: u64,
-) {
-    while nbits <= 56 && bi < body_len {
-        buf |= body[bi].to_u64() << (56 - nbits)
-        bi += 1
-        nbits += 8
-    }
+priv fn refill_bits_cold(body: [u8], nextpos: u64, buf: u64, nbits: u64) -> (u64, u64, u64) {
+    refill_bits(body, nextpos, buf, nbits)
 }
 
+@overflow(wrap)
+@inline(never)
+priv fn refill_bits_tail(body: [u8], nextpos: u64, buf: u64, nbits: u64) -> (u64, u64, u64) {
+    let body_len = body.len()
+    let at = nextpos
+    let b = buf
+    let nb = nbits
+    while nb < 64 {
+        let byte = at >> 3
+        if byte >= body_len {
+            break
+        }
+        let shift = at & 7
+        if byte + 8 <= body_len {
+            let w = std.bytes.load_u64_be(body, byte) << shift.to_u32()
+            let avail = 64 - shift
+            let room = 64 - nb
+            let take = if avail < room { avail } else { room }
+            b |= w >> nb.to_u32()
+            nb += take
+            at += take
+        } else {
+            let avail = 8 - shift
+            let room = 64 - nb
+            let take = if avail < room { avail } else { room }
+            let bits = (body[byte].to_u64() >> (8 - shift - take).to_u32())
+                & ((1u64 << take.to_u32()) - 1)
+            b |= bits << (64 - nb - take).to_u32()
+            nb += take
+            at += take
+        }
+    }
+    (at, b, nb)
+}
+
+@overflow(wrap)
 @inline(always)
-priv fn fill_history_byte(mut history: std.bytes.Bytes, start: u64, count: u64, b: u8) {
-    let d = history.slice_mut(start, start + count)
+priv fn fill_history_byte(mut history: [u8], start: u64, count: u64, b: u8) {
     let k: u64 = 0
     if count >= 32 {
         let v32 = std.simd.u8x32.splat(b)
         while k + 32 <= count {
-            std.simd.u8x32.store(v32, mut d, k)
+            std.simd.u8x32.store(v32, mut history, start + k)
             k += 32
         }
     }
     if k + 16 <= count {
-        std.simd.u8x16.store(std.simd.u8x16.splat(b), mut d, k)
+        std.simd.u8x16.store(std.simd.u8x16.splat(b), mut history, start + k)
         k += 16
     }
     if k + 8 <= count {
         let v64 = b.to_u64().wrapping_mul(0x0101010101010101u64)
-        std.bytes.store_u64_le_slice(mut d, k, v64)
+        std.bytes.store_u64_le_slice(mut history, start + k, v64)
         k += 8
     }
     while k < count {
-        d[k] = b
+        history[start + k] = b
         k += 1
     }
 }
 
+@inline(never)
+priv fn copy_long_forward(mut history: [u8], src: u64, pos: u64, n: u64)
+    requires history.len() >= HISTORY_SIZE && pos + n <= HISTORY_SIZE && src + n <= HISTORY_SIZE
+{
+    if n >= 16 && n <= 32 {
+        let lo = std.simd.u8x16.load(history, src)
+        let hi = std.simd.u8x16.load(history, src + n - 16)
+        std.simd.u8x16.store(lo, mut history, pos)
+        std.simd.u8x16.store(hi, mut history, pos + n - 16)
+        return
+    }
+    if n > 32 && n <= 64 {
+        let lo = std.simd.u8x32.load(history, src)
+        let hi = std.simd.u8x32.load(history, src + n - 32)
+        std.simd.u8x32.store(lo, mut history, pos)
+        std.simd.u8x32.store(hi, mut history, pos + n - 32)
+        return
+    }
+    if n > 64 && n <= 96 {
+        let a = std.simd.u8x32.load(history, src)
+        let b = std.simd.u8x32.load(history, src + 32)
+        let c = std.simd.u8x32.load(history, src + n - 32)
+        std.simd.u8x32.store(a, mut history, pos)
+        std.simd.u8x32.store(b, mut history, pos + 32)
+        std.simd.u8x32.store(c, mut history, pos + n - 32)
+        return
+    }
+    if n > 96 && n <= 128 {
+        let a = std.simd.u8x32.load(history, src)
+        let b = std.simd.u8x32.load(history, src + 32)
+        let c = std.simd.u8x32.load(history, src + 64)
+        let d = std.simd.u8x32.load(history, src + n - 32)
+        std.simd.u8x32.store(a, mut history, pos)
+        std.simd.u8x32.store(b, mut history, pos + 32)
+        std.simd.u8x32.store(c, mut history, pos + 64)
+        std.simd.u8x32.store(d, mut history, pos + n - 32)
+        return
+    }
+    let i: u64 = 0
+    while i + 32 <= n {
+        let v = std.simd.u8x32.load(history, src + i)
+        std.simd.u8x32.store(v, mut history, pos + i)
+        i += 32
+    }
+    if i + 16 <= n {
+        let v = std.simd.u8x16.load(history, src + i)
+        std.simd.u8x16.store(v, mut history, pos + i)
+        i += 16
+    }
+    if i + 8 <= n {
+        let v = std.bytes.load_u64_le(history, src + i)
+        std.bytes.store_u64_le_slice(mut history, pos + i, v)
+        i += 8
+    }
+    while i < n {
+        history[pos + i] = history[src + i]
+        i += 1
+    }
+}
+
+@overflow(wrap)
 priv fn copy_match_in_history(
-    mut history: std.bytes.Bytes,
+    mut history: [u8],
     pos: u64,
     distance: u64,
     n: u64,
 ) -> u64 {
     let src = if pos >= distance { pos - distance } else { pos + HISTORY_SIZE - distance }
     if distance == 1 {
-        let b = history.byte(src)
+        let b = history[src]
         let space = HISTORY_SIZE - pos
         if n <= space {
             fill_history_byte(mut history, pos, n, b)
@@ -329,66 +446,61 @@ priv fn copy_match_in_history(
     if distance >= n && pos + n <= HISTORY_SIZE && src + n <= HISTORY_SIZE {
         if n <= 16 {
             if n >= 8 {
-                let lo = std.bytes.load_u64_le(history.view_of(), src)
-                let hi = std.bytes.load_u64_le(history.view_of(), src + n - 8)
-                let d = history.slice_mut(pos, pos + n)
-                std.bytes.store_u64_le_slice(mut d, 0, lo)
-                std.bytes.store_u64_le_slice(mut d, n - 8, hi)
+                let lo = std.bytes.load_u64_le(history, src)
+                let hi = std.bytes.load_u64_le(history, src + n - 8)
+                std.bytes.store_u64_le_slice(mut history, pos, lo)
+                std.bytes.store_u64_le_slice(mut history, pos + n - 8, hi)
             } else if n >= 4 {
-                let lo = std.bytes.load_u32_le(history.view_of(), src)
-                let hi = std.bytes.load_u32_le(history.view_of(), src + n - 4)
-                let d = history.slice_mut(pos, pos + n)
-                std.bytes.store_u32_le_slice(mut d, 0, lo)
-                std.bytes.store_u32_le_slice(mut d, n - 4, hi)
+                let lo = std.bytes.load_u32_le(history, src)
+                let hi = std.bytes.load_u32_le(history, src + n - 4)
+                std.bytes.store_u32_le_slice(mut history, pos, lo)
+                std.bytes.store_u32_le_slice(mut history, pos + n - 4, hi)
             } else {
-                let b0 = history.byte(src)
-                let b1 = history.byte(src + 1)
-                let b2 = history.byte(src + 2)
-                let dst = history.slice_mut(pos, pos + n)
-                dst[0] = b0
-                dst[1] = b1
-                dst[2] = b2
+                let b0 = history[src]
+                let b1 = history[src + 1]
+                let b2 = history[src + 2]
+                history[pos] = b0
+                history[pos + 1] = b1
+                history[pos + 2] = b2
             }
         } else {
-            history.copy_within(pos, src, n)
+            copy_long_forward(mut history, src, pos, n)
         }
         let next_pos = pos + n
         return if next_pos == HISTORY_SIZE { 0 } else { next_pos }
     }
     if src < pos && pos + n <= HISTORY_SIZE {
         if distance == 2 {
-            let v16 = std.bytes.load_u16_le(history.view_of(), src).to_u64()
+            let v16 = std.bytes.load_u16_le(history, src).to_u64()
             let v64 = v16 | (v16 << 16) | (v16 << 32) | (v16 << 48)
-            let d = history.slice_mut(pos, pos + n)
             let k: u64 = 0
             while k + 8 <= n {
-                std.bytes.store_u64_le_slice(mut d, k, v64)
+                std.bytes.store_u64_le_slice(mut history, pos + k, v64)
                 k += 8
             }
             while k < n {
-                d[k] = (v16 >> ((k & 1) * 8)).to_u8()
+                history[pos + k] = (v16 >> ((k & 1) * 8)).to_u8()
                 k += 1
             }
         } else if distance == 4 {
-            let v32 = std.bytes.load_u32_le(history.view_of(), src).to_u64()
+            let v32 = std.bytes.load_u32_le(history, src).to_u64()
             let v64 = v32 | (v32 << 32)
-            let d = history.slice_mut(pos, pos + n)
             let k: u64 = 0
             while k + 8 <= n {
-                std.bytes.store_u64_le_slice(mut d, k, v64)
+                std.bytes.store_u64_le_slice(mut history, pos + k, v64)
                 k += 8
             }
             while k < n {
-                d[k] = (v32 >> ((k & 3) * 8)).to_u8()
+                history[pos + k] = (v32 >> ((k & 3) * 8)).to_u8()
                 k += 1
             }
         } else {
-            history.copy_within(pos, src, distance)
+            copy_long_forward(mut history, src, pos, distance)
             let copied = distance
             while copied < n {
                 let rem = n - copied
                 let step = if copied < rem { copied } else { rem }
-                history.copy_within(pos + copied, pos, step)
+                copy_long_forward(mut history, pos, pos + copied, step)
                 copied += step
             }
         }
@@ -404,7 +516,7 @@ priv fn copy_match_in_history(
             let c = HISTORY_SIZE - cur_pos
             let k = if a < b { a } else { b }
             let step = if k < c { k } else { c }
-            history.copy_within(cur_pos, cur_src, step)
+            std.slice.copy_within(mut history, cur_pos, cur_src, step)
             rem -= step
             cur_src += step
             if cur_src == HISTORY_SIZE {
@@ -419,6 +531,7 @@ priv fn copy_match_in_history(
     }
 }
 
+@overflow(wrap)
 priv fn decode_segment(
     mut z: Decompressor,
     seg: [u8],
@@ -457,24 +570,80 @@ priv fn decode_segment(
     let out_base = out.len()
     errdefer out.truncate(out_base)
 
+    z.tail5 = 0
+    let hist = z.history.slice_mut(0, HISTORY_SIZE)
     let pos = z.pos
-    let unflushed_start = pos
-    let unflushed_len: u64 = 0
+    let unflushed_base: u64 = 0
     let seg_len: u64 = 0
     let buf: u64 = 0
     let nbits: u64 = 0
-    let bi: u64 = 0
+    let nextpos: u64 = 0
     let left = total_bits_raw - pad
 
     while left > 0 {
-        if nbits < 33 {
-            refill_bits(body, body_len, mut bi, mut buf, mut nbits)
+        if nbits < 16 {
+            let r = refill_bits(body, nextpos, buf, nbits)
+            nextpos = r.0
+            buf = r.1
+            nbits = r.2
         }
         if (buf >> 63) == 0 {
+            if nbits < 36 {
+                let r = refill_bits(body, nextpos, buf, nbits)
+                nextpos = r.0
+                buf = r.1
+                nbits = r.2
+            }
+            if left >= 63 && pos <= hist.len() - 7 && seg_len <= MAX_SEGMENT - 7 {
+                if nbits < 63 && nbits >= 36 && (buf & 0x8040_2010_0000_0000u64) == 0 {
+                    let r = refill_bits(body, nextpos, buf, nbits)
+                    nextpos = r.0
+                    buf = r.1
+                    nbits = r.2
+                }
+                if nbits >= 63 && (buf & 0x8040_2010_0804_0200u64) == 0 {
+                    let lo = ((buf >> 55)
+                        | ((buf >> 38) & 0xFF00)
+                        | ((buf >> 21) & 0xFF0000)
+                        | ((buf >> 4) & 0xFF000000)).to_u32()
+                    let hi = (((buf >> 28) & 0xFF)
+                        | ((buf >> 11) & 0xFF00)
+                        | ((buf << 6) & 0xFF0000)
+                        | ((buf << 23) & 0xFF000000)).to_u32()
+                    std.bytes.store_u32_le_slice(mut hist, pos, lo)
+                    std.bytes.store_u32_le_slice(mut hist, pos + 3, hi)
+                    pos += 7
+                    if pos >= HISTORY_SIZE {
+                        pos -= HISTORY_SIZE
+                    }
+                    seg_len += 7
+                    buf <<= 63
+                    nbits -= 63
+                    left -= 63
+                    continue
+                }
+            }
+            if left >= 36 && nbits >= 36 && (buf & 0x8040_2010_0000_0000u64) == 0
+                && pos <= hist.len() - 4 && seg_len <= MAX_SEGMENT - 4 {
+                let v = ((buf >> 55)
+                    | ((buf >> 38) & 0xFF00)
+                    | ((buf >> 21) & 0xFF0000)
+                    | ((buf >> 4) & 0xFF000000)).to_u32()
+                std.bytes.store_u32_le_slice(mut hist, pos, v)
+                pos += 4
+                if pos >= HISTORY_SIZE {
+                    pos -= HISTORY_SIZE
+                }
+                seg_len += 4
+                buf <<= 36
+                nbits -= 36
+                left -= 36
+                continue
+            }
             if left < 9 {
                 // Match reference behavior on truncated literal at segment end.
                 if seg_len < MAX_SEGMENT {
-                    z.history.set(pos, 0)
+                    hist[pos] = 0
                     pos += 1
                     if pos == HISTORY_SIZE {
                         pos = 0
@@ -487,152 +656,452 @@ priv fn decode_segment(
                 z.pos = pos
                 fail .Corrupt
             }
-            z.history.set(pos, (buf >> 55).to_u8())
+            hist[pos] = (buf >> 55).to_u8()
             pos += 1
-            if pos == HISTORY_SIZE {
-                pos = 0
+            if pos >= HISTORY_SIZE {
+                pos -= HISTORY_SIZE
             }
             seg_len += 1
-            unflushed_len += 1
             buf <<= 9
             nbits -= 9
             left -= 9
             continue
         }
 
-        let entry = TOK_TABLE[(buf >> 55) & 0xFF]
-        let plen = (entry >> 32) & 0xFF
-        if plen == 0 || plen > left {
-            z.pos = pos
-            fail .Corrupt
-        }
-        buf <<= plen
-        nbits -= plen
-        left -= plen
-
-        if (entry & (1u64 << 48)) == 0 {
-            if seg_len >= MAX_SEGMENT {
+        // Fast path for the most common 5-bit-prefix match token (distance 1..31).
+        let distance: u64 = 0
+        if (buf >> 59) == 0b10001u64 && ((buf >> 54) & 0x1F) != 0 {
+            if left < 10 {
                 z.pos = pos
                 fail .Corrupt
             }
-            z.history.set(pos, (entry & 0xFF).to_u8())
+            distance = (buf >> 54) & 0x1F
+            buf <<= 10
+            nbits -= 10
+            left -= 10
+        } else if (buf >> 59) == 0b11000u64 {
+            if left < 5 || seg_len >= MAX_SEGMENT {
+                z.pos = pos
+                fail .Corrupt
+            }
+            buf <<= 5
+            nbits -= 5
+            left -= 5
+            hist[pos] = 0
             pos += 1
-            if pos == HISTORY_SIZE {
-                pos = 0
+            if pos >= HISTORY_SIZE {
+                pos -= HISTORY_SIZE
             }
             seg_len += 1
-            unflushed_len += 1
             continue
-        }
-
-        let vbits = (entry >> 40) & 0xFF
-        if vbits > left {
-            z.pos = pos
-            fail .Corrupt
-        }
-        if nbits < vbits {
-            refill_bits(body, body_len, mut bi, mut buf, mut nbits)
-        }
-        let distance = (entry & 0xFFFFFFFF) + (buf >> (64 - vbits))
-        buf <<= vbits
-        nbits -= vbits
-        left -= vbits
-
-        if distance == 0 {
-            if left < 15 {
-                z.pos = pos
-                fail .Corrupt
+        } else {
+            if nbits < 33 {
+                let r = refill_bits(body, nextpos, buf, nbits)
+                nextpos = r.0
+                buf = r.1
+                nbits = r.2
             }
-            if nbits < 15 {
-                refill_bits(body, body_len, mut bi, mut buf, mut nbits)
-            }
-            let n = buf >> (64 - 15)
-            buf <<= 15
-            nbits -= 15
-            left -= 15
-
-            let bit_pos = bi * 8 - nbits
-            let skip = (8 - (bit_pos & 7)) & 7
-            if skip > left {
-                z.pos = pos
-                fail .Corrupt
-            }
-            let aligned_pos = bit_pos + skip
-            left -= skip
-            if 8 * n > left || n > MAX_SEGMENT - seg_len {
-                z.pos = pos
-                fail .Corrupt
-            }
-            let byte_pos = aligned_pos >> 3
-            let raw = body[byte_pos..byte_pos + n]
-            bi = byte_pos + n
-            buf = 0
-            nbits = 0
-            left -= 8 * n
-            let avail = out.cap() - out.len()
-            if avail >= unflushed_len + n {
-                if unflushed_len > 0 {
-                    let _ = append_history(mut out, z.history, unflushed_start, pos, unflushed_len, false)
+            let entry = TOK_TABLE[(buf >> 55) & 0xFF]
+            let plen = (entry >> 32) & 0xFF
+            if (entry & (1u64 << 48)) == 0 {
+                if plen == 0 || plen > left {
+                    z.pos = pos
+                    fail .Corrupt
                 }
-                out.push_bytes(raw)
-                pos = write_history(mut z.history, pos, raw)
-                unflushed_start = pos
-                unflushed_len = 0
-            } else {
-                pos = write_history(mut z.history, pos, raw)
-                unflushed_len += n
+                buf <<= plen
+                nbits -= plen
+                left -= plen
+                if seg_len >= MAX_SEGMENT {
+                    z.pos = pos
+                    fail .Corrupt
+                }
+                hist[pos] = (entry & 0xFF).to_u8()
+                pos += 1
+                if pos >= HISTORY_SIZE {
+                    pos -= HISTORY_SIZE
+                }
+                seg_len += 1
+                continue
             }
-            seg_len += n
-            continue
-        }
 
-        if distance > HISTORY_SIZE {
-            z.pos = pos
-            fail .Corrupt
+            let vbits = (entry >> 40) & 0xFF
+            let used = plen + vbits
+            if used > left {
+                z.pos = pos
+                fail .Corrupt
+            }
+            buf <<= plen
+            let d = (entry & 0xFFFFFFFF) + (buf >> (64 - vbits))
+            buf <<= vbits
+            nbits -= used
+            left -= used
+
+            if d == 0 {
+                if left < 15 {
+                    z.pos = pos
+                    fail .Corrupt
+                }
+                if nbits < 15 {
+                    let r = refill_bits_cold(body, nextpos, buf, nbits)
+                    nextpos = r.0
+                    buf = r.1
+                    nbits = r.2
+                }
+                let n = buf >> (64 - 15)
+                buf <<= 15
+                nbits -= 15
+                left -= 15
+
+                let bit_pos = nextpos - nbits
+                let skip = (8 - (bit_pos & 7)) & 7
+                if skip > left {
+                    z.pos = pos
+                    fail .Corrupt
+                }
+                let aligned_pos = bit_pos + skip
+                left -= skip
+                if 8 * n > left || n > MAX_SEGMENT - seg_len {
+                    z.pos = pos
+                    fail .Corrupt
+                }
+                let byte_pos = aligned_pos >> 3
+                let raw = body[byte_pos..byte_pos + n]
+                buf = 0
+                nbits = 0
+                nextpos = aligned_pos + 8 * n
+                left -= 8 * n
+                let unflushed_len = seg_len - unflushed_base
+                let avail = out.cap() - out.len()
+                if avail >= unflushed_len + n {
+                    if unflushed_len > 0 {
+                        let seg_start = if pos >= unflushed_len { pos - unflushed_len } else { pos + HISTORY_SIZE - unflushed_len }
+                        let _ = append_history(mut out, hist, seg_start, pos, unflushed_len, false)
+                    }
+                    out.push_bytes(raw)
+                    pos = write_history_slice(mut hist, pos, raw)
+                    seg_len += n
+                    unflushed_base = seg_len
+                } else {
+                    pos = write_history_slice(mut hist, pos, raw)
+                    seg_len += n
+                }
+                continue
+            }
+
+            if d > HISTORY_SIZE {
+                z.pos = pos
+                fail .Corrupt
+            }
+            distance = d
         }
-        if nbits < 32 {
-            refill_bits(body, body_len, mut bi, mut buf, mut nbits)
-        }
-        if left < 1 {
-            z.pos = pos
-            fail .Corrupt
-        }
-        let n: u64 = if (buf >> 63) == 0 {
+        let ntop = buf >> 56
+        if ntop < 0x80 {
+            if left < 1 || seg_len > MAX_SEGMENT - 3 {
+                z.pos = pos
+                fail .Corrupt
+            }
             buf <<= 1
             nbits -= 1
             left -= 1
-            3
-        } else {
-            let ones = std.u64.leading_zeros(~buf)
-            if ones > 15 {
-                z.pos = pos
-                fail .Corrupt
+            if distance >= 3 && distance <= pos && pos <= hist.len() - 3 {
+                let src = pos - distance
+                if src <= hist.len() - 3 {
+                    let b0 = hist[src]
+                    let b1 = hist[src + 1]
+                    let b2 = hist[src + 2]
+                    hist[pos] = b0
+                    hist[pos + 1] = b1
+                    hist[pos + 2] = b2
+                    pos += 3
+                    if pos >= HISTORY_SIZE {
+                        pos -= HISTORY_SIZE
+                    }
+                    seg_len += 3
+                    continue
+                }
             }
-            let extra = ones + 1
-            let total_bits = extra + extra
-            if total_bits > left {
-                z.pos = pos
-                fail .Corrupt
-            }
-            buf <<= ones + 1
-            let mlen = (4u64 << (ones - 1)) + (buf >> (64 - extra))
-            buf <<= extra
-            nbits -= total_bits
-            left -= total_bits
-            mlen
+            pos = copy_match_in_history(mut hist, pos, distance, 3)
+            seg_len += 3
+            continue
         }
+        if ntop < 0xC0 {
+            if left < 4 || seg_len > MAX_SEGMENT - 4 {
+                z.pos = pos
+                fail .Corrupt
+            }
+            let v = (buf >> 60) & 3
+            buf <<= 4
+            nbits -= 4
+            left -= 4
+            if v == 0 {
+                if distance >= 4 && distance <= 5 && distance <= pos && pos <= hist.len() - 4 {
+                    let src = pos - distance
+                    if src <= hist.len() - 4 {
+                        let had = (z.tail5 >> 40) == pos
+                        let w = if had {
+                            if distance == 5 {
+                                z.tail5.to_u32()
+                            } else {
+                                (z.tail5 >> 8).to_u32()
+                            }
+                        } else {
+                            std.bytes.load_u32_le(hist, src)
+                        }
+                        std.bytes.store_u32_le_slice(mut hist, pos, w)
+                        let prev = if had {
+                            ((z.tail5 >> 32) & 0xFF).to_u8()
+                        } else {
+                            hist[pos - 1]
+                        }
+                        pos += 4
+                        if pos >= HISTORY_SIZE {
+                            pos -= HISTORY_SIZE
+                        }
+                        let tail5: u64 = prev.to_u64() | (w.to_u64() << 8) | (pos << 40)
+                        seg_len += 4
+                        // Tight loop for runs of length-4 / distance-4..5 matches.
+                        while true {
+                            if nbits < 16 {
+                                let r = refill_bits(body, nextpos, buf, nbits)
+                                nextpos = r.0
+                                buf = r.1
+                                nbits = r.2
+                                if nbits < 16 {
+                                    break
+                                }
+                            }
+                            if (buf >> 59) != 0b10001u64 {
+                                break
+                            }
+                            let d = (buf >> 54) & 0x1F
+                            if d < 4 || d > 5 || d > pos || pos > hist.len() - 4 {
+                                break
+                            }
+                            if ((buf >> 50) & 0xF) != 0b1000u64 {
+                                break
+                            }
+                            if left < 14 || seg_len > MAX_SEGMENT - 4 {
+                                break
+                            }
+                            let next_src = pos - d
+                            if next_src > hist.len() - 4 {
+                                break
+                            }
+                            let nw = if d == 5 {
+                                tail5.to_u32()
+                            } else {
+                                (tail5 >> 8).to_u32()
+                            }
+                            std.bytes.store_u32_le_slice(mut hist, pos, nw)
+                            pos += 4
+                            if pos >= HISTORY_SIZE {
+                                pos -= HISTORY_SIZE
+                            }
+                            tail5 = ((tail5 >> 32) & 0xFF)
+                                | (nw.to_u64() << 8)
+                                | (pos << 40)
+                            seg_len += 4
+                            buf <<= 14
+                            nbits -= 14
+                            left -= 14
+                        }
+                        z.tail5 = tail5
+                        continue
+                    }
+                }
+                if distance >= 4 && distance <= pos && pos <= hist.len() - 4 {
+                    let src = pos - distance
+                    if src <= hist.len() - 4 {
+                        let w = std.bytes.load_u32_le(hist, src)
+                        std.bytes.store_u32_le_slice(mut hist, pos, w)
+                        pos += 4
+                        if pos >= HISTORY_SIZE {
+                            pos -= HISTORY_SIZE
+                        }
+                        seg_len += 4
+                        continue
+                    }
+                }
+                pos = copy_match_in_history(mut hist, pos, distance, 4)
+                seg_len += 4
+                continue
+            }
+            let n = 4 + v
+            if seg_len > MAX_SEGMENT - n {
+                z.pos = pos
+                fail .Corrupt
+            }
+            if distance >= n && distance <= pos && pos <= hist.len() - n {
+                let src = pos - distance
+                if src <= hist.len() - n {
+                    let lo = std.bytes.load_u32_le(hist, src)
+                    let hi = std.bytes.load_u32_le(hist, src + n - 4)
+                    std.bytes.store_u32_le_slice(mut hist, pos, lo)
+                    std.bytes.store_u32_le_slice(mut hist, pos + n - 4, hi)
+                    pos += n
+                    if pos >= HISTORY_SIZE {
+                        pos -= HISTORY_SIZE
+                    }
+                    seg_len += n
+                    continue
+                }
+            }
+            pos = copy_match_in_history(mut hist, pos, distance, n)
+            seg_len += n
+            continue
+        }
+        if ntop < 0xE0 {
+            if left < 6 || seg_len > MAX_SEGMENT - 8 {
+                z.pos = pos
+                fail .Corrupt
+            }
+            if nbits < 6 {
+                let r = refill_bits_cold(body, nextpos, buf, nbits)
+                nextpos = r.0
+                buf = r.1
+                nbits = r.2
+            }
+            let v = (buf >> 58) & 7
+            buf <<= 6
+            nbits -= 6
+            left -= 6
+            if v == 0 {
+                if distance >= 8 && distance <= pos && pos <= hist.len() - 8 {
+                    let src = pos - distance
+                    if src <= hist.len() - 8 {
+                        let w = std.bytes.load_u64_le(hist, src)
+                        std.bytes.store_u64_le_slice(mut hist, pos, w)
+                        pos += 8
+                        if pos >= HISTORY_SIZE {
+                            pos -= HISTORY_SIZE
+                        }
+                        seg_len += 8
+                        // Tight loop for runs of length-8 / distance-8..31 matches.
+                        while true {
+                            if nbits < 16 {
+                                let r = refill_bits(body, nextpos, buf, nbits)
+                                nextpos = r.0
+                                buf = r.1
+                                nbits = r.2
+                                if nbits < 16 {
+                                    break
+                                }
+                            }
+                            if (buf >> 59) != 0b10001u64 {
+                                break
+                            }
+                            let d = (buf >> 54) & 0x1F
+                            if d < 8 || d > pos || pos > hist.len() - 8 {
+                                break
+                            }
+                            if ((buf >> 48) & 0x3F) != 0b110000u64 {
+                                break
+                            }
+                            if left < 16 || seg_len > MAX_SEGMENT - 8 {
+                                break
+                            }
+                            let s2 = pos - d
+                            if s2 > hist.len() - 8 {
+                                break
+                            }
+                            let nw = std.bytes.load_u64_le(hist, s2)
+                            std.bytes.store_u64_le_slice(mut hist, pos, nw)
+                            pos += 8
+                            if pos >= HISTORY_SIZE {
+                                pos -= HISTORY_SIZE
+                            }
+                            seg_len += 8
+                            buf <<= 16
+                            nbits -= 16
+                            left -= 16
+                        }
+                        continue
+                    }
+                }
+                pos = copy_match_in_history(mut hist, pos, distance, 8)
+                seg_len += 8
+                continue
+            }
+            let n = 8 + v
+            if seg_len > MAX_SEGMENT - n {
+                z.pos = pos
+                fail .Corrupt
+            }
+            if distance >= n && distance <= pos && pos <= hist.len() - n {
+                let src = pos - distance
+                if src <= hist.len() - n {
+                    let lo = std.bytes.load_u64_le(hist, src)
+                    let hi = std.bytes.load_u64_le(hist, src + n - 8)
+                    std.bytes.store_u64_le_slice(mut hist, pos, lo)
+                    std.bytes.store_u64_le_slice(mut hist, pos + n - 8, hi)
+                    pos += n
+                    if pos >= HISTORY_SIZE {
+                        pos -= HISTORY_SIZE
+                    }
+                    seg_len += n
+                    continue
+                }
+            }
+            pos = copy_match_in_history(mut hist, pos, distance, n)
+            seg_len += n
+            continue
+        }
+        if nbits < 17 {
+            let r = refill_bits_cold(body, nextpos, buf, nbits)
+            nextpos = r.0
+            buf = r.1
+            nbits = r.2
+        }
+        let ones = std.u64.leading_zeros(~buf)
+        if ones > 15 {
+            z.pos = pos
+            fail .Corrupt
+        }
+        let extra = ones + 1
+        let total_bits = extra + extra
+        if total_bits > left {
+            z.pos = pos
+            fail .Corrupt
+        }
+        if nbits < total_bits {
+            let r = refill_bits_cold(body, nextpos, buf, nbits)
+            nextpos = r.0
+            buf = r.1
+            nbits = r.2
+        }
+        buf <<= extra
+        let n = (4u64 << (ones - 1)) + (buf >> (64 - extra))
+        buf <<= extra
+        nbits -= total_bits
+        left -= total_bits
         if n > MAX_SEGMENT - seg_len {
             z.pos = pos
             fail .Corrupt
         }
-        pos = copy_match_in_history(mut z.history, pos, distance, n)
+        if n == 16 && distance >= 16 && distance <= pos && pos <= hist.len() - 16 {
+            let src = pos - distance
+            if src <= hist.len() - 16 {
+                let lo = std.bytes.load_u64_le(hist, src)
+                let hi = std.bytes.load_u64_le(hist, src + 8)
+                std.bytes.store_u64_le_slice(mut hist, pos, lo)
+                std.bytes.store_u64_le_slice(mut hist, pos + 8, hi)
+                pos += 16
+                if pos >= HISTORY_SIZE {
+                    pos -= HISTORY_SIZE
+                }
+                seg_len += 16
+                continue
+            }
+        }
+        pos = copy_match_in_history(mut hist, pos, distance, n)
         seg_len += n
-        unflushed_len += n
     }
 
-    z.pos = pos
+    let unflushed_len = seg_len - unflushed_base
     if unflushed_len > 0 {
-        let _ = append_history(mut out, z.history, unflushed_start, pos, unflushed_len, exact_alloc)
+        let seg_start = if pos >= unflushed_len { pos - unflushed_len } else { pos + HISTORY_SIZE - unflushed_len }
+        let _ = append_history(mut out, hist, seg_start, pos, unflushed_len, exact_alloc)
     }
+    z.pos = pos
     seg_len
 }
