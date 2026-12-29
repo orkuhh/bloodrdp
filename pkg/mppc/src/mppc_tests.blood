@@ -564,6 +564,406 @@ test "decompress_into performs zero steady-state heap allocations" {
     assert out.view_of().eq(VEC_RDP5_UNCOMPRESSED)
 }
 
+priv fn test_pattern_byte(i: u64) -> u8 {
+    ((i * 37 + (i >> 8) * 11 + 5) & 0xFF).to_u8()
+}
+
+priv fn test_fill_history(mut h: std.bytes.Bytes, big: bool) {
+    let size = if big { HISTORY_64K } else { HISTORY_8K }
+    let s = h.slice_mut(0, size)
+    let i: u64 = 0
+    while i < size {
+        s[i] = test_pattern_byte(i)
+        i += 1
+    }
+}
+
+priv fn test_put_offset_enc(mut w: BitWriter, big: bool, offset: u64) {
+    if big {
+        if offset < 64 {
+            bw_put(mut w, 0b11111, 5)
+            bw_put(mut w, offset.to_u32(), 6)
+        } else if offset < 320 {
+            bw_put(mut w, 0b11110, 5)
+            bw_put(mut w, (offset - 64).to_u32(), 8)
+        } else if offset < 2368 {
+            bw_put(mut w, 0b1110, 4)
+            bw_put(mut w, (offset - 320).to_u32(), 11)
+        } else {
+            bw_put(mut w, 0b110, 3)
+            bw_put(mut w, (offset - 2368).to_u32(), 16)
+        }
+    } else if offset < 64 {
+        bw_put(mut w, 0b1111, 4)
+        bw_put(mut w, offset.to_u32(), 6)
+    } else if offset < 320 {
+        bw_put(mut w, 0b1110, 4)
+        bw_put(mut w, (offset - 64).to_u32(), 8)
+    } else {
+        bw_put(mut w, 0b110, 3)
+        bw_put(mut w, (offset - 320).to_u32(), 13)
+    }
+}
+
+priv fn test_put_match_enc(mut w: BitWriter, big: bool, offset: u64, length: u64) {
+    test_put_offset_enc(mut w, big, offset)
+    if length == 3 {
+        bw_put(mut w, 0, 1)
+    } else {
+        let k: u64 = 0
+        while (1u64 << (k + 2)) <= length {
+            k += 1
+        }
+        for _ in 0..k {
+            bw_put(mut w, 1, 1)
+        }
+        bw_put(mut w, 0, 1)
+        bw_put(mut w, (length - (1u64 << (k + 1))).to_u32(), k + 1)
+    }
+}
+
+priv fn test_diff_outcome(
+    mut d: Decompressor,
+    mut r: RefDecompressor,
+    data: [u8],
+    flags: u8,
+) -> DiffOutcome {
+    let x: DiffOutcome = try {
+        DiffOutcome.Ok { bytes: d.decompress(data, flags)? }
+    } catch {
+        e => DiffOutcome.Err { kind: e }
+    }
+    let y: DiffOutcome = try {
+        DiffOutcome.Ok { bytes: ref_decompress(mut r, data, flags)? }
+    } catch {
+        e => DiffOutcome.Err { kind: e }
+    }
+    assert x == y
+    x
+}
+
+priv fn test_compare_match_case(
+    mut d: Decompressor,
+    mut r: RefDecompressor,
+    big: bool,
+    start_pos: u64,
+    offset: u64,
+    length: u64,
+) {
+    let w = bw_new()
+    test_put_match_enc(mut w, big, offset, length)
+    let enc = bw_flush(move w)
+    let flags: u8 = PACKET_COMPRESSED
+        | (if big { PACKET_COMPR_TYPE_64K } else { PACKET_COMPR_TYPE_8K })
+    d.pos = start_pos
+    r.pos = start_pos
+    let res = test_diff_outcome(mut d, mut r, enc.view_of(), flags)
+    assert res is .Ok(_)
+}
+
+priv fn build_mixed_packet(big: bool) -> Vec<u8> {
+    let w = bw_new()
+    for i in 0..150 {
+        bw_put(mut w, ((i * 7 + 1) & 0x7F).to_u32(), 8)
+    }
+    for i in 0..120 {
+        bw_put(mut w, 0b10, 2)
+        bw_put(mut w, ((i * 13 + 5) & 0x7F).to_u32(), 7)
+    }
+    test_put_match_enc(mut w, big, 5, 3)
+    test_put_match_enc(mut w, big, 32, 7)
+    test_put_match_enc(mut w, big, 4, 16)
+    for i in 0..200 {
+        bw_put(mut w, ((i * 3 + 2) & 0x7F).to_u32(), 8)
+    }
+    for i in 0..80 {
+        bw_put(mut w, 0b10, 2)
+        bw_put(mut w, ((i * 29 + 7) & 0x7F).to_u32(), 7)
+    }
+    test_put_match_enc(mut w, big, 100, 50)
+    for i in 0..37 {
+        bw_put(mut w, ((0x30 + i) & 0x7F).to_u32(), 8)
+    }
+    bw_flush(move w)
+}
+
+test "ring history ahead of wrapped position survives literals and short matches" {
+    // 7-byte ASCII literal at pos 0, then offset=65536 probes history[7..10].
+    {
+        let d = Decompressor.new()
+        d.set_type(true)
+        test_fill_history(mut d.history, true)
+        let r = ref_new()
+        ref_set_type(mut r, true)
+        test_fill_history(mut r.history, true)
+        let w = bw_new()
+        for _ in 0..7 {
+            bw_put(mut w, 0x41, 8)
+        }
+        test_put_match_enc(mut w, true, HISTORY_64K, 3)
+        let enc = bw_flush(move w)
+        let flags = PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K
+        let got = d.decompress(enc, flags)?
+        let refgot = ref_decompress(mut r, enc, flags)?
+        assert refgot.view_of().eq(got.view_of())
+        let expect = std.bytes.Bytes.with_capacity(10)
+        for _ in 0..7 {
+            expect.push_byte(0x41)
+        }
+        for i in 7..10 {
+            expect.push_byte(test_pattern_byte(i))
+        }
+        assert got.view_of().eq(expect.view_of())
+    }
+    // 7-byte ASCII literal at pos 0, then offset=65529 wraps in from index 14.
+    {
+        let d = Decompressor.new()
+        d.set_type(true)
+        test_fill_history(mut d.history, true)
+        let r = ref_new()
+        ref_set_type(mut r, true)
+        test_fill_history(mut r.history, true)
+        let w = bw_new()
+        for _ in 0..7 {
+            bw_put(mut w, 0x41, 8)
+        }
+        test_put_match_enc(mut w, true, HISTORY_64K - 7, 3)
+        let enc = bw_flush(move w)
+        let flags = PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K
+        let got = d.decompress(enc, flags)?
+        let refgot = ref_decompress(mut r, enc, flags)?
+        assert refgot.view_of().eq(got.view_of())
+        let expect = std.bytes.Bytes.with_capacity(10)
+        for _ in 0..7 {
+            expect.push_byte(0x41)
+        }
+        for i in 14..17 {
+            expect.push_byte(test_pattern_byte(i))
+        }
+        assert got.view_of().eq(expect.view_of())
+    }
+    // Offset-aligned short matches of every 3..16 byte width, then offset=65536 probes history.
+    for len in 3..=16 {
+        let d = Decompressor.new()
+        d.set_type(true)
+        test_fill_history(mut d.history, true)
+        d.pos = 16
+        let r = ref_new()
+        ref_set_type(mut r, true)
+        test_fill_history(mut r.history, true)
+        r.pos = 16
+        let w = bw_new()
+        test_put_match_enc(mut w, true, 16, len)
+        test_put_match_enc(mut w, true, HISTORY_64K, 3)
+        let enc = bw_flush(move w)
+        let flags = PACKET_COMPRESSED | PACKET_COMPR_TYPE_64K
+        let got = d.decompress(enc, flags)?
+        let refgot = ref_decompress(mut r, enc, flags)?
+        assert refgot.view_of().eq(got.view_of())
+        let expect = std.bytes.Bytes.with_capacity(len + 3)
+        for i in 0..len {
+            expect.push_byte(test_pattern_byte(i))
+        }
+        for i in 0..3 {
+            expect.push_byte(test_pattern_byte(16 + len + i))
+        }
+        assert got.view_of().eq(expect.view_of())
+    }
+}
+
+test "differential parity across all 64K and 8K offsets" {
+    // 64K: every offset 1..65535, varying short lengths 3..16.
+    {
+        let d = Decompressor.new()
+        d.set_type(true)
+        let r = ref_new()
+        ref_set_type(mut r, true)
+        test_fill_history(mut d.history, true)
+        test_fill_history(mut r.history, true)
+        for offset in 1..=65535 {
+            let length = 3 + (offset % 14)
+            let w = bw_new()
+            test_put_match_enc(mut w, true, offset, length)
+            let enc = bw_flush(move w)
+            let flags = PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K
+            let res = test_diff_outcome(mut d, mut r, enc.view_of(), flags)
+            assert res is .Ok(_)
+        }
+    }
+    // 8K: every meaningful small-mode offset 1..8511.
+    {
+        let d = Decompressor.new()
+        d.set_type(false)
+        let r = ref_new()
+        ref_set_type(mut r, false)
+        test_fill_history(mut d.history, false)
+        test_fill_history(mut r.history, false)
+        for offset in 1..=8511 {
+            let length = 3 + (offset % 14)
+            let w = bw_new()
+            test_put_match_enc(mut w, false, offset, length)
+            let enc = bw_flush(move w)
+            let flags = PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_8K
+            let res = test_diff_outcome(mut d, mut r, enc.view_of(), flags)
+            assert res is .Ok(_)
+        }
+    }
+}
+
+test "differential parity across wrap boundaries and lengths up to 50000" {
+    // 64K mode boundary lengths, wrapped overlaps, near-end destinations, and aliased offsets.
+    {
+        let d = Decompressor.new()
+        d.set_type(true)
+        let r = ref_new()
+        ref_set_type(mut r, true)
+        test_fill_history(mut d.history, true)
+        test_fill_history(mut r.history, true)
+        let big_lens: [u64; 22] = [
+            100, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1024, 2048, 4096, 8192, 12000,
+            16384, 20000, 32768, 49152, 49536, 50000, 65535,
+        ]
+        for i in 0..=61 {
+            let len = 3 + i
+            test_compare_match_case(mut d, mut r, true, 0, 1 + (len * 7919) % 65535, len)
+            test_compare_match_case(mut d, mut r, true, 0, 65535, len)
+            test_compare_match_case(mut d, mut r, true, HISTORY_64K - len, 65535, len)
+        }
+        for i in 0..22 {
+            let len = big_lens[i]
+            test_compare_match_case(mut d, mut r, true, 0, 1 + (len * 7919) % 65535, len)
+            test_compare_match_case(mut d, mut r, true, 0, 65535, len)
+            test_compare_match_case(mut d, mut r, true, HISTORY_64K - len, 65535, len)
+        }
+        let alias_lens: [u64; 8] = [3, 4, 7, 16, 100, 1000, 20000, 25536]
+        for i in 0..8 {
+            let len = alias_lens[i]
+            test_compare_match_case(mut d, mut r, true, 40000, HISTORY_64K + 16, len)
+            test_compare_match_case(mut d, mut r, true, 0, HISTORY_64K, len)
+        }
+    }
+    // 8K mode boundary lengths, wrapped overlaps, near-end destinations, and aliased offsets.
+    {
+        let d = Decompressor.new()
+        d.set_type(false)
+        let r = ref_new()
+        ref_set_type(mut r, false)
+        test_fill_history(mut d.history, false)
+        test_fill_history(mut r.history, false)
+        let big_lens: [u64; 10] = [100, 255, 256, 257, 511, 512, 1024, 2048, 4096, 8191]
+        for i in 0..=61 {
+            let len = 3 + i
+            test_compare_match_case(mut d, mut r, false, 0, 1 + (len * 31) % 8191, len)
+            test_compare_match_case(mut d, mut r, false, 0, 8191, len)
+            test_compare_match_case(mut d, mut r, false, HISTORY_8K - len, 8191, len)
+        }
+        for i in 0..10 {
+            let len = big_lens[i]
+            test_compare_match_case(mut d, mut r, false, 0, 1 + (len * 31) % 8191, len)
+            test_compare_match_case(mut d, mut r, false, 0, 8191, len)
+            test_compare_match_case(mut d, mut r, false, HISTORY_8K - len, 8191, len)
+        }
+        let alias_lens: [u64; 5] = [3, 4, 7, 16, 1024]
+        for i in 0..5 {
+            let len = alias_lens[i]
+            test_compare_match_case(mut d, mut r, false, 4000, HISTORY_8K + 16, len)
+            test_compare_match_case(mut d, mut r, false, 0, HISTORY_8K, len)
+        }
+    }
+}
+
+test "structured literal and mixed streams match scalar reference under truncation and corruption" {
+    for mode in 0..2 {
+        let big = mode == 0
+        let enc = build_mixed_packet(big)
+        let d = Decompressor.new()
+        d.set_type(big)
+        let r = ref_new()
+        ref_set_type(mut r, big)
+        test_fill_history(mut d.history, big)
+        test_fill_history(mut r.history, big)
+        let flags: u8 = PACKET_COMPRESSED
+            | PACKET_AT_FRONT
+            | (if big { PACKET_COMPR_TYPE_64K } else { PACKET_COMPR_TYPE_8K })
+        let full = test_diff_outcome(mut d, mut r, enc.view_of(), flags)
+        assert full is .Ok(_)
+        for cut in 0..enc.len() {
+            if cut < 24 || (cut % 11) == 0 || cut + 1 == enc.len() {
+                let _ = test_diff_outcome(mut d, mut r, enc.view_of()[0..cut], flags)
+            }
+        }
+        let buf = std.bytes.Bytes.with_capacity(enc.len())
+        buf.push_bytes(enc.view_of())
+        for idx in 0..enc.len() {
+            if (idx % 9) == 0 {
+                let cur = buf.byte(idx)
+                buf.set(idx, cur ^ 0x80)
+                let _ = test_diff_outcome(mut d, mut r, buf.view_of(), flags)
+                buf.set(idx, cur)
+            }
+        }
+    }
+}
+
+test "warm optimized literal, wrapped, and short-match paths allocate zero heap bytes" {
+    let flags = PACKET_COMPRESSED | PACKET_AT_FRONT | PACKET_COMPR_TYPE_64K
+    // Wrapped match across the ring boundary.
+    {
+        let d = Decompressor.new()
+        d.set_type(true)
+        test_fill_history(mut d.history, true)
+        let w = bw_new()
+        test_put_match_enc(mut w, true, 64, 1024)
+        let enc = bw_flush(move w)
+        let out = std.bytes.Bytes.with_capacity(1024)
+        assert d.decompress_into(enc.view_of(), flags, mut out)? == 1024
+        let n = run_zero_alloc_mppc(mut d, mut out, enc.view_of(), flags)?
+        assert n == 1024
+    }
+    // Aligned ASCII literal stream.
+    {
+        let d = Decompressor.new()
+        d.set_type(true)
+        let data = std.bytes.Bytes.with_capacity(1024)
+        for _ in 0..1024 {
+            data.push_byte(0x41)
+        }
+        let out = std.bytes.Bytes.with_capacity(1024)
+        assert d.decompress_into(data.view_of(), flags, mut out)? == 1024
+        let n = run_zero_alloc_mppc(mut d, mut out, data.view_of(), flags)?
+        assert n == 1024
+    }
+    // Escaped literal stream.
+    {
+        let d = Decompressor.new()
+        d.set_type(true)
+        let w = bw_new()
+        for _ in 0..1024 {
+            bw_put(mut w, 0b10, 2)
+            bw_put(mut w, 0x41, 7)
+        }
+        let enc = bw_flush(move w)
+        let out = std.bytes.Bytes.with_capacity(1024)
+        assert d.decompress_into(enc.view_of(), flags, mut out)? == 1024
+        let n = run_zero_alloc_mppc(mut d, mut out, enc.view_of(), flags)?
+        assert n == 1024
+    }
+    // Short match stream.
+    {
+        let d = Decompressor.new()
+        d.set_type(true)
+        let w = bw_new()
+        for _ in 0..256 {
+            test_put_match_enc(mut w, true, 5, 4)
+        }
+        let enc = bw_flush(move w)
+        let out = std.bytes.Bytes.with_capacity(1024)
+        assert d.decompress_into(enc.view_of(), flags, mut out)? == 1024
+        let n = run_zero_alloc_mppc(mut d, mut out, enc.view_of(), flags)?
+        assert n == 1024
+    }
+}
+
 @tag("fuzz", "vm")
 test "fuzz untrusted MPPC decompression never traps" (seed: u64, mut t: std.Tape) {
     let _ = seed
