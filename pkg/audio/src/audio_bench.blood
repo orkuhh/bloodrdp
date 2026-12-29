@@ -1,0 +1,235 @@
+namespace audio
+
+priv fn bench_pattern(n: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte((((i * 73) ^ (i >> 3)) & 0xFF).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bench_wave2_channel_payload(payload: [u8]) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(12 + payload.len())
+    body.push_u16_le(0x1234)
+    body.push_u16_le(0)
+    body.push_byte(7)
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_u32_le(0)
+    body.push_bytes(payload)
+    let out = std.bytes.Bytes.with_capacity(4 + body.len())
+    out.push_byte(MSG_WAVE2)
+    out.push_byte(0)
+    out.push_u16_le(body.len().to_u16())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bench_wrap_svc(payload: [u8], total_len: u32, flags: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8 + payload.len())
+    out.push_u32_le(total_len)
+    out.push_u32_le(flags)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bench_fragment_chunks(payload: [u8], chunk_size: u64) -> Vec<Vec<u8>> {
+    let chunks: Vec<Vec<u8>> = []
+    let total = payload.len()
+    let pos: u64 = 0
+    while pos < total {
+        let end = if pos + chunk_size < total { pos + chunk_size } else { total }
+        let flags = (if pos == 0 { CHANNEL_FLAG_FIRST } else { 0u32 })
+            | (if end == total { CHANNEL_FLAG_LAST } else { 0u32 })
+        let out = std.bytes.Bytes.with_capacity(8 + (end - pos))
+        out.push_u32_le(total.to_u32())
+        out.push_u32_le(flags)
+        out.push_bytes(payload[pos..end])
+        chunks.push(std.bytes.Bytes.into_vec(move out))
+        pos = end
+    }
+    chunks
+}
+
+priv fn bench_make_channel(vol_left: u16, vol_right: u16) -> Channel {
+    let c = Channel.new()
+    c.set_client_formats([Format {
+        format_tag: FORMAT_PCM,
+        channels: 2,
+        samples_per_sec: 44100,
+        avg_bytes_per_sec: 176400,
+        block_align: 4,
+        bits_per_sample: 16,
+        extra_data: [],
+    }])
+    if vol_left != 0xFFFF || vol_right != 0xFFFF {
+        let vol_body: [u8; 4] = [
+            (vol_left & 0xFF).to_u8(),
+            (vol_left >> 8).to_u8(),
+            (vol_right & 0xFF).to_u8(),
+            (vol_right >> 8).to_u8(),
+        ]
+        let vol_pdu = match (try build_channel_pdu(MSG_SET_VOLUME, vol_body)) {
+            .Ok(v) => v
+            .Err(_) => []
+        }
+        assert (try c.handle_channel_data(vol_pdu)).is_ok()
+    }
+    c
+}
+
+priv fn bench_handle_wave2_pdu(mut c: Channel, pdu: Vec<u8>) -> u64 {
+    let sum: u64 = 0
+    match (try c.handle_channel_data(pdu.view_of())) {
+        .Ok(step) => {
+            if step.event is .WaveData { data, .. } {
+                sum = sum.wrapping_add(data.len())
+                if data.len() > 0 {
+                    sum = sum.wrapping_add(data[0].to_u64())
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    sum
+}
+
+/// Benchmarks 64 KiB 16-bit stereo PCM volume scaling at non-unity gains (`0x8000` / `0xC000`).
+pub fn bench_pcm_volume_16bit_stereo_64k(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_pattern(65536)
+    let dst = std.bytes.Bytes.with_capacity(65536)
+    let vol = 0x8000u32 | (0xC000u32 << 16)
+    let sum: u64 = 0
+    b.set_bytes_per_iter(65536)
+    while b.step() {
+        let scaled = apply_pcm_volume_into(mut dst, src.view_of(), 16, 2, vol)
+        if scaled && dst.len() > 0 {
+            sum = sum.wrapping_add(dst.len() ^ dst.byte(0).to_u64())
+        }
+    }
+    sum
+}
+
+/// Benchmarks 64 KiB 16-bit mono PCM volume scaling at non-unity gain.
+pub fn bench_pcm_volume_16bit_mono_64k(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_pattern(65536)
+    let dst = std.bytes.Bytes.with_capacity(65536)
+    let vol = 0x8000u32 | (0xC000u32 << 16)
+    let sum: u64 = 0
+    b.set_bytes_per_iter(65536)
+    while b.step() {
+        let scaled = apply_pcm_volume_into(mut dst, src.view_of(), 16, 1, vol)
+        if scaled && dst.len() > 0 {
+            sum = sum.wrapping_add(dst.len() ^ dst.byte(0).to_u64())
+        }
+    }
+    sum
+}
+
+/// Benchmarks 64 KiB 8-bit stereo PCM volume scaling at non-unity gains (`0x8000` / `0xC000`).
+pub fn bench_pcm_volume_8bit_stereo_64k(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_pattern(65536)
+    let dst = std.bytes.Bytes.with_capacity(65536)
+    let vol = 0x8000u32 | (0xC000u32 << 16)
+    let sum: u64 = 0
+    b.set_bytes_per_iter(65536)
+    while b.step() {
+        let scaled = apply_pcm_volume_into(mut dst, src.view_of(), 8, 2, vol)
+        if scaled && dst.len() > 0 {
+            sum = sum.wrapping_add(dst.len() ^ dst.byte(0).to_u64())
+        }
+    }
+    sum
+}
+
+/// Benchmarks 64 KiB 8-bit mono PCM volume scaling at non-unity gain.
+pub fn bench_pcm_volume_8bit_mono_64k(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_pattern(65536)
+    let dst = std.bytes.Bytes.with_capacity(65536)
+    let vol = 0x8000u32 | (0xC000u32 << 16)
+    let sum: u64 = 0
+    b.set_bytes_per_iter(65536)
+    while b.step() {
+        let scaled = apply_pcm_volume_into(mut dst, src.view_of(), 8, 1, vol)
+        if scaled && dst.len() > 0 {
+            sum = sum.wrapping_add(dst.len() ^ dst.byte(0).to_u64())
+        }
+    }
+    sum
+}
+
+/// Benchmarks a complete 32 KiB `MSG_WAVE2` PDU through `Channel.handle_channel_data` at non-unity volume.
+pub fn bench_audio_wave2_32k_nonunity(mut b: std.perf.Bencher) -> u64 {
+    let payload = bench_pattern(32768)
+    let channel_payload = bench_wave2_channel_payload(payload.view_of())
+    let pdu = bench_wrap_svc(
+        channel_payload.view_of(),
+        channel_payload.len().to_u32(),
+        CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST,
+    )
+    let c = bench_make_channel(0x8000, 0xC000)
+    let sum: u64 = 0
+    b.set_bytes_per_iter(32768)
+    while b.step() {
+        sum = sum.wrapping_add(bench_handle_wave2_pdu(mut c, pdu))
+    }
+    sum
+}
+
+/// Benchmarks a complete 32 KiB `MSG_WAVE2` PDU through `Channel.handle_channel_data` at unity volume.
+pub fn bench_audio_wave2_32k_unity(mut b: std.perf.Bencher) -> u64 {
+    let payload = bench_pattern(32768)
+    let channel_payload = bench_wave2_channel_payload(payload.view_of())
+    let pdu = bench_wrap_svc(
+        channel_payload.view_of(),
+        channel_payload.len().to_u32(),
+        CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST,
+    )
+    let c = bench_make_channel(0xFFFF, 0xFFFF)
+    let sum: u64 = 0
+    b.set_bytes_per_iter(32768)
+    while b.step() {
+        sum = sum.wrapping_add(bench_handle_wave2_pdu(mut c, pdu))
+    }
+    sum
+}
+
+priv fn bench_fragmented_wave2(mut b: std.perf.Bencher, vol_left: u16, vol_right: u16, chunks: Vec<Vec<u8>>) -> u64 {
+    let c = bench_make_channel(vol_left, vol_right)
+    let sum: u64 = 0
+    b.set_bytes_per_iter(32768)
+    while b.step() {
+        for i in 0..chunks.len() {
+            sum = sum.wrapping_add(bench_handle_wave2_pdu(mut c, chunks[i]))
+        }
+    }
+    sum
+}
+
+/// Benchmarks a 32 KiB `MSG_WAVE2` reassembled from two ~16 KiB SVC fragments (unity volume).
+pub fn bench_audio_wave2_32k_fragmented(mut b: std.perf.Bencher) -> u64 {
+    let payload = bench_pattern(32768)
+    let channel_payload = bench_wave2_channel_payload(payload.view_of())
+    let chunk_size = (channel_payload.len() + 1) / 2
+    let chunks = bench_fragment_chunks(channel_payload.view_of(), chunk_size)
+    bench_fragmented_wave2(mut b, 0xFFFF, 0xFFFF, chunks)
+}
+
+/// Benchmarks a 32 KiB `MSG_WAVE2` reassembled from 20 ~1.6 KiB SVC fragments (unity volume).
+pub fn bench_audio_wave2_32k_fragmented_20(mut b: std.perf.Bencher) -> u64 {
+    let payload = bench_pattern(32768)
+    let channel_payload = bench_wave2_channel_payload(payload.view_of())
+    let chunk_size = (channel_payload.len() + 19) / 20
+    let chunks = bench_fragment_chunks(channel_payload.view_of(), chunk_size)
+    bench_fragmented_wave2(mut b, 0xFFFF, 0xFFFF, chunks)
+}
+
+/// Benchmarks a fragmented 32 KiB `MSG_WAVE2` (two ~16 KiB fragments) plus non-unity volume scaling.
+pub fn bench_audio_wave2_32k_fragmented_nonunity(mut b: std.perf.Bencher) -> u64 {
+    let payload = bench_pattern(32768)
+    let channel_payload = bench_wave2_channel_payload(payload.view_of())
+    let chunk_size = (channel_payload.len() + 1) / 2
+    let chunks = bench_fragment_chunks(channel_payload.view_of(), chunk_size)
+    bench_fragmented_wave2(mut b, 0x8000, 0xC000, chunks)
+}
