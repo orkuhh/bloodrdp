@@ -752,24 +752,24 @@ test "interactive frame publication coalesces tiles and flushes the last update 
     let fb = Framebuffer.new(4, 4)
     let publisher = FramePublisher {}
     let start = 100_000_000u64
-    assert flush_frame_if_due(mut publisher, screen, fb, start) == POLL_TIMEOUT_NS
+    assert flush_frame_if_due(mut publisher, screen, mut fb, start) == POLL_TIMEOUT_NS
     fb.rgba[0] = 1
     publisher.pending = true
-    assert flush_frame_if_due(mut publisher, screen, fb, start) == POLL_TIMEOUT_NS
+    assert flush_frame_if_due(mut publisher, screen, mut fb, start) == POLL_TIMEOUT_NS
     assert !publisher.pending
 
     for i in 2u64..87u64 {
         fb.rgba[0] = i.to_u8()
         fb.frames_decoded = i
         publisher.pending = true
-        let timeout = flush_frame_if_due(mut publisher, screen, fb, start + i)
+        let timeout = flush_frame_if_due(mut publisher, screen, mut fb, start + i)
         assert timeout == VIEWER_REFRESH_NS - i
     }
     Shared.with_mutex(screen) { s =>
         assert s.frame_rev == 1 && s.rgba[0] == 1
     }
-    assert flush_frame_if_due(mut publisher, screen, fb, start + VIEWER_REFRESH_NS) == POLL_TIMEOUT_NS
-    assert flush_frame_if_due(mut publisher, screen, fb, start + 2 * VIEWER_REFRESH_NS) == POLL_TIMEOUT_NS
+    assert flush_frame_if_due(mut publisher, screen, mut fb, start + VIEWER_REFRESH_NS) == POLL_TIMEOUT_NS
+    assert flush_frame_if_due(mut publisher, screen, mut fb, start + 2 * VIEWER_REFRESH_NS) == POLL_TIMEOUT_NS
     Shared.with_mutex(screen) { s =>
         assert s.frame_rev == 2 && s.rgba[0] == 86 && s.frames_decoded == 86
     }
@@ -797,7 +797,7 @@ test "SharedScreen double-buffer swap and UI scroll/ModSync coalescing work clea
 
     let upload_buf: Vec<u8> = []
     Shared.with_mutex(screen) { mut s =>
-        assert s.frame_rev == 1
+        assert s.frame_rev == 1 && s.rgba_rev == 0
         upload_buf = std.mem.replace(mut s.rgba, move upload_buf)
     }
     assert upload_buf.len() == 64 && upload_buf[0] == 0xAB

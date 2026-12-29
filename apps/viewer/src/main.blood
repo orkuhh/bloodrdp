@@ -871,6 +871,7 @@ priv fn run_gui(move cli: CliConfig) -> u8
 
     let ev_buf: [ui.engine.HostEvent; 64] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }; 64]
     let upload_buf: Vec<u8> = []
+    let upload_rev: u64 = 0
     let last_rev: u64 = 0
     let pending_resize_at: u64 = 0
     let pending_resize_w: u64 = 0
@@ -902,6 +903,7 @@ priv fn run_gui(move cli: CliConfig) -> u8
                 app.want_connect = false
                 if !app.connecting && !app.connected {
                     request_connection(mut app, req_ch, screen)
+                    upload_rev = 0
                     pending_resize_at = 0
                     need_redraw = true
                 }
@@ -929,6 +931,7 @@ priv fn run_gui(move cli: CliConfig) -> u8
                 let swapped = false
                 if s.connected && !s.finished && s.frame_rev != last_rev && s.rgba.len() > 0 {
                     upload_buf = std.mem.replace(mut s.rgba, move upload_buf)
+                    std.mem.swap(mut upload_rev, mut s.rgba_rev)
                     swapped = true
                 }
                 let rev_out = if swapped { s.frame_rev } else { last_rev }
@@ -970,6 +973,7 @@ priv fn run_gui(move cli: CliConfig) -> u8
                 app.want_disconnect = false
                 app.want_cad = false
                 reset_local_input(mut app)
+                upload_rev = 0
                 pending_resize_at = 0
                 if app.fb_image.is_external() {
                     if slot_opt is .Some(slot) {

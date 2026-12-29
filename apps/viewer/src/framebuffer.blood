@@ -13,18 +13,119 @@ priv const MAX_FP_FRAG_BYTES: u64 = 16 * 1024 * 1024
 priv const MAX_EGFX_SURFACES: u64 = 64
 priv const DARK_RGBA_PX: u32 = 0xFF181412u32
 
-/// Offscreen EGFX surface RGBA buffer with dirty bounding-box tracking.
+priv const MAX_DIRTY_RECTS: u64 = 32
+
+@derive(Copy)
+priv struct DirtyRect {
+    priv left: u64
+    priv top: u64
+    priv right: u64
+    priv bottom: u64
+}
+
+/// Bounded multi-rect damage list. Steady-state marking does no heap allocation.
+priv struct DamageTracker {
+    priv rects: [DirtyRect; 32] = [DirtyRect { left: 0, top: 0, right: 0, bottom: 0 }; 32]
+    priv len: u64 = 0
+    priv full: bool = false
+    priv area: u64 = 0
+}
+
+priv fn damage_clear(mut d: DamageTracker) {
+    d.len = 0
+    d.full = false
+    d.area = 0
+}
+
+priv fn damage_mark_full(mut d: DamageTracker, width: u64, height: u64) {
+    d.len = 0
+    d.full = true
+    d.area = width * height
+}
+
+@overflow(wrap)
+priv fn dirty_rect_area(r: DirtyRect) -> u64 {
+    (r.right - r.left) * (r.bottom - r.top)
+}
+
+// Adds a clipped rectangle, merging any overlapping or touching tracked rects.
+// Falls back to full damage when the list overflows or more than half the screen is dirty.
+priv fn damage_mark(
+    mut d: DamageTracker,
+    left: u64,
+    top: u64,
+    right: u64,
+    bottom: u64,
+    width: u64,
+    height: u64,
+) -> bool {
+    let cl = if left > width { width } else { left }
+    let ct = if top > height { height } else { top }
+    let cr = if right > width { width } else { right }
+    let cb = if bottom > height { height } else { bottom }
+    if cr <= cl || cb <= ct { return false }
+    if d.full { return true }
+    if cl == 0 && ct == 0 && cr == width && cb == height {
+        damage_mark_full(mut d, width, height)
+        return true
+    }
+    let nl = cl
+    let nt = ct
+    let nr = cr
+    let nb = cb
+    let i: u64 = 0
+    while i < d.len {
+        let r = d.rects[i]
+        if nl >= r.left && nt >= r.top && nr <= r.right && nb <= r.bottom {
+            return true
+        }
+        i += 1
+    }
+    let merging = true
+    while merging {
+        merging = false
+        let j: u64 = 0
+        while j < d.len {
+            let r = d.rects[j]
+            if nl <= r.right && r.left <= nr && nt <= r.bottom && r.top <= nb {
+                if r.left < nl { nl = r.left }
+                if r.top < nt { nt = r.top }
+                if r.right > nr { nr = r.right }
+                if r.bottom > nb { nb = r.bottom }
+                d.area -= dirty_rect_area(r)
+                d.len -= 1
+                if j != d.len {
+                    d.rects[j] = d.rects[d.len]
+                }
+                merging = true
+                break
+            }
+            j += 1
+        }
+    }
+    if d.len >= MAX_DIRTY_RECTS {
+        damage_mark_full(mut d, width, height)
+        return true
+    }
+    let merged = DirtyRect { left: nl, top: nt, right: nr, bottom: nb }
+    d.rects[d.len] = merged
+    d.len += 1
+    d.area += dirty_rect_area(merged)
+    if d.area * 2 > width * height {
+        damage_mark_full(mut d, width, height)
+    }
+    true
+}
+
+/// Offscreen EGFX surface RGBA buffer with bounded multi-rect damage tracking.
 priv struct SurfaceBuf {
-    priv id: u16
-    priv width: u64
-    priv height: u64
-    priv rgba: Vec<u8>
+    priv id: u16 = 0
+    priv width: u64 = 0
+    priv height: u64 = 0
+    priv rgba: Vec<u8> = []
     priv has_pixels: bool = false
-    priv dirty: bool
-    priv dirty_left: u64
-    priv dirty_top: u64
-    priv dirty_right: u64
-    priv dirty_bottom: u64
+    priv dirty: bool = false
+    priv damage: DamageTracker = DamageTracker {}
 }
 
 /// Live top-down RGBA8888 desktop framebuffer with stateful RDP codec decoders.
@@ -37,6 +138,7 @@ pub struct Framebuffer {
     // Surface creation, desktop resets and empty frame acknowledgements can all
     // precede the first actual pixels. Do not treat them as a usable screenshot.
     priv has_pixels: bool = false
+    priv damage: DamageTracker = DamageTracker {}
     priv palette: codec.Palette
     priv bitmap_scratch: codec.BitmapScratch
     priv bitmap_spans: Vec<fastpath.BitmapRectSpan> = []
@@ -115,6 +217,7 @@ pub fn Framebuffer.new(width: u64, height: u64) -> Framebuffer {
         rgba: make_dark_rgba(w, h),
         frames_decoded: 0,
         last_codec: "idle",
+        damage: DamageTracker { full: true, area: w * h },
         palette: codec.Palette.default_system(),
         bitmap_scratch: codec.BitmapScratch.new(),
         planar_scratch: codec.PlanarScratch.new(),
@@ -147,11 +250,24 @@ pub fn Framebuffer.resize(mut fb: Framebuffer, width: u64, height: u64) {
     let need = width * height * 4
     std.Vec.resize_u8(mut fb.rgba, need, 0)
     fill_u32_rgba(mut fb.rgba.slice_mut(0, need), DARK_RGBA_PX)
+    damage_mark_full(mut fb.damage, width, height)
     clear_graphics_surfaces(mut fb)
     fb.last_codec = "idle"
     fb.has_pixels = false
     fb.fp_frag_buf.clear()
     fb.fp_frag_active = false
+}
+
+priv fn mark_fb_full(mut fb: Framebuffer) {
+    let w = fb.width
+    let h = fb.height
+    damage_mark_full(mut fb.damage, w, h)
+}
+
+priv fn mark_fb_dirty(mut fb: Framebuffer, left: u64, top: u64, right: u64, bottom: u64) -> bool {
+    let w = fb.width
+    let h = fb.height
+    damage_mark(mut fb.damage, left, top, right, bottom, w, h)
 }
 
 priv fn clear_dark_state(mut fb: Framebuffer) {
@@ -188,6 +304,7 @@ priv fn reset_dark_framebuffer(mut fb: Framebuffer, width: u64, height: u64) -> 
     }
     let n = fb.rgba.len()
     fill_u32_rgba(mut fb.rgba.slice_mut(0, n), DARK_RGBA_PX)
+    mark_fb_full(mut fb)
     clear_dark_state(mut fb)
     true
 }
@@ -212,10 +329,12 @@ priv fn blit_surface_tmp(
     let cw = if dest_right > dest_left { dest_right - dest_left } else { width }
     let ch = if dest_bottom > dest_top { dest_bottom - dest_top } else { height }
     let dst_len = fb.rgba.len()
+    let fw = fb.width
+    let fh = fb.height
     blit_rgba(
         mut fb.rgba.slice_mut(0, dst_len),
-        fb.width,
-        fb.height,
+        fw,
+        fh,
         dest_left,
         dest_top,
         fb.tile_tmp.view_of()[0..need],
@@ -225,6 +344,11 @@ priv fn blit_surface_tmp(
         cw,
         ch,
     )
+    if dest_left < fw && dest_top < fh {
+        let copy_w = std.num.min(std.num.min(width, cw), fw - dest_left)
+        let copy_h = std.num.min(std.num.min(height, ch), fh - dest_top)
+        mark_fb_dirty(mut fb, dest_left, dest_top, dest_left + copy_w, dest_top + copy_h)
+    }
     fb.last_codec = codec_name.clone()
 }
 
@@ -391,12 +515,16 @@ priv fn apply_bitmap_update(mut fb: Framebuffer, payload: [u8]) -> bool {
         let clip_w = (sp.dest_right - sp.dest_left).to_u64() + 1
         let clip_h = (sp.dest_bottom - sp.dest_top).to_u64() + 1
         let dst_len = fb.rgba.len()
+        let fb_w = fb.width
+        let fb_h = fb.height
+        let dx = sp.dest_left.to_u64()
+        let dy = sp.dest_top.to_u64()
         blit_rgba(
             mut fb.rgba.slice_mut(0, dst_len),
-            fb.width,
-            fb.height,
-            sp.dest_left.to_u64(),
-            sp.dest_top.to_u64(),
+            fb_w,
+            fb_h,
+            dx,
+            dy,
             fb.tile_tmp.view_of()[0..need],
             w * 4,
             w,
@@ -404,6 +532,11 @@ priv fn apply_bitmap_update(mut fb: Framebuffer, payload: [u8]) -> bool {
             clip_w,
             clip_h,
         )
+        if dx < fb_w && dy < fb_h {
+            let copy_w = std.num.min(std.num.min(w, clip_w), fb_w - dx)
+            let copy_h = std.num.min(std.num.min(h, clip_h), fb_h - dy)
+            mark_fb_dirty(mut fb, dx, dy, dx + copy_w, dy + copy_h)
+        }
         changed = true
     }
     if changed {
@@ -470,6 +603,26 @@ priv fn blit_rfx_frame(
         changed = true
     }
     changed
+}
+
+priv fn mark_rfx_frame_dirty(mut fb: Framebuffer, origin_x: u64, origin_y: u64, clip_right: u64, clip_bottom: u64) {
+    let fw = fb.width
+    let fh = fb.height
+    let max_x = if clip_right > 0 && clip_right < fw { clip_right } else { fw }
+    let max_y = if clip_bottom > 0 && clip_bottom < fh { clip_bottom } else { fh }
+    let n = fb.rfx_frame.tiles.len()
+    let i: u64 = 0
+    while i < n {
+        let tx = origin_x + fb.rfx_frame.tiles[i].x.to_u64() * codec_rfx.TILE_SIZE
+        let ty = origin_y + fb.rfx_frame.tiles[i].y.to_u64() * codec_rfx.TILE_SIZE
+        i += 1
+        if tx >= max_x || ty >= max_y { continue }
+        let cw = max_x - tx
+        let ch = max_y - ty
+        let tw = if cw < codec_rfx.TILE_SIZE { cw } else { codec_rfx.TILE_SIZE }
+        let th = if ch < codec_rfx.TILE_SIZE { ch } else { codec_rfx.TILE_SIZE }
+        mark_fb_dirty(mut fb, tx, ty, tx + tw, ty + th)
+    }
 }
 
 priv fn apply_surface_commands(mut fb: Framebuffer, payload: [u8]) -> bool needs { std.Log } {
@@ -558,6 +711,7 @@ priv fn apply_surface_commands(mut fb: Framebuffer, payload: [u8]) -> bool needs
                         dest_bottom,
                         fb.rfx_frame,
                     ) {
+                        mark_rfx_frame_dirty(mut fb, dest_left, dest_top, dest_right, dest_bottom)
                         fb.last_codec = "RemoteFX"
                         changed = true
                     } else {
@@ -717,7 +871,7 @@ priv fn create_graphics_surface(mut fb: Framebuffer, cs: rdpegfx.CreateSurfacePd
     } else {
         fb.surfaces.push(SurfaceBuf {
             id: cs.surface_id, width: w, height: h, rgba: [], dirty: false,
-            dirty_left: 0, dirty_top: 0, dirty_right: 0, dirty_bottom: 0,
+            damage: DamageTracker {},
         })
     }
     fb.surfaces[idx].width = w
@@ -726,33 +880,16 @@ priv fn create_graphics_surface(mut fb: Framebuffer, cs: rdpegfx.CreateSurfacePd
     fill_u32_rgba(mut fb.surfaces[idx].rgba.slice_mut(0, bytes), DARK_RGBA_PX)
     fb.surfaces[idx].has_pixels = false
     fb.surfaces[idx].dirty = true
-    fb.surfaces[idx].dirty_left = 0
-    fb.surfaces[idx].dirty_top = 0
-    fb.surfaces[idx].dirty_right = w
-    fb.surfaces[idx].dirty_bottom = h
+    damage_mark_full(mut fb.surfaces[idx].damage, w, h)
     true
 }
 
 priv fn mark_surface_dirty(mut s: SurfaceBuf, left: u64, top: u64, right: u64, bottom: u64) {
-    let cl = if left > s.width { s.width } else { left }
-    let ct = if top > s.height { s.height } else { top }
-    let cr = if right > s.width { s.width } else { right }
-    let cb = if bottom > s.height { s.height } else { bottom }
-    if cr <= cl || cb <= ct {
-        return
-    }
-    s.has_pixels = true
-    if !s.dirty {
+    let sw = s.width
+    let sh = s.height
+    if damage_mark(mut s.damage, left, top, right, bottom, sw, sh) {
+        s.has_pixels = true
         s.dirty = true
-        s.dirty_left = cl
-        s.dirty_top = ct
-        s.dirty_right = cr
-        s.dirty_bottom = cb
-    } else {
-        if cl < s.dirty_left { s.dirty_left = cl }
-        if ct < s.dirty_top { s.dirty_top = ct }
-        if cr > s.dirty_right { s.dirty_right = cr }
-        if cb > s.dirty_bottom { s.dirty_bottom = cb }
     }
 }
 
@@ -767,46 +904,63 @@ priv fn present_mapped_surface(mut fb: Framebuffer) -> bool {
     let sh = fb.surfaces[idx].height
     let src_len = fb.surfaces[idx].rgba.len()
     let dst_len = fb.rgba.len()
-    if src_len < sw * sh * 4 || dst_len < fb.width * fb.height * 4 {
+    let fw = fb.width
+    let fh = fb.height
+    if src_len < sw * sh * 4 || dst_len < fw * fh * 4 {
         return false
     }
-    let dl: u64 = if fb.output_full_dirty { 0 } else if fb.surfaces[idx].dirty { fb.surfaces[idx].dirty_left } else { return false }
-    let dt: u64 = if fb.output_full_dirty { 0 } else { fb.surfaces[idx].dirty_top }
-    let dr: u64 = if fb.output_full_dirty { sw } else { fb.surfaces[idx].dirty_right }
-    let db: u64 = if fb.output_full_dirty { sh } else { fb.surfaces[idx].dirty_bottom }
+    let sfull = fb.surfaces[idx].damage.full
+    let full_present = fb.output_full_dirty || sfull
+    let slen = fb.surfaces[idx].damage.len
     fb.output_full_dirty = false
+    if !full_present && slen == 0 {
+        fb.surfaces[idx].dirty = false
+        return false
+    }
+    let count = if full_present { 1u64 } else { slen }
+    let out_x = fb.output_x
+    let out_y = fb.output_y
+    let source_has_pixels = fb.surfaces[idx].has_pixels
+    let did_clear = false
+    let blitted = false
+    let i: u64 = 0
+    while i < count {
+        let dl: u64 = if full_present { 0 } else { fb.surfaces[idx].damage.rects[i].left }
+        let dt: u64 = if full_present { 0 } else { fb.surfaces[idx].damage.rects[i].top }
+        let dr: u64 = if full_present { sw } else { fb.surfaces[idx].damage.rects[i].right }
+        let db: u64 = if full_present { sh } else { fb.surfaces[idx].damage.rects[i].bottom }
+        i += 1
+        if dr <= dl || db <= dt || dl >= sw || dt >= sh { continue }
+        let cr = if dr > sw { sw } else { dr }
+        let cb = if db > sh { sh } else { db }
+        let cw = cr - dl
+        let ch = cb - dt
+        let dx = out_x + dl
+        let dy = out_y + dt
+        if dx >= fw || dy >= fh { continue }
+        if fb.clear_on_present && !did_clear {
+            fill_u32_rgba(mut fb.rgba.slice_mut(0, dst_len), DARK_RGBA_PX)
+            mark_fb_full(mut fb)
+            fb.clear_on_present = false
+            did_clear = true
+        }
+        let copy_w = std.num.min(cw, fw - dx)
+        let copy_h = std.num.min(ch, fh - dy)
+        let src_offset = (dt * sw + dl) * 4
+        let src = fb.surfaces[idx].rgba.view_of()
+        copy_opaque_rows(
+            mut fb.rgba, fw, dx, dy, src[src_offset..src_len], sw,
+            copy_w, copy_h,
+        )
+        mark_fb_dirty(mut fb, dx, dy, dx + copy_w, dy + copy_h)
+        blitted = true
+    }
+    damage_clear(mut fb.surfaces[idx].damage)
     fb.surfaces[idx].dirty = false
-    fb.surfaces[idx].dirty_left = sw
-    fb.surfaces[idx].dirty_top = sh
-    fb.surfaces[idx].dirty_right = 0
-    fb.surfaces[idx].dirty_bottom = 0
-
-    if dr <= dl || db <= dt || dl >= sw || dt >= sh {
-        return false
+    if blitted {
+        fb.has_pixels = source_has_pixels
     }
-    let cr = if dr > sw { sw } else { dr }
-    let cb = if db > sh { sh } else { db }
-    let cw = cr - dl
-    let ch = cb - dt
-    let dx = fb.output_x + dl
-    let dy = fb.output_y + dt
-    if dx >= fb.width || dy >= fb.height {
-        return false
-    }
-
-    // All offscreen codecs have already produced opaque RGBA.
-    if fb.clear_on_present {
-        fill_u32_rgba(mut fb.rgba.slice_mut(0, dst_len), DARK_RGBA_PX)
-        fb.clear_on_present = false
-    }
-    let src = fb.surfaces[idx].rgba.view_of()
-    let offset = (dt * sw + dl) * 4
-    copy_opaque_rows(
-        mut fb.rgba, fb.width, dx, dy, src[offset..src_len], sw,
-        std.num.min(cw, fb.width - dx), std.num.min(ch, fb.height - dy),
-    )
-    fb.has_pixels = fb.surfaces[idx].has_pixels
-    true
+    blitted
 }
 
 priv fn apply_egfx_w2s1(mut fb: Framebuffer, payload: [u8]) -> bool needs { std.Log } {
