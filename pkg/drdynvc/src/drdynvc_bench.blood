@@ -1,0 +1,164 @@
+namespace drdynvc
+
+priv fn make_data_first_remaining(total_len: u32, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4 + payload.len())
+    out.push_u32_le(total_len)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_pattern(len: u64) -> Vec<u8> {
+    let v = std.Vec.zeroed_u8(len)
+    for i in 0..len {
+        v[i] = ((i * 31 + 7) & 0xFF).to_u8()
+    }
+    v
+}
+
+priv fn absorb_msg(acc: u64, msg: Vec<u8>) -> u64 {
+    let n = msg.len()
+    let last: u64 = if n > 0 { msg[n - 1].to_u64() } else { 0 }
+    acc.wrapping_add(n ^ last)
+}
+
+/// Benchmarks 1 MB (1000 x 1 KiB) heavily fragmented reassembly on one channel.
+pub fn bench_reasm_1mb_1000x1k(mut b: std.perf.Bencher) -> u64 {
+    let frag_len: u64 = 1024
+    let frag_count: u64 = 1000
+    let total = frag_len * frag_count
+    let src = make_pattern(total)
+    let first = make_data_first_remaining(total.to_u32(), src[0..frag_len])
+    let acc: u64 = 0
+    b.set_bytes_per_iter(total)
+    while b.step() {
+        let r = Reassembler.new(MAX_DYNAMIC_MESSAGE)
+        match (try r.push_first(1, 2, first)) {
+            .Ok(.None) => {}
+            _ => { assert false }
+        }
+        for i in 1..frag_count {
+            let off = i * frag_len
+            match (try r.push_data(1, src[off..off + frag_len])) {
+                .Ok(.Some(msg)) => { acc = absorb_msg(acc, msg) }
+                .Ok(.None) => {}
+                .Err(_) => { assert false }
+            }
+        }
+    }
+    acc
+}
+
+/// Benchmarks a 1 MiB message split into 64 x 16 KiB fragments on one channel.
+pub fn bench_reasm_1mb_64x16k(mut b: std.perf.Bencher) -> u64 {
+    let frag_len: u64 = 16 * 1024
+    let frag_count: u64 = 64
+    let total = frag_len * frag_count
+    let src = make_pattern(total)
+    let first = make_data_first_remaining(total.to_u32(), src[0..frag_len])
+    let acc: u64 = 0
+    b.set_bytes_per_iter(total)
+    while b.step() {
+        let r = Reassembler.new(MAX_DYNAMIC_MESSAGE)
+        match (try r.push_first(1, 2, first)) {
+            .Ok(.None) => {}
+            _ => { assert false }
+        }
+        for i in 1..frag_count {
+            let off = i * frag_len
+            match (try r.push_data(1, src[off..off + frag_len])) {
+                .Ok(.Some(msg)) => { acc = absorb_msg(acc, msg) }
+                .Ok(.None) => {}
+                .Err(_) => { assert false }
+            }
+        }
+    }
+    acc
+}
+
+/// Benchmarks a 256 KiB message split into 16 x 16 KiB fragments on one channel.
+pub fn bench_reasm_256k_16x16k(mut b: std.perf.Bencher) -> u64 {
+    let frag_len: u64 = 16 * 1024
+    let frag_count: u64 = 16
+    let total = frag_len * frag_count
+    let src = make_pattern(total)
+    let first = make_data_first_remaining(total.to_u32(), src[0..frag_len])
+    let acc: u64 = 0
+    b.set_bytes_per_iter(total)
+    while b.step() {
+        let r = Reassembler.new(MAX_DYNAMIC_MESSAGE)
+        match (try r.push_first(1, 2, first)) {
+            .Ok(.None) => {}
+            _ => { assert false }
+        }
+        for i in 1..frag_count {
+            let off = i * frag_len
+            match (try r.push_data(1, src[off..off + frag_len])) {
+                .Ok(.Some(msg)) => { acc = absorb_msg(acc, msg) }
+                .Ok(.None) => {}
+                .Err(_) => { assert false }
+            }
+        }
+    }
+    acc
+}
+
+/// Benchmarks 4 channels interleaved, each reassembling 64 x 4 KiB fragments (256 KiB each).
+pub fn bench_reasm_interleaved_4ch(mut b: std.perf.Bencher) -> u64 {
+    let frag_len: u64 = 4 * 1024
+    let frag_count: u64 = 64
+    let ch_count: u64 = 4
+    let msg_len = frag_len * frag_count
+    let src = make_pattern(msg_len)
+    let first = make_data_first_remaining(msg_len.to_u32(), src[0..frag_len])
+    let acc: u64 = 0
+    b.set_bytes_per_iter(msg_len * ch_count)
+    while b.step() {
+        let r = Reassembler.new(MAX_DYNAMIC_MESSAGE)
+        for ch in 0..ch_count {
+            let ch_id = (ch + 1).to_u32()
+            match (try r.push_first(ch_id, 2, first)) {
+                .Ok(.None) => {}
+                _ => { assert false }
+            }
+        }
+        for i in 1..frag_count {
+            let off = i * frag_len
+            for ch in 0..ch_count {
+                let ch_id = (ch + 1).to_u32()
+                match (try r.push_data(ch_id, src[off..off + frag_len])) {
+                    .Ok(.Some(msg)) => { acc = absorb_msg(acc, msg) }
+                    .Ok(.None) => {}
+                    .Err(_) => { assert false }
+                }
+            }
+        }
+    }
+    acc
+}
+
+/// Benchmarks a 16 MiB large transfer split into 16 x 1 MiB fragments on one channel.
+pub fn bench_reasm_16mb_16x1mb(mut b: std.perf.Bencher) -> u64 {
+    let frag_len: u64 = 1024 * 1024
+    let frag_count: u64 = 16
+    let total = frag_len * frag_count
+    let src = make_pattern(total)
+    let first = make_data_first_remaining(total.to_u32(), src[0..frag_len])
+    let acc: u64 = 0
+    b.set_bytes_per_iter(total)
+    while b.step() {
+        let r = Reassembler.new(MAX_DYNAMIC_MESSAGE)
+        match (try r.push_first(1, 2, first)) {
+            .Ok(.None) => {}
+            _ => { assert false }
+        }
+        for i in 1..frag_count {
+            let off = i * frag_len
+            match (try r.push_data(1, src[off..off + frag_len])) {
+                .Ok(.Some(msg)) => { acc = absorb_msg(acc, msg) }
+                .Ok(.None) => {}
+                .Err(_) => { assert false }
+            }
+        }
+    }
+    acc
+}
