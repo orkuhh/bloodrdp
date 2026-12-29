@@ -709,6 +709,594 @@ test "steady-state decompress_into performs zero heap allocations" {
     assert pixel_eq(dst.view_of(), stride, 3, 3, 4, 4, 4, 0xFF)
 }
 
+priv fn test_miss_pixel(seed: u64, row: u64) -> u32 {
+    let b = ((seed * 13 + row * 7 + 11) & 0xFF).to_u8()
+    let g = ((seed * 5 + row * 17 + 23) & 0xFF).to_u8()
+    let r = ((seed * 29 + row * 3 + 37) & 0xFF).to_u8()
+    pack_bgr_opaque(b, g, r)
+}
+
+priv fn push_test_miss_pixels(mut b: std.bytes.Bytes, seed: u64, count: u64) {
+    for row in 0..count {
+        let bv = ((seed * 13 + row * 7 + 11) & 0xFF).to_u8()
+        let gv = ((seed * 5 + row * 17 + 23) & 0xFF).to_u8()
+        let rv = ((seed * 29 + row * 3 + 37) & 0xFF).to_u8()
+        b.push_byte(bv)
+        b.push_byte(gv)
+        b.push_byte(rv)
+    }
+}
+
+priv fn fill_sentinel(mut v: [u8], val: u8) {
+    for i in 0..v.len() {
+        v[i] = val
+    }
+}
+
+priv fn make_warm_vbar_band(w: u64, band_h: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(11 + w * (2 + band_h * 3))
+    out.push_u16_le(0)
+    out.push_u16_le((w - 1).to_u16())
+    out.push_u16_le(0)
+    out.push_u16_le((band_h - 1).to_u16())
+    out.push_bytes([0x10u8, 0x20, 0x30])
+    let hdr = band_h.to_u16() << 8
+    for c in 0..w {
+        out.push_u16_le(hdr)
+        push_test_miss_pixels(mut out, c, band_h)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_vbar_hit_band(x_start: u64, y_start: u64, w: u64, h: u64, first_slot: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(11 + w * 2)
+    out.push_u16_le(x_start.to_u16())
+    out.push_u16_le((x_start + w - 1).to_u16())
+    out.push_u16_le(y_start.to_u16())
+    out.push_u16_le((y_start + h - 1).to_u16())
+    out.push_bytes([0x10u8, 0x20, 0x30])
+    for c in 0..w {
+        out.push_u16_le(0x8000u16 | (first_slot + c).to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_test_miss_band(
+    x_start: u64,
+    y_start: u64,
+    w: u64,
+    band_h: u64,
+    short_count: u64,
+    y_on: u64,
+    bg_b: u8,
+    bg_g: u8,
+    bg_r: u8,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(11 + w * (2 + short_count * 3))
+    out.push_u16_le(x_start.to_u16())
+    out.push_u16_le((x_start + w - 1).to_u16())
+    out.push_u16_le(y_start.to_u16())
+    out.push_u16_le((y_start + band_h - 1).to_u16())
+    out.push_bytes([bg_b, bg_g, bg_r])
+    let y_off = y_on + short_count
+    let hdr = y_on.to_u16() | (y_off.to_u16() << 8)
+    for c in 0..w {
+        out.push_u16_le(hdr)
+        push_test_miss_pixels(mut out, c, short_count)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn check_rect_seed(
+    img: [u8],
+    stride: u64,
+    surf_w: u64,
+    surf_h: u64,
+    x0: u64,
+    y0: u64,
+    rw: u64,
+    rh: u64,
+    first_seed: u64,
+    sentinel: u8,
+) {
+    for y in 0..surf_h {
+        let row = y * stride
+        for x in 0..surf_w {
+            let o = row + x * 4
+            if x >= x0 && x < x0 + rw && y >= y0 && y < y0 + rh {
+                let px = test_miss_pixel(first_seed + (x - x0), y - y0)
+                assert img[o] == (px & 0xFF).to_u8()
+                assert img[o + 1] == ((px >> 8) & 0xFF).to_u8()
+                assert img[o + 2] == ((px >> 16) & 0xFF).to_u8()
+                assert img[o + 3] == 0xFF
+            } else {
+                assert img[o] == sentinel && img[o + 1] == sentinel && img[o + 2] == sentinel && img[o + 3] == sentinel
+            }
+        }
+        for p in (row + surf_w * 4)..(row + stride) {
+            assert img[p] == sentinel
+        }
+    }
+}
+
+test "V-bar SIMD transpose matches scalar reference across band heights, widths, offsets, and strides" {
+    let heights: [u64; 15] = [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 51, 52]
+    for hi in 0..15 {
+        let H = heights[hi]
+        for b in 1..=8u64 {
+            let xoff = (H + b) % 7
+            let yoff = H % 5
+            let surf_w: u64 = 16
+            let surf_h = yoff + H
+            for smode in 0..2 {
+                let stride: u64 = if smode == 0 { (surf_w + 4) * 4 } else { 3840 * 4 }
+                let d = Decoder.new()
+                let dst = std.Vec.zeroed_u8(surf_h * stride)
+                fill_sentinel(mut dst.slice_mut(0, dst.len()), 0xA5)
+                let warm = make_composition(0, 0, [], make_warm_vbar_band(b, H), [])
+                d.decompress_into(mut dst.slice_mut(0, dst.len()), stride, warm, surf_w, surf_h)?
+                fill_sentinel(mut dst.slice_mut(0, dst.len()), 0xA5)
+                let hit = make_composition(0, 1, [], make_vbar_hit_band(xoff, yoff, b, H, 0), [])
+                d.decompress_into(mut dst.slice_mut(0, dst.len()), stride, hit, surf_w, surf_h)?
+                check_rect_seed(dst.view_of(), stride, surf_w, surf_h, xoff, yoff, b, H, 0, 0xA5)
+            }
+        }
+    }
+}
+
+test "V-bar row-major chunked hit flush matches scalar reference for wide bands" {
+    let widths: [u64; 6] = [64, 65, 100, 127, 129, 130]
+    let heights: [u64; 3] = [8, 9, 52]
+    for wi in 0..6 {
+        let W = widths[wi]
+        for hi in 0..3 {
+            let H = heights[hi]
+            let xoff = (W + H) % 5
+            let yoff = 2
+            let surf_w = W + xoff
+            let surf_h = yoff + H
+            let stride: u64 = if hi == 2 { 3840 * 4 } else { (surf_w + 3) * 4 }
+            let d = Decoder.new()
+            let dst = std.Vec.zeroed_u8(surf_h * stride)
+            fill_sentinel(mut dst.slice_mut(0, dst.len()), 0x5A)
+            let warm = make_composition(0, 0, [], make_warm_vbar_band(W, H), [])
+            d.decompress_into(mut dst.slice_mut(0, dst.len()), stride, warm, surf_w, surf_h)?
+            fill_sentinel(mut dst.slice_mut(0, dst.len()), 0x5A)
+            let hit = make_composition(0, 1, [], make_vbar_hit_band(xoff, yoff, W, H, 0), [])
+            d.decompress_into(mut dst.slice_mut(0, dst.len()), stride, hit, surf_w, surf_h)?
+            check_rect_seed(dst.view_of(), stride, surf_w, surf_h, xoff, yoff, W, H, 0, 0x5A)
+        }
+    }
+}
+
+test "mixed V-bar hits, short misses, and short hits decode identically to scalar simulation" {
+    let H: u64 = 9
+    let W: u64 = 80
+    let x0: u64 = 1
+    let y0: u64 = 2
+    let surf_w: u64 = W + 2
+    let surf_h: u64 = H + y0
+    let stride: u64 = (surf_w + 5) * 4
+    let bg_b: u8 = 0x10
+    let bg_g: u8 = 0x20
+    let bg_r: u8 = 0x30
+    let bg_px = pack_bgr_opaque(bg_b, bg_g, bg_r)
+    let out = std.bytes.Bytes.with_capacity(11 + W * 64)
+    out.push_u16_le(x0.to_u16())
+    out.push_u16_le((x0 + W - 1).to_u16())
+    out.push_u16_le(y0.to_u16())
+    out.push_u16_le((y0 + H - 1).to_u16())
+    out.push_bytes([bg_b, bg_g, bg_r])
+
+    let slot_px = std.Vec.zeroed_u8(16 * H * 4)
+    let short_px = std.Vec.zeroed_u8(16 * H * 4)
+    let short_len = std.Vec.zeroed_u8(16)
+    let exp = std.Vec.zeroed_u8(W * H * 4)
+    let exp_view = exp.slice_mut(0, exp.len())
+    let cursor: u64 = 0
+    let scursor: u64 = 0
+
+    for col in 0..W {
+        if col < 10 || col == 60 {
+            let seed = col
+            let sc: u64 = if col == 60 { 5 } else { 6 + (col % 4) }
+            let y_on: u64 = if col == 60 { 2 } else { col % 3 }
+            let y_off = y_on + sc
+            out.push_u16_le(y_on.to_u16() | (y_off.to_u16() << 8))
+            push_test_miss_pixels(mut out, seed, sc)
+            let sidx = scursor
+            scursor += 1
+            short_len[sidx] = sc.to_u8()
+            for row in 0..sc {
+                write_u32_le_slice(mut short_px, (sidx * H + row) * 4, test_miss_pixel(seed, row))
+            }
+            let slot = cursor
+            cursor += 1
+            let top_n = min_u64(y_on, H)
+            let copy_count = if y_on < H { min_u64(sc, H - y_on) } else { 0 }
+            for row in 0..H {
+                let px = if row < top_n { bg_px } else if row < top_n + copy_count { test_miss_pixel(seed, row - top_n) } else { bg_px }
+                write_u32_le_slice(mut slot_px, (slot * H + row) * 4, px)
+                write_u32_le_slice(mut exp_view, (col * H + row) * 4, px)
+            }
+        } else if col == 70 {
+            // SHORT_VBAR_CACHE_HIT on short slot 0 with yOn = 1.
+            out.push_u16_le(0x4000u16)
+            out.push_byte(1)
+            let short_count = short_len[0].to_u64()
+            let top_n = min_u64(1, H)
+            let copy_count = if 1 < H { min_u64(short_count, H - 1) } else { 0 }
+            let slot = cursor
+            cursor += 1
+            for row in 0..H {
+                let px = if row < top_n {
+                    bg_px
+                } else if row < top_n + copy_count {
+                    read_u32_le_slice(short_px, (0 * H + (row - top_n)) * 4)
+                } else {
+                    bg_px
+                }
+                write_u32_le_slice(mut slot_px, (slot * H + row) * 4, px)
+                write_u32_le_slice(mut exp_view, (col * H + row) * 4, px)
+            }
+        } else {
+            let slot: u64 = if col < 60 {
+                (col - 10) % 10
+            } else if col < 70 {
+                if (col - 61) % 2 == 0 { 10 } else { 0 }
+            } else {
+                (col - 71) % 11
+            }
+            out.push_u16_le(0x8000u16 | slot.to_u16())
+            for row in 0..H {
+                let px = read_u32_le_slice(slot_px, (slot * H + row) * 4)
+                write_u32_le_slice(mut exp_view, (col * H + row) * 4, px)
+            }
+        }
+    }
+    let band = std.bytes.Bytes.into_vec(move out)
+    let pkt = make_composition(0, 0, [], band, [])
+    let d = Decoder.new()
+    let dst = std.Vec.zeroed_u8(surf_h * stride)
+    fill_sentinel(mut dst.slice_mut(0, dst.len()), 0x77)
+    d.decompress_into(mut dst.slice_mut(0, dst.len()), stride, pkt, surf_w, surf_h)?
+    for y in 0..surf_h {
+        let row = y * stride
+        for x in 0..surf_w {
+            let o = row + x * 4
+            if x >= x0 && x < x0 + W && y >= y0 && y < y0 + H {
+                let eo = ((x - x0) * H + (y - y0)) * 4
+                assert dst[o] == exp[eo] && dst[o + 1] == exp[eo + 1] && dst[o + 2] == exp[eo + 2] && dst[o + 3] == 0xFF
+            } else {
+                assert dst[o] == 0x77 && dst[o + 1] == 0x77 && dst[o + 2] == 0x77 && dst[o + 3] == 0x77
+            }
+        }
+        for p in (row + surf_w * 4)..(row + stride) {
+            assert dst[p] == 0x77
+        }
+    }
+}
+
+test "short V-bar misses decode every height 1..52 with background fills and clipping" {
+    for sc in 1..=52u64 {
+        let y_on = sc % 6
+        let bg_b = (0x11 + sc).to_u8()
+        let bg_g = (0x22 + sc * 3).to_u8()
+        let bg_r = (0x33 + sc * 5).to_u8()
+        let bg_px = pack_bgr_opaque(bg_b, bg_g, bg_r)
+        let h2raw = y_on + (sc / 2)
+        let h2: u64 = if h2raw < 1 { 1 } else if h2raw > 52 { 52 } else { h2raw }
+        for ci in 0..2 {
+            let band_h: u64 = if ci == 0 { 52 } else { h2 }
+            let w: u64 = 3
+            let x0 = sc % 3
+            let y0 = sc % 4
+            let surf_w = x0 + w + 1
+            let surf_h = y0 + band_h + 1
+            let stride: u64 = if sc % 4 == 0 { 3840 * 4 } else { (surf_w + 3) * 4 }
+            let d = Decoder.new()
+            let dst = std.Vec.zeroed_u8(surf_h * stride)
+            fill_sentinel(mut dst.slice_mut(0, dst.len()), 0xA5)
+            let band = make_test_miss_band(x0, y0, w, band_h, sc, y_on, bg_b, bg_g, bg_r)
+            let pkt = make_composition(0, 0, [], band, [])
+            d.decompress_into(mut dst.slice_mut(0, dst.len()), stride, pkt, surf_w, surf_h)?
+            let top_n = min_u64(y_on, band_h)
+            let copy_count = if y_on < band_h { min_u64(sc, band_h - y_on) } else { 0 }
+            for y in 0..surf_h {
+                let row = y * stride
+                for x in 0..surf_w {
+                    let o = row + x * 4
+                    if x >= x0 && x < x0 + w && y >= y0 && y < y0 + band_h {
+                        let col = x - x0
+                        let ry = y - y0
+                        let px = if ry < top_n { bg_px } else if ry < top_n + copy_count { test_miss_pixel(col, ry - top_n) } else { bg_px }
+                        assert dst[o] == (px & 0xFF).to_u8()
+                        assert dst[o + 1] == ((px >> 8) & 0xFF).to_u8()
+                        assert dst[o + 2] == ((px >> 16) & 0xFF).to_u8()
+                        assert dst[o + 3] == 0xFF
+                    } else {
+                        assert dst[o] == 0xA5 && dst[o + 1] == 0xA5 && dst[o + 2] == 0xA5 && dst[o + 3] == 0xA5
+                    }
+                }
+                for p in (row + surf_w * 4)..(row + stride) {
+                    assert dst[p] == 0xA5
+                }
+            }
+        }
+    }
+}
+
+test "short V-bar cache hit after dual-store miss and V-bar height growth fill black" {
+    let w: u64 = 2
+    let h: u64 = 9
+    let bg_b: u8 = 0x10
+    let bg_g: u8 = 0x20
+    let bg_r: u8 = 0x30
+    let bg_px = pack_bgr_opaque(bg_b, bg_g, bg_r)
+    let band = std.bytes.Bytes.with_capacity(64)
+    band.push_u16_le(0)
+    band.push_u16_le(1)
+    band.push_u16_le(0)
+    band.push_u16_le(8)
+    band.push_bytes([bg_b, bg_g, bg_r])
+    band.push_u16_le(0x0601u16)
+    push_test_miss_pixels(mut band, 0, 5)
+    band.push_u16_le(0x4000u16)
+    band.push_byte(2)
+    let band_vec = std.bytes.Bytes.into_vec(move band)
+    let d = Decoder.new()
+    let img = std.Vec.zeroed_u8(w * h * 4)
+    d.decompress_into(mut img.slice_mut(0, img.len()), w * 4, make_composition(0, 0, [], band_vec, []), w, h)?
+    for y in 0..h {
+        let e0 = if y == 0 || y >= 6 { bg_px } else { test_miss_pixel(0, y - 1) }
+        let e1 = if y < 2 || y >= 7 { bg_px } else { test_miss_pixel(0, y - 2) }
+        let p0 = read_u32_le_slice(img, (y * w) * 4)
+        let p1 = read_u32_le_slice(img, (y * w + 1) * 4)
+        assert p0 == e0
+        assert p1 == e1
+    }
+    // Grow slot 0 from height 9 to 12: rows 9..11 must be black opaque.
+    let h2: u64 = 12
+    let img2 = std.Vec.zeroed_u8(w * h2 * 4)
+    d.decompress_into(mut img2.slice_mut(0, img2.len()), w * 4, make_composition(0, 1, [], make_vbar_hit_band(0, 0, 1, h2, 0), []), w, h2)?
+    for y in 0..h2 {
+        let exp = if y >= 9 { OPAQUE_BLACK } else if y == 0 || y >= 6 { bg_px } else { test_miss_pixel(0, y - 1) }
+        assert read_u32_le_slice(img2, (y * w) * 4) == exp
+    }
+}
+
+priv fn test_rlex_palette_pixel(i: u64) -> u32 {
+    let b = ((i * 13 + 7) & 0xFF).to_u8()
+    let g = ((i * 7 + 5) & 0xFF).to_u8()
+    let r = ((i * 11 + 3) & 0xFF).to_u8()
+    pack_bgr_opaque(b, g, r)
+}
+
+priv fn push_rlex_palette(mut b: std.bytes.Bytes, palette_count: u64) {
+    b.push_byte(palette_count.to_u8())
+    for i in 0..palette_count {
+        let p = test_rlex_palette_pixel(i)
+        b.push_byte(((p >> 16) & 0xFF).to_u8())
+        b.push_byte(((p >> 8) & 0xFF).to_u8())
+        b.push_byte((p & 0xFF).to_u8())
+    }
+}
+
+priv fn push_rlex_seg16(mut b: std.bytes.Bytes, depth: u64, stop: u64, run: u64) {
+    b.push_byte(((depth << 4) | stop).to_u8())
+    if run < 0xFF {
+        b.push_byte(run.to_u8())
+    } else {
+        b.push_byte(0xFF)
+        b.push_u16_le(run.to_u16())
+    }
+}
+
+priv fn rlex_subcodec_packet(w: u64, h: u64, payload: [u8]) -> Vec<u8> {
+    make_composition(0, 0, [], [], make_subcodec_rect(0, 0, w.to_u16(), h.to_u16(), SUBCODEC_RLEX, payload))
+}
+
+test "RLEX short runs and suite sizes decode bit-exactly across row layouts" {
+    let runs: [u64; 12] = [0, 1, 2, 3, 4, 7, 8, 15, 16, 32, 64, 300]
+    for ri in 0..12 {
+        let run = runs[ri]
+        for depth in 0..=15u64 {
+            let suite_len = depth + 1
+            let stop: u64 = 15
+            let start: u64 = stop - depth
+            let seg = run + suite_len
+            for layout in 0..2 {
+                let w = if layout == 0 { seg } else { 1 }
+                let h = if layout == 0 { 1 } else { seg }
+                let b = std.bytes.Bytes.with_capacity(1 + 48 + 4 + seg)
+                push_rlex_palette(mut b, 16)
+                push_rlex_seg16(mut b, depth, stop, run)
+                let payload = std.bytes.Bytes.into_vec(move b)
+                let pkt = rlex_subcodec_packet(w, h, payload)
+                let d = Decoder.new()
+                let img = d.decompress(pkt, w, h)?
+                for p in 0..seg {
+                    let exp = if p < run { test_rlex_palette_pixel(start) } else { test_rlex_palette_pixel(start + (p - run)) }
+                    let got = read_u32_le_slice(img, p * 4)
+                    assert got == exp
+                }
+            }
+        }
+    }
+}
+
+test "RLEX multi-segment tiling across rows matches expected pixel stream" {
+    let w: u64 = 13
+    let h: u64 = 5
+    let runs: [u64; 10] = [2, 0, 5, 1, 8, 0, 3, 15, 0, 1]
+    let depths: [u64; 10] = [1, 2, 0, 3, 4, 1, 2, 5, 0, 2]
+    let b = std.bytes.Bytes.with_capacity(1 + 48 + 64)
+    push_rlex_palette(mut b, 16)
+    let exp = std.Vec.zeroed_u8(w * h * 4)
+    let done: u64 = 0
+    for si in 0..10 {
+        let depth = depths[si]
+        let stop = depth + 3
+        let start = stop - depth
+        let run = runs[si]
+        let suite_len = depth + 1
+        push_rlex_seg16(mut b, depth, stop, run)
+        for p in 0..run {
+            write_u32_le_slice(mut exp, done * 4, test_rlex_palette_pixel(start))
+            done += 1
+        }
+        for p in 0..suite_len {
+            write_u32_le_slice(mut exp, done * 4, test_rlex_palette_pixel(start + p))
+            done += 1
+        }
+    }
+    assert done == w * h
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let pkt = rlex_subcodec_packet(w, h, payload)
+    let d = Decoder.new()
+    let img = d.decompress(pkt, w, h)?
+    assert img.view_of().eq(exp.view_of())
+}
+
+test "RLEX corrupt, truncated, and overflowing streams fail cleanly" {
+    let d = Decoder.new()
+
+    // Empty payload.
+    let p_empty = rlex_subcodec_packet(1, 1, [])
+    assert (try d.decompress(p_empty, 1, 1)) is .Err(.Truncated { .. })
+    // Palette count 0 and > MAX_RLEX_PALETTE.
+    d.reset()
+    assert (try d.decompress(rlex_subcodec_packet(1, 1, [0u8]), 1, 1)) is .Err(.InvalidSubcodec { id: 2, .. })
+    d.reset()
+    assert (try d.decompress(rlex_subcodec_packet(1, 1, [128u8]), 1, 1)) is .Err(.InvalidSubcodec { id: 2, .. })
+    // Truncated palette.
+    d.reset()
+    let pal_trunc: [u8; 6] = [4, 1, 2, 3, 4, 5]
+    assert (try d.decompress(rlex_subcodec_packet(1, 1, pal_trunc), 1, 1)) is .Err(.Truncated { .. })
+    // Truncated segment header.
+    d.reset()
+    let seg_trunc: [u8; 5] = [1, 1, 2, 3, 0]
+    assert (try d.decompress(rlex_subcodec_packet(1, 1, seg_trunc), 1, 1)) is .Err(.Truncated { .. })
+
+    // Palette count 3 -> num_bits=2, stop_mask=3; stop index 3 is out of bounds.
+    let b1 = std.bytes.Bytes.with_capacity(32)
+    push_rlex_palette(mut b1, 3)
+    b1.push_byte(3)
+    b1.push_byte(0)
+    let p1 = std.bytes.Bytes.into_vec(move b1)
+    d.reset()
+    assert (try d.decompress(rlex_subcodec_packet(1, 1, p1), 1, 1)) is .Err(.InvalidSubcodec { id: 2, .. })
+
+    // Palette count 4 -> suite_depth=2 > stop_index=1.
+    let b2 = std.bytes.Bytes.with_capacity(32)
+    push_rlex_palette(mut b2, 4)
+    b2.push_byte(9)
+    b2.push_byte(0)
+    let p2 = std.bytes.Bytes.into_vec(move b2)
+    d.reset()
+    assert (try d.decompress(rlex_subcodec_packet(1, 1, p2), 1, 1)) is .Err(.InvalidSubcodec { id: 2, .. })
+
+    // Run exceeds pixel_count via u16 escape.
+    let b3 = std.bytes.Bytes.with_capacity(32)
+    push_rlex_palette(mut b3, 4)
+    b3.push_byte(0)
+    b3.push_byte(0xFF)
+    b3.push_u16_le(10)
+    let p3 = std.bytes.Bytes.into_vec(move b3)
+    d.reset()
+    assert (try d.decompress(rlex_subcodec_packet(1, 1, p3), 1, 1)) is .Err(.InvalidSubcodec { id: 2, .. })
+
+    // Suite exceeds remaining pixels: run=1, suite_len=2, rect 2x1.
+    let b4 = std.bytes.Bytes.with_capacity(32)
+    push_rlex_palette(mut b4, 4)
+    b4.push_byte(5)
+    b4.push_byte(1)
+    let p4 = std.bytes.Bytes.into_vec(move b4)
+    d.reset()
+    assert (try d.decompress(rlex_subcodec_packet(2, 1, p4), 2, 1)) is .Err(.InvalidSubcodec { id: 2, .. })
+
+    // Coverage mismatch: 1 pixel covered of 2.
+    let b5 = std.bytes.Bytes.with_capacity(32)
+    push_rlex_palette(mut b5, 4)
+    b5.push_byte(0)
+    b5.push_byte(0)
+    let p5 = std.bytes.Bytes.into_vec(move b5)
+    d.reset()
+    assert (try d.decompress(rlex_subcodec_packet(1, 2, p5), 1, 2)) is .Err(.InvalidSubcodec { id: 2, .. })
+
+    // Escaped run length truncations.
+    let b6 = std.bytes.Bytes.with_capacity(32)
+    push_rlex_palette(mut b6, 4)
+    b6.push_byte(0)
+    b6.push_byte(0xFF)
+    let p6 = std.bytes.Bytes.into_vec(move b6)
+    d.reset()
+    assert (try d.decompress(rlex_subcodec_packet(1, 1, p6), 1, 1)) is .Err(.Truncated { .. })
+    let b7 = std.bytes.Bytes.with_capacity(32)
+    push_rlex_palette(mut b7, 4)
+    b7.push_byte(0)
+    b7.push_byte(0xFF)
+    b7.push_u16_le(0xFFFF)
+    let p7 = std.bytes.Bytes.into_vec(move b7)
+    d.reset()
+    assert (try d.decompress(rlex_subcodec_packet(1, 1, p7), 1, 1)) is .Err(.Truncated { .. })
+
+    // u32-escaped run 0xFFFFFFFF must fail cleanly as run overflow.
+    let b8 = std.bytes.Bytes.with_capacity(32)
+    push_rlex_palette(mut b8, 4)
+    b8.push_byte(0)
+    b8.push_byte(0xFF)
+    b8.push_u16_le(0xFFFF)
+    b8.push_u32_le(0xFFFFFFFF)
+    let p8 = std.bytes.Bytes.into_vec(move b8)
+    d.reset()
+    assert (try d.decompress(rlex_subcodec_packet(1, 1, p8), 1, 1)) is .Err(.InvalidSubcodec { id: 2, .. })
+
+    // Truncated prefixes of a valid multi-segment RLEX stream never trap.
+    let valid = rlex_subcodec_packet(4, 4, p5)
+    check_prefixes(valid, 4, 4)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_simd_paths(
+    mut d: Decoder,
+    mut dst: [u8],
+    stride: u64,
+    warm: [u8],
+    hit: [u8],
+    rlex: [u8],
+    w: u64,
+    h: u64,
+) fails { Error } {
+    d.seq_number = 1
+    d.has_seq = true
+    d.decompress_into(mut dst, stride, warm, w, h)?
+    d.seq_number = 2
+    d.decompress_into(mut dst, stride, hit, w, h)?
+    d.seq_number = 3
+    d.decompress_into(mut dst, stride, rlex, w, h)?
+}
+
+test "SIMD V-bar chunk, dual short-miss, and RLEX fast paths stay zero-allocation in steady state" {
+    let w: u64 = 80
+    let h: u64 = 16
+    let stride = w * 4
+    let dst = make_image(w, h, 0)
+    let warm = make_composition(0, 1, [], make_warm_vbar_band(80, 9), [])
+    let hit = make_composition(0, 2, [], make_vbar_hit_band(0, 3, 80, 9, 0), [])
+    let b = std.bytes.Bytes.with_capacity(2048)
+    push_rlex_palette(mut b, 16)
+    for _seg in 0..160u64 {
+        push_rlex_seg16(mut b, 0, 5, 7)
+    }
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let rlex = make_composition(0, 3, [], [], make_subcodec_rect(0, 0, w.to_u16(), h.to_u16(), SUBCODEC_RLEX, payload))
+    let d = Decoder.new()
+    d.decompress_into(mut dst.slice_mut(0, dst.len()), stride, warm, w, h)?
+    d.reset()
+    run_zero_alloc_simd_paths(mut d, mut dst.slice_mut(0, dst.len()), stride, warm, hit, rlex, w, h)?
+}
+
 @tag("fuzz", "vm")
 test "fuzz untrusted ClearCodec bytes never trap" (seed: u64, mut t: std.Tape) {
     let _ = seed
