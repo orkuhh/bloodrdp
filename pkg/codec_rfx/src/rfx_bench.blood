@@ -253,3 +253,33 @@ pub fn bench_rfx_frame_rlgr3_16tiles(mut b: std.perf.Bencher) -> u64 {
     }
     sink
 }
+
+/// Benchmarks decoding a 256-tile dense RLGR1 frame (worst-case multi-tile entropy decode).
+pub fn bench_rfx_frame_rlgr1_dense_256tiles(mut b: std.perf.Bencher) -> u64 {
+    let ctx = Context.new()
+    ctx.entropy_mode = RLGR1
+    let frame = Frame.new()
+    let data = bench_build_frame(RLGR1, 256, false, 317)
+    bench_ok(try parse_rfx_message_into(data, mut ctx, mut frame))
+    let sink: u64 = 0
+    while b.step() {
+        bench_ok(try parse_rfx_message_into(data, mut ctx, mut frame))
+        sink = sink.wrapping_add(frame.tiles.len())
+    }
+    sink
+}
+
+/// Benchmarks decoding a 256-tile dense RLGR3 frame (worst-case multi-tile entropy decode).
+pub fn bench_rfx_frame_rlgr3_dense_256tiles(mut b: std.perf.Bencher) -> u64 {
+    let ctx = Context.new()
+    ctx.entropy_mode = RLGR3
+    let frame = Frame.new()
+    let data = bench_build_frame(RLGR3, 256, false, 318)
+    bench_ok(try parse_rfx_message_into(data, mut ctx, mut frame))
+    let sink: u64 = 0
+    while b.step() {
+        bench_ok(try parse_rfx_message_into(data, mut ctx, mut frame))
+        sink = sink.wrapping_add(frame.tiles.len())
+    }
+    sink
+}
