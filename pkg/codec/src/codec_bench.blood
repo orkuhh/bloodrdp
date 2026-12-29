@@ -91,6 +91,65 @@ priv fn bench_make_nscodec_stream(seed: u64, w: u64, h: u64, subsampling: bool) 
     make_nsc_stream(1, if subsampling { 1 } else { 0 }, yr.view_of(), cor.view_of(), cgr.view_of(), [])
 }
 
+priv fn bench_nsc_rle_literal_plane(w: u64, h: u64) -> Vec<u8> {
+    let n = w * h
+    let p = std.Vec.zeroed_u8(n)
+    let i: u64 = 0
+    while i < n {
+        p[i] = if (i & 1) == 0 { 0xAA } else { 0x55 }
+        i += 1
+    }
+    if n >= 1040 {
+        // One short run keeps the compressed stream strictly smaller than the plane.
+        for k in 0..16 { p[1000 + k] = 0x33 }
+    }
+    p
+}
+
+priv fn bench_nsc_rle_mixed_plane(w: u64, h: u64) -> Vec<u8> {
+    let n = w * h
+    let p = std.Vec.zeroed_u8(n)
+    if n < 8 { return p }
+    let limit = n - 4
+    let s: u64 = 0x9E3779B97F4A7C15
+    let pos: u64 = 0
+    while pos < limit {
+        let lit = 10 + ctest_rng_n(mut s, 11)
+        let lit_n = if lit < limit - pos { lit } else { limit - pos }
+        let base = (ctest_rng(mut s) >> 32).to_u8()
+        for k in 0..lit_n {
+            p[pos + k] = base.wrapping_add(((k * 3 + 1) & 0xFF).to_u8())
+        }
+        pos += lit_n
+        if pos >= limit { break }
+        let run = 2 + ctest_rng_n(mut s, 15)
+        let run_n = if run < limit - pos { run } else { limit - pos }
+        let v = (ctest_rng(mut s) >> 32).to_u8()
+        for k in 0..run_n { p[pos + k] = v }
+        pos += run_n
+    }
+    p[limit] = 0xDE
+    p[limit + 1] = 0xAD
+    p[limit + 2] = 0xBE
+    p[limit + 3] = 0xEF
+    p
+}
+
+priv fn bench_make_nscodec_literal_stream(w: u64, h: u64, subsampling: bool) -> Vec<u8> {
+    let rw = round_up_to_multiple(w, 8)
+    let rh = round_up_to_multiple(h, 2)
+    let yw = if subsampling { rw } else { w }
+    let cw = if subsampling { rw / 2 } else { w }
+    let ch = if subsampling { rh / 2 } else { h }
+    let yp = bench_nsc_rle_literal_plane(yw, h)
+    let cop = bench_nsc_rle_literal_plane(cw, ch)
+    let cgp = bench_nsc_rle_literal_plane(cw, ch)
+    let yr = bench_encode_mixed_nsc_rle(yp.view_of())
+    let cor = bench_encode_mixed_nsc_rle(cop.view_of())
+    let cgr = bench_encode_mixed_nsc_rle(cgp.view_of())
+    make_nsc_stream(1, if subsampling { 1 } else { 0 }, yr.view_of(), cor.view_of(), cgr.view_of(), [])
+}
+
 @overflow(wrap)
 priv fn bench_planar_rle_enc(p: [u8], w: u64, h: u64) -> Vec<u8> {
     let d = std.Vec.zeroed_u8(p.len())
@@ -357,6 +416,76 @@ pub fn bench_nscodec_444_1080p(mut b: std.perf.Bencher) -> u64 {
     let src = bench_make_nscodec_stream(802, w, h, false)
     let dst = std.Vec.zeroed_u8(w * h * 4)
     let scratch = NSCodecScratch.with_capacity(w * h * 3)
+    let acc: u64 = 0
+    while b.step() {
+        let res = try decode_nscodec_into_with_scratch(mut dst.slice_mut(0, w * h * 4), w * 4, src.view_of(), w, h, false, mut scratch)
+        acc = acc.wrapping_add(if res.is_ok() { dst[0].to_u64() } else { 1 })
+    }
+    acc
+}
+
+pub fn bench_nscodec_rle_literal_1080p(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 1920
+    let h: u64 = 1080
+    let plane = bench_nsc_rle_literal_plane(w, h)
+    let src = bench_encode_mixed_nsc_rle(plane.view_of())
+    let dst = std.Vec.zeroed_u8(w * h)
+    let acc: u64 = 0
+    while b.step() {
+        let ok = nscodec_rle_into(mut dst.slice_mut(0, w * h), src.view_of())
+        acc = acc.wrapping_add(if ok { dst[0].to_u64() } else { 1 })
+    }
+    acc
+}
+
+pub fn bench_nscodec_rle_literal_4k(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 3840
+    let h: u64 = 2160
+    let plane = bench_nsc_rle_literal_plane(w, h)
+    let src = bench_encode_mixed_nsc_rle(plane.view_of())
+    let dst = std.Vec.zeroed_u8(w * h)
+    let acc: u64 = 0
+    while b.step() {
+        let ok = nscodec_rle_into(mut dst.slice_mut(0, w * h), src.view_of())
+        acc = acc.wrapping_add(if ok { dst[0].to_u64() } else { 1 })
+    }
+    acc
+}
+
+pub fn bench_nscodec_rle_mixed_1080p(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 1920
+    let h: u64 = 1080
+    let plane = bench_nsc_rle_mixed_plane(w, h)
+    let src = bench_encode_mixed_nsc_rle(plane.view_of())
+    let dst = std.Vec.zeroed_u8(w * h)
+    let acc: u64 = 0
+    while b.step() {
+        let ok = nscodec_rle_into(mut dst.slice_mut(0, w * h), src.view_of())
+        acc = acc.wrapping_add(if ok { dst[0].to_u64() } else { 1 })
+    }
+    acc
+}
+
+pub fn bench_nscodec_literal_444_1080p(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 1920
+    let h: u64 = 1080
+    let src = bench_make_nscodec_literal_stream(w, h, false)
+    let dst = std.Vec.zeroed_u8(w * h * 4)
+    let scratch = NSCodecScratch.with_capacity(w * h * 3)
+    let acc: u64 = 0
+    while b.step() {
+        let res = try decode_nscodec_into_with_scratch(mut dst.slice_mut(0, w * h * 4), w * 4, src.view_of(), w, h, false, mut scratch)
+        acc = acc.wrapping_add(if res.is_ok() { dst[0].to_u64() } else { 1 })
+    }
+    acc
+}
+
+pub fn bench_nscodec_literal_420_1080p(mut b: std.perf.Bencher) -> u64 {
+    let w: u64 = 1920
+    let h: u64 = 1080
+    let src = bench_make_nscodec_literal_stream(w, h, true)
+    let dst = std.Vec.zeroed_u8(w * h * 4)
+    let scratch = NSCodecScratch.with_capacity(w * h * 2)
     let acc: u64 = 0
     while b.step() {
         let res = try decode_nscodec_into_with_scratch(mut dst.slice_mut(0, w * h * 4), w * 4, src.view_of(), w, h, false, mut scratch)

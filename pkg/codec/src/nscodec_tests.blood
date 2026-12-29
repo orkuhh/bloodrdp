@@ -170,3 +170,424 @@ test "NSCodec SIMD alpha paths match scalar across widths, subsampling, shifts, 
         }
     }
 }
+
+// --- NSCodec RLE SIMD parity and edge-case tests ---
+
+priv fn nsc_test_rng(mut s: u64) -> u64 {
+    let x = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    s = x
+    x
+}
+
+priv fn nsc_test_rng_n(mut s: u64, bound: u64) -> u64 {
+    (nsc_test_rng(mut s) >> 32) % bound
+}
+
+// Scalar reference matching the pre-SIMD nscodec_rle_into implementation.
+@overflow(wrap)
+priv fn nscodec_rle_ref(mut out: [u8], data: [u8]) -> bool {
+    let expected_size = out.len()
+    if expected_size < 4 { return false }
+    let in_len = data.len()
+    let si: u64 = 0
+    let pos: u64 = 0
+    let limit = expected_size - 4
+    if expected_size >= 32 && in_len >= 7 {
+        let fast_pos = expected_size - 32
+        let fast_in = in_len - 7
+        while pos < fast_pos && si < fast_in {
+            let v = data[si]
+            si += 1
+            if data[si] == v {
+                si += 1
+                let c = data[si]
+                let run: u64 = if c < 0xFF {
+                    si += 1
+                    c.to_u64() + 2
+                } else {
+                    let r = read_u32_le_slice(data, si + 1).to_u64()
+                    si += 5
+                    r
+                }
+                if run > expected_size - pos { return false }
+                if run <= 16 {
+                    std.simd.u8x16.store(std.simd.u8x16.splat(v), mut out, pos)
+                } else if run <= 32 {
+                    std.simd.u8x32.store(std.simd.u8x32.splat(v), mut out, pos)
+                } else {
+                    fill_bytes_val(mut out[pos..pos + run], v)
+                }
+                pos += run
+            } else {
+                out[pos] = v
+                pos += 1
+            }
+        }
+    }
+    while pos < limit {
+        if si >= in_len { return false }
+        let v = data[si]
+        si += 1
+        if pos == limit - 1 {
+            out[pos] = v
+            pos += 1
+            break
+        }
+        if si < in_len && data[si] == v {
+            si += 1
+            if si >= in_len { return false }
+            let run: u64 = 0
+            let c = data[si]
+            if c < 0xFF {
+                run = c.to_u64() + 2
+                si += 1
+            } else {
+                if in_len - si < 5 { return false }
+                run = read_u32_le_slice(data, si + 1).to_u64()
+                si += 5
+            }
+            if run > expected_size - pos { return false }
+            if run >= 2 && run <= 16 && expected_size - pos >= 16 {
+                std.simd.u8x16.store(std.simd.u8x16.splat(v), mut out, pos)
+            } else {
+                fill_bytes_val(mut out[pos..pos + run], v)
+            }
+            pos += run
+        } else {
+            out[pos] = v
+            pos += 1
+        }
+    }
+    if in_len - si < 4 || expected_size - pos < 4 { return false }
+    write_u32_le_slice(mut out, pos, read_u32_le_slice(data, si))
+    true
+}
+
+priv fn nsc_rle_encode(plane: [u8]) -> Vec<u8> {
+    let n = plane.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    if n <= 4 {
+        for i in 0..n { out.push_byte(plane[i]) }
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let limit = n - 4
+    let pos: u64 = 0
+    while pos < limit {
+        let v = plane[pos]
+        if pos == limit - 1 {
+            out.push_byte(v)
+            pos += 1
+            break
+        }
+        let run: u64 = 1
+        while pos + run < limit && plane[pos + run] == v {
+            run += 1
+        }
+        if run >= 2 {
+            if run <= 256 {
+                out.push_byte(v)
+                out.push_byte(v)
+                out.push_byte((run - 2).to_u8())
+            } else {
+                out.push_byte(v)
+                out.push_byte(v)
+                out.push_byte(0xFF)
+                out.push_u32_le(run.to_u32())
+            }
+            pos += run
+        } else {
+            out.push_byte(v)
+            pos += 1
+        }
+    }
+    for i in 0..4 { out.push_byte(plane[limit + i]) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn nsc_make_run_stream(prefix_len: u64, v: u8, run_len: u64, use_ext: bool, suffix_len: u64) -> (Vec<u8>, u64) {
+    let out = std.bytes.Bytes.with_capacity(prefix_len + suffix_len + 16)
+    let i: u64 = 0
+    while i < prefix_len {
+        out.push_byte(if (i & 1) == 0 { 0x11 } else { 0x22 })
+        i += 1
+    }
+    out.push_byte(v)
+    out.push_byte(v)
+    if use_ext {
+        out.push_byte(0xFF)
+        out.push_u32_le(run_len.to_u32())
+    } else {
+        out.push_byte((run_len - 2).to_u8())
+    }
+    let k: u64 = 0
+    while k < suffix_len {
+        out.push_byte(if (k & 1) == 0 { 0x44 } else { 0x55 })
+        k += 1
+    }
+    out.push_bytes([0xDEu8, 0xAD, 0xBE, 0xEF])
+    (std.bytes.Bytes.into_vec(move out), prefix_len + run_len + suffix_len + 4)
+}
+
+priv fn check_nsc_rle_parity(src: [u8], expected_size: u64) needs { std.test.Asserts } {
+    let ref_out = std.Vec.zeroed_u8(expected_size)
+    let fast_out = std.Vec.zeroed_u8(expected_size)
+    for i in 0..expected_size {
+        let p = ((i * 37 + 11) & 0xFF).to_u8()
+        ref_out[i] = p
+        fast_out[i] = p
+    }
+    let ref_ok = nscodec_rle_ref(mut ref_out.slice_mut(0, expected_size), src)
+    let fast_ok = nscodec_rle_into(mut fast_out.slice_mut(0, expected_size), src)
+    assert ref_ok == fast_ok
+    if ref_ok {
+        assert fast_out.view_of().eq(ref_out.view_of())
+    }
+}
+
+priv fn nsc_check_plane_roundtrip(plane: [u8]) needs { std.test.Asserts } {
+    let src = nsc_rle_encode(plane)
+    check_nsc_rle_parity(src.view_of(), plane.len())
+}
+
+priv fn nsc_make_high_entropy_plane(mut s: u64, n: u64) -> Vec<u8> {
+    let p = std.Vec.zeroed_u8(n)
+    for i in 0..n {
+        p[i] = (nsc_test_rng(mut s) >> 32).to_u8()
+    }
+    p
+}
+
+priv fn nsc_make_low_entropy_plane(mut s: u64, n: u64) -> Vec<u8> {
+    let p = std.Vec.zeroed_u8(n)
+    let base = (nsc_test_rng(mut s) >> 32).to_u8()
+    for i in 0..n { p[i] = base }
+    let changes = 1 + n / 120
+    for _ in 0..changes {
+        let at = nsc_test_rng_n(mut s, n)
+        p[at] = (nsc_test_rng(mut s) >> 32).to_u8()
+    }
+    p
+}
+
+priv fn nsc_make_mixed_plane(mut s: u64, n: u64) -> Vec<u8> {
+    let p = std.Vec.zeroed_u8(n)
+    let pos: u64 = 0
+    while pos < n {
+        if nsc_test_rng_n(mut s, 2) == 0 {
+            let len = 1 + nsc_test_rng_n(mut s, 30)
+            let take = if len < n - pos { len } else { n - pos }
+            let base = (nsc_test_rng(mut s) >> 32).to_u8()
+            for k in 0..take {
+                p[pos + k] = base.wrapping_add(((k * 5 + 1) & 0xFF).to_u8())
+            }
+            pos += take
+        } else {
+            let len = 2 + nsc_test_rng_n(mut s, 49)
+            let take = if len < n - pos { len } else { n - pos }
+            let v = (nsc_test_rng(mut s) >> 32).to_u8()
+            for k in 0..take { p[pos + k] = v }
+            pos += take
+        }
+    }
+    p
+}
+
+test "NSCodec RLE SIMD literal scan matches scalar reference at every run alignment 0..=65" {
+    for off in 0u64..=65 {
+        let out = std.bytes.Bytes.with_capacity(400)
+        let i: u64 = 0
+        while i < off {
+            out.push_byte(if (i & 1) == 0 { 0x10 } else { 0x20 })
+            i += 1
+        }
+        out.push_byte(0x33)
+        out.push_byte(0x33)
+        out.push_byte(3)
+        for k in 0..200u64 {
+            out.push_byte(if (k & 1) == 0 { 0x41 } else { 0x42 })
+        }
+        out.push_bytes([0xDEu8, 0xAD, 0xBE, 0xEF])
+        check_nsc_rle_parity(out.view_of(), off + 5 + 200 + 4)
+    }
+}
+
+test "NSCodec RLE SIMD pure literals and body-end run boundaries match scalar reference" {
+    let sizes: [u64; 25] = [4, 5, 7, 8, 16, 31, 32, 33, 35, 63, 64, 65, 66, 67, 68, 95, 96, 97, 127, 128, 129, 160, 200, 256, 300]
+    for sz in sizes {
+        let body = sz - 4
+        let out = std.bytes.Bytes.with_capacity(sz)
+        for i in 0..body {
+            out.push_byte(if (i & 1) == 0 { 0x12 } else { 0x34 })
+        }
+        out.push_bytes([0xDEu8, 0xAD, 0xBE, 0xEF])
+        check_nsc_rle_parity(out.view_of(), sz)
+    }
+
+    for expected in [40u64, 200u64] {
+        let limit = expected - 4
+        let prefix: u64 = if expected == 40 { 10 } else { 120 }
+        // Run ends at body_end - 1, then one literal byte before EndData.
+        {
+            let out = std.bytes.Bytes.with_capacity(300)
+            for i in 0..prefix {
+                out.push_byte(if (i & 1) == 0 { 0x11 } else { 0x22 })
+            }
+            let run_len = (limit - 1) - prefix
+            out.push_byte(0x33)
+            out.push_byte(0x33)
+            out.push_byte((run_len - 2).to_u8())
+            out.push_byte(0x77)
+            out.push_bytes([0xDEu8, 0xAD, 0xBE, 0xEF])
+            check_nsc_rle_parity(out.view_of(), expected)
+        }
+        // Run ends exactly at body_end.
+        {
+            let out = std.bytes.Bytes.with_capacity(300)
+            for i in 0..prefix {
+                out.push_byte(if (i & 1) == 0 { 0x11 } else { 0x22 })
+            }
+            let run_len = limit - prefix
+            out.push_byte(0x33)
+            out.push_byte(0x33)
+            out.push_byte((run_len - 2).to_u8())
+            out.push_bytes([0xDEu8, 0xAD, 0xBE, 0xEF])
+            check_nsc_rle_parity(out.view_of(), expected)
+        }
+        // Run ends one byte past body_end (must fail in both decoders).
+        {
+            let out = std.bytes.Bytes.with_capacity(300)
+            for i in 0..prefix {
+                out.push_byte(if (i & 1) == 0 { 0x11 } else { 0x22 })
+            }
+            let run_len = (limit + 1) - prefix
+            out.push_byte(0x33)
+            out.push_byte(0x33)
+            out.push_byte((run_len - 2).to_u8())
+            out.push_bytes([0xDEu8, 0xAD, 0xBE, 0xEF])
+            check_nsc_rle_parity(out.view_of(), expected)
+        }
+    }
+
+    // Scalar loop's `pos == limit - 1` forced-literal special case.
+    {
+        let expected: u64 = 64
+        let limit = expected - 4
+        let out = std.bytes.Bytes.with_capacity(64)
+        for i in 0..(limit - 1) {
+            out.push_byte(if (i & 1) == 0 { 0x11 } else { 0x22 })
+        }
+        out.push_byte(0x77)
+        out.push_bytes([0xDEu8, 0xAD, 0xBE, 0xEF])
+        check_nsc_rle_parity(out.view_of(), expected)
+    }
+}
+
+test "NSCodec RLE extended run lengths including 255 match scalar reference" {
+    let short_lens: [u64; 12] = [2, 3, 15, 16, 17, 31, 32, 33, 100, 254, 255, 256]
+    for len in short_lens {
+        let (src, sz) = nsc_make_run_stream(5, 0x33, len, false, 40)
+        check_nsc_rle_parity(src.view_of(), sz)
+    }
+    let ext_lens: [u64; 18] = [0, 1, 2, 3, 15, 16, 17, 31, 32, 33, 100, 254, 255, 256, 257, 300, 1024, 4096]
+    for len in ext_lens {
+        let (src, sz) = nsc_make_run_stream(5, 0x33, len, true, 40)
+        check_nsc_rle_parity(src.view_of(), sz)
+    }
+}
+
+test "NSCodec RLE SIMD parity on high-entropy, low-entropy, and mixed planes" {
+    let s: u64 = 0x123456789ABCDEF0
+    let sizes: [u64; 14] = [4, 5, 31, 32, 33, 63, 64, 65, 127, 257, 512, 1024, 2049, 4096]
+    for sz in sizes {
+        let high = nsc_make_high_entropy_plane(mut s, sz)
+        nsc_check_plane_roundtrip(high.view_of())
+        let low = nsc_make_low_entropy_plane(mut s, sz)
+        nsc_check_plane_roundtrip(low.view_of())
+        let mixed = nsc_make_mixed_plane(mut s, sz)
+        nsc_check_plane_roundtrip(mixed.view_of())
+    }
+    for _ in 0..24 {
+        let sz = 4 + nsc_test_rng_n(mut s, 2500)
+        let high = nsc_make_high_entropy_plane(mut s, sz)
+        nsc_check_plane_roundtrip(high.view_of())
+        let low = nsc_make_low_entropy_plane(mut s, sz)
+        nsc_check_plane_roundtrip(low.view_of())
+        let mixed = nsc_make_mixed_plane(mut s, sz)
+        nsc_check_plane_roundtrip(mixed.view_of())
+    }
+}
+
+test "NSCodec RLE SIMD malformed, truncated, and overflow parity" {
+    let seed_data: [u8; 7] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]
+    for expected in 0u64..4 {
+        check_nsc_rle_parity(seed_data, expected)
+    }
+
+    // Exhaustive prefix truncation of a valid mixed stream.
+    let s: u64 = 0xDEADBEEFCAFEBABE
+    let plane = nsc_make_mixed_plane(mut s, 300)
+    let full = nsc_rle_encode(plane.view_of())
+    for cut in 0..=full.len() {
+        check_nsc_rle_parity(full.view_of()[0..cut], plane.len())
+    }
+
+    // Truncated short and extended run headers.
+    let short_hdr: [u8; 7] = [0x33, 0x33, 0xFE, 0x10, 0x00, 0x00, 0x00]
+    let ext_hdr: [u8; 7] = [0x33, 0x33, 0xFF, 0x10, 0x00, 0x00, 0x00]
+    for cut in 0..=7u64 {
+        check_nsc_rle_parity(short_hdr[0..cut], 100)
+        check_nsc_rle_parity(ext_hdr[0..cut], 100)
+    }
+
+    // Extended run lengths that hit exact remaining sizes and overflow.
+    let bad_runs: [u32; 12] = [0, 1, 2, 15, 16, 17, 31, 32, 33, 96, 0x7FFFFFFF, 0xFFFFFFFF]
+    for r in bad_runs {
+        let out = std.bytes.Bytes.with_capacity(32)
+        out.push_byte(0x33)
+        out.push_byte(0x33)
+        out.push_byte(0xFF)
+        out.push_u32_le(r)
+        out.push_bytes([0xDEu8, 0xAD, 0xBE, 0xEF])
+        check_nsc_rle_parity(out.view_of(), 100)
+    }
+
+    // Extra trailing input bytes are ignored after EndData.
+    {
+        let (base, sz) = nsc_make_run_stream(5, 0x33, 37, true, 40)
+        let out = std.bytes.Bytes.with_capacity(base.len() + 12)
+        out.push_bytes(base.view_of())
+        out.push_bytes([0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C])
+        check_nsc_rle_parity(out.view_of(), sz)
+    }
+
+    // Random malformed byte strings (full entropy and small alphabets).
+    let ms: u64 = 0xC0FFEE123456789
+    for trial in 0..600 {
+        let expected = nsc_test_rng_n(mut ms, 180)
+        let slen = nsc_test_rng_n(mut ms, 100)
+        let src = std.Vec.zeroed_u8(slen)
+        let alphabet = if (trial & 1) == 0 { 0 } else { 1 + nsc_test_rng_n(mut ms, 8) }
+        for i in 0..slen {
+            let b = (nsc_test_rng(mut ms) >> 32).to_u8()
+            src[i] = if alphabet == 0 { b } else { b % alphabet.to_u8() }
+        }
+        check_nsc_rle_parity(src.view_of(), expected)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nscodec_rle_zero_alloc(mut out: [u8], src: [u8]) -> bool {
+    nscodec_rle_into(mut out, src)
+}
+
+test "NSCodec RLE SIMD literal path allocates zero heap bytes under budget" {
+    let plane = std.Vec.zeroed_u8(512)
+    for i in 0..512u64 {
+        plane[i] = if (i & 1) == 0 { 0xAA } else { 0x55 }
+    }
+    for k in 0..16u64 { plane[100 + k] = 0x33 }
+    let src = nsc_rle_encode(plane.view_of())
+    let dst = std.Vec.zeroed_u8(512)
+    assert nscodec_rle_zero_alloc(mut dst.slice_mut(0, 512), src.view_of())
+    assert dst.view_of().eq(plane.view_of())
+}
