@@ -451,3 +451,145 @@ test "text input batches UTF-16 presses without splitting pairs across Fast-Path
         for i in 0..expected.len() { assert tx[250 + i] == expected[i] }
     }
 }
+
+test "fast-path compression parity across single, multi, and mixed updates" {
+    let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+    defer Client.abort(move c)
+
+    // Uncompressed single and multi-update frames round-trip verbatim.
+    let plain: Vec<u8> = [0x01, 2, 0, 'x', 'y']
+    assert c.decompress_fastpath(plain.view_of())? == plain
+    let multi: Vec<u8> = [0x01, 2, 0, 'a', 'b', 0x02, 2, 0, 'c', 'd']
+    assert c.decompress_fastpath(multi.view_of())? == multi
+
+    // Compressed single-update fast path (MPPC literals "abc").
+    let comp1: Vec<u8> = [0x0B | 0x80, 0x20 | 0x40 | 0x01, 3, 0, 'a', 'b', 'c']
+    let got1 = c.decompress_fastpath(comp1.view_of())?
+    assert got1 == [0x0B, 3, 0, 'a', 'b', 'c']
+    assert c.bulk.pos() == 3
+
+    // Mixed uncompressed prefix plus compressed continuation sharing MPPC history.
+    let comp2: Vec<u8> = [0x0B | 0x80, 0x20 | 0x01, 3, 0, 'd', 'e', 'f']
+    let mixed = std.bytes.Bytes.new()
+    mixed.push_bytes(plain.view_of())
+    mixed.push_bytes(comp2.view_of())
+    let got2 = c.decompress_fastpath(mixed.view_of())?
+    assert got2 == [0x01, 2, 0, 'x', 'y', 0x0B, 3, 0, 'd', 'e', 'f']
+    assert c.bulk.pos() == 6
+
+    // Compressed prefix followed by uncompressed suffix exercises the multi-update copy loop.
+    let comp3: Vec<u8> = [0x0B | 0x80, 0x20 | 0x01, 3, 0, 'g', 'h', 'i']
+    let mixed2 = std.bytes.Bytes.new()
+    mixed2.push_bytes(comp3.view_of())
+    mixed2.push_bytes(plain.view_of())
+    let got3 = c.decompress_fastpath(mixed2.view_of())?
+    assert got3 == [0x0B, 3, 0, 'g', 'h', 'i', 0x01, 2, 0, 'x', 'y']
+    assert c.bulk.pos() == 9
+}
+
+test "slow-path compressed and uncompressed dispatch parity with reusable decompression buffer" {
+    provide { NoopTransport, std.sys.Clock.Fixed, std.Log.Null } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+        defer Client.abort(move c)
+        let body: [u8; 4] = [0x01, 0x00, 0xAA, 0xBB]
+        let sp = pdu.wrap_share_data_pdu(0x000103EA, 1002, .Update, body)?
+        assert c.decompress_slowpath(sp.view_of())? == sp
+
+        // MPPC literals for body: 0x01, 0x00, 0xAA (9-bit), 0xBB (9-bit), zero-padded.
+        let comp = std.bytes.Bytes.with_capacity(18 + 5)
+        comp.push_bytes(sp.view_of()[0..18])
+        comp.set(15, 0x20 | 0x40 | 0x01) // COMPRESSED | AT_FRONT | COMPR_TYPE_64K
+        comp.put_u16_le(16, 4)
+        comp.put_u16_le(0, (18u64 + 5u64).to_u16())
+        comp.push_bytes([0x01, 0x00, 0x95, 0x4E, 0xC0])
+
+        let dec = c.decompress_slowpath(comp.view_of())?
+        assert dec.len() == 18 + 4
+        assert dec.view_of()[2..4].eq(sp.view_of()[2..4])
+        assert dec.view_of()[14] == sp.view_of()[14]
+        assert dec.view_of()[15] == 0
+        assert dec.view_of()[18..22] == body
+
+        let up_uncomp = match c.process_x224_payload(1003, sp.view_of())? {
+            .Some(u) => u
+            .None => {
+                assert false
+                return
+            }
+        }
+        let up_comp = match c.process_x224_payload(1003, comp.view_of())? {
+            .Some(u) => u
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert up_uncomp == up_comp
+        assert up_uncomp.data == [0x01, 0x04, 0x00, 0x01, 0x00, 0xAA, 0xBB]
+        // Reusable slow-path decompression buffer retained its capacity across compressed PDUs.
+        assert c.slowpath_decomp_buf.cap() >= 22
+    }
+}
+
+test "MCS receive parity across 1-byte and extended payload lengths" {
+    let short_body: [u8; 2] = [0x03, 0x00] // update_type Synchronize, empty body
+    let short = pdu.wrap_share_data_pdu(0x000103EA, 1002, .Update, short_body)?
+    let slow_body: [u8; 4] = [0x01, 0x00, 0xAA, 0xBB]
+    let slow = pdu.wrap_share_data_pdu(0x000103EA, 1002, .Update, slow_body)?
+    let big_body = std.bytes.Bytes.with_capacity(2 + 200)
+    big_body.push_u16_le(0x0001)
+    for i in 0..200 {
+        big_body.push_byte((i & 0xFF).to_u8())
+    }
+    let big = pdu.wrap_share_data_pdu(0x000103EA, 1002, .Update, big_body.view_of())?
+    assert short.len() < 0x80 && big.len() > 0x7F
+
+    let packets = std.bytes.Bytes.new()
+    packets.push_bytes(wrap_mcs_indication(1003, short.view_of()))
+    packets.push_bytes(wrap_mcs_indication(1003, slow.view_of()))
+    packets.push_bytes(wrap_mcs_indication(1003, big.view_of()))
+
+    let expected_payloads: Vec<Vec<u8>> = [short, slow, big]
+    let expected_updates = std.bytes.Bytes.new()
+
+    // Direct path: receive_mcs_into extracts exact payloads, then process_x224_payload decodes them.
+    let pipe1 = Shared.new(Mutex.new(wire.MemPipe.from_rx(packets.view_of())))
+    defer Shared.release_mutex(move pipe1)
+    provide { wire.Transport.Memory(pipe1.share()), std.sys.Clock.Fixed, std.Log.Null } {
+        let c1 = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+        defer Client.close(move c1)
+        c1.channel_id_map.insert("global", 1003)
+        let rx = std.bytes.Bytes.new()
+        for i in 0..expected_payloads.len() {
+            rx.clear()
+            let ch = c1.receive_mcs_into(mut rx)?
+            assert ch == 1003
+            assert rx.view_of().eq(expected_payloads[i])
+            let upd = match c1.process_x224_payload(ch, rx.view_of())? {
+                .Some(u) => u
+                .None => {
+                    assert false
+                    return
+                }
+            }
+            expected_updates.push_bytes(upd.data.view_of())
+        }
+    }
+
+    // Streaming path: read_one_update/next_event must yield identical update payloads.
+    let pipe2 = Shared.new(Mutex.new(wire.MemPipe.from_rx(packets.view_of())))
+    defer Shared.release_mutex(move pipe2)
+    provide { wire.Transport.Memory(pipe2.share()), std.sys.Clock.Fixed, std.Log.Null } {
+        let c2 = Client.new(ClientConfig.new("example.com", "u", "p", 800, 600, 32))
+        defer Client.close(move c2)
+        c2.channel_id_map.insert("global", 1003)
+        let streamed_updates = std.bytes.Bytes.new()
+        for _ in 0..expected_payloads.len() {
+            match c2.next_event()? {
+                .DisplayUpdate(data) => streamed_updates.push_bytes(data.view_of()),
+                _ => assert false,
+            }
+        }
+        assert streamed_updates.view_of().eq(expected_updates.view_of())
+    }
+}

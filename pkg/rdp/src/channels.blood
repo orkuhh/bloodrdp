@@ -6,9 +6,7 @@ priv const MAX_GFX_POOL_LEN: u64 = 8
 /// Registers a static virtual channel before connecting.
 pub fn Client.add_channel(mut c: Client, name: str) {
     push_unique_str(mut c.channels, name)
-    c.static_channels.insert(name.clone(), StaticChannelState {
-        buf: std.bytes.Bytes.new(),
-    })
+    c.static_channels.insert(name)
 }
 
 /// Registers a custom DRDYNVC dynamic virtual channel and enables DRDYNVC.
@@ -39,7 +37,7 @@ pub fn Client.enable_graphics(mut c: Client) {
         }
         .None => {
             c.graphics = .Some(GraphicsState {
-                zgfx: codec_zgfx.Decompressor.new(),
+                zgfx: .None,
                 buf_pool: [],
             })
         }
@@ -48,26 +46,51 @@ pub fn Client.enable_graphics(mut c: Client) {
     c.add_channel(drdynvc.CHANNEL_NAME)
 }
 
-/// Rebuilds the MCS channel ID -> static channel name lookup table and cached `rdpsnd_ch`.
+/// Rebuilds the static channel slot MCS IDs and cached `rdpsnd_ch` without heap churn.
 pub fn Client.rebuild_static_by_id(mut c: Client) {
-    c.static_by_id = Map.new()
-    c.rdpsnd_ch = c.channel_id_map.get_cloned(audio.CHANNEL_RDPSND) ?? 0
+    c.rdpsnd_ch = match c.channel_id_map.get_cloned(audio.CHANNEL_RDPSND) {
+        .Some(id) => id
+        .None => 0
+    }
+    let slots: u64 = c.static_channels.slots.len()
+    for i in 0..slots {
+        c.static_channels.slots[i].id = 0
+    }
     c.channel_id_map.for_each { name, id =>
         if name != "global" && name != "user" {
-            if c.static_channels.contains(name) {
-                c.static_by_id.insert(id, name.clone())
+            for i in 0..slots {
+                if c.static_channels.slots[i].name == name {
+                    c.static_channels.slots[i].id = id
+                }
             }
         }
     }
+    let mapped: u64 = 0
+    for i in 0..slots {
+        if c.static_channels.slots[i].id != 0 {
+            mapped += 1
+        }
+    }
+    c.static_channels.mapped = mapped
 }
 
-priv fn lookup_static_channel_name(mut c: Client, channel_id: u16) -> Option<str> {
-    if c.static_by_id.get_cloned(channel_id) is .Some(name) {
-        return .Some(name)
+priv fn lookup_static_channel_index(mut c: Client, channel_id: u16) -> Option<u64> {
+    if channel_id == 0 {
+        return .None
     }
-    if c.static_channels.len() > 0 && c.static_by_id.len() < c.static_channels.len() {
+    let slots: u64 = c.static_channels.slots.len()
+    for i in 0..slots {
+        if c.static_channels.slots[i].id == channel_id {
+            return .Some(i)
+        }
+    }
+    if slots > 0 && c.static_channels.mapped < slots {
         c.rebuild_static_by_id()
-        return c.static_by_id.get_cloned(channel_id)
+        for i in 0..slots {
+            if c.static_channels.slots[i].id == channel_id {
+                return .Some(i)
+            }
+        }
     }
     .None
 }
@@ -126,7 +149,7 @@ priv fn Client.send_svc_chunks(
 pub fn Client.handle_static_channel_data(mut c: Client, channel_id: u16, data: [u8]) -> bool
     needs { wire.Transport, std.Log }
     fails { Error } {
-    let .Some(ch_name) = lookup_static_channel_name(mut c, channel_id) else {
+    let .Some(slot_idx) = lookup_static_channel_index(mut c, channel_id) else {
         return false
     }
     if data.len() < 8 {
@@ -134,29 +157,27 @@ pub fn Client.handle_static_channel_data(mut c: Client, channel_id: u16, data: [
     }
     let raw_total = std.bytes.load_u32_le(data, 0).to_u64()
     if raw_total > MAX_DYNAMIC_MESSAGE {
-        if c.static_channels.remove(ch_name) is .Some(st) {
-            st.buf = std.bytes.Bytes.new()
-            st.total = 0
-            st.active = false
-            c.static_channels.insert(ch_name.clone(), st)
-        }
+        c.static_channels.slots[slot_idx].state = StaticChannelState { buf: std.bytes.Bytes.new() }
+        let ch_name = c.static_channels.slots[slot_idx].name.clone()
         fail Error.ChannelError { msg: "channel $ch_name: PDU length $raw_total exceeds limit" }
     }
     let flags = std.bytes.load_u32_le(data, 4)
     let cf = ((flags >> 16) & 0xFF).to_u8()
     let raw_chunk = data[8..data.len()]
-    let svc_dbuf = std.mem.replace(mut c.svc_decomp_buf, std.bytes.Bytes.new())
     if cf != 0 {
+        let svc_dbuf = std.mem.replace(mut c.svc_decomp_buf, std.bytes.Bytes.new())
         svc_dbuf.clear()
         if (try c.channel_bulk.decompress_into(raw_chunk, cf, mut svc_dbuf)) is .Err(err) {
             restore_reusable_buf(mut c.svc_decomp_buf, move svc_dbuf, MAX_DECOMPRESS_BUF_RETAIN)
             fail Error.Mppc(err)
         }
+        let res = try c.process_static_channel_chunk(slot_idx, flags, raw_total, svc_dbuf.view_of())
+        restore_reusable_buf(mut c.svc_decomp_buf, move svc_dbuf, MAX_DECOMPRESS_BUF_RETAIN)
+        res?
+    } else {
+        let res = try c.process_static_channel_chunk(slot_idx, flags, raw_total, raw_chunk)
+        res?
     }
-    let chunk: [u8] = if cf != 0 { svc_dbuf.view_of() } else { raw_chunk }
-    let res = try c.process_static_channel_chunk(move ch_name, flags, raw_total, chunk)
-    restore_reusable_buf(mut c.svc_decomp_buf, move svc_dbuf, MAX_DECOMPRESS_BUF_RETAIN)
-    res?
 }
 
 priv fn log_or_propagate_channel_err(label: str, move err: Error)
@@ -172,102 +193,118 @@ priv fn log_or_propagate_channel_err(label: str, move err: Error)
 
 priv fn Client.process_static_channel_chunk(
     mut c: Client,
-    move ch_name: str,
+    slot_idx: u64,
     flags: u32,
     raw_total: u64,
     chunk: [u8],
 ) -> bool needs { wire.Transport, std.Log } fails { Error } {
-    let .Some(st) = c.static_channels.remove(ch_name) else {
+    if slot_idx >= c.static_channels.slots.len() {
         return false
     }
-
+    let is_drdynvc = c.static_channels.slots[slot_idx].name == drdynvc.CHANNEL_NAME
     let first = (flags & CHANNEL_FLAG_FIRST) != 0
     let last = (flags & CHANNEL_FLAG_LAST) != 0
 
     if first && last {
-        st.buf.clear()
-        st.total = 0
-        st.active = false
-        c.static_channels.insert(ch_name.clone(), st)
+        reset_static_channel(mut c.static_channels.slots[slot_idx].state)
         if chunk.len() < raw_total {
+            let ch_name = c.static_channels.slots[slot_idx].name.clone()
             fail Error.ChannelError {
                 msg: "channel $ch_name: truncated PDU (got ${chunk.len()}, want $raw_total)",
             }
         }
         let pdu_bytes = chunk[0..raw_total]
-        if ch_name == drdynvc.CHANNEL_NAME {
+        if is_drdynvc {
             let drd_res = try c.handle_drdynvc(pdu_bytes)
             if move drd_res is .Err(err) {
                 log_or_propagate_channel_err("DRDYNVC", move err)?
             }
         } else {
+            let ev_name = c.static_channels.slots[slot_idx].name.clone()
+            let ev_data = copy_slice_vec(pdu_bytes)
             push_event(mut c, .StaticChannelData {
-                name: ch_name,
-                data: copy_slice_vec(pdu_bytes),
+                name: ev_name,
+                data: ev_data,
             })
         }
         return true
     }
 
     if first {
-        st.total = raw_total
-        st.active = true
+        c.static_channels.slots[slot_idx].state.total = raw_total
+        c.static_channels.slots[slot_idx].state.active = true
         let init_cap = if raw_total < MAX_CHANNEL_BUF_RETAIN { raw_total } else { MAX_CHANNEL_BUF_RETAIN }
-        st.buf.clear()
-        st.buf.reserve(init_cap)
-    } else if !st.active {
-        c.static_channels.insert(ch_name.clone(), st)
-        std.Log.debug("Virtual channel $ch_name: ignoring orphan chunk (flags=$flags)")
+        c.static_channels.slots[slot_idx].state.buf.clear()
+        c.static_channels.slots[slot_idx].state.buf.reserve(init_cap)
+    } else if !c.static_channels.slots[slot_idx].state.active {
+        if std.Log.enabled(.Debug, "") {
+            let ch_name = c.static_channels.slots[slot_idx].name.clone()
+            std.Log.debug("Virtual channel $ch_name: ignoring orphan chunk (flags=$flags)")
+        }
         return true
     }
 
-    let buf_limit = if st.total > 0 {
-        let with_pad = st.total + MAX_CHANNEL_CHUNK_PADDING
+    let total = c.static_channels.slots[slot_idx].state.total
+    let buf_limit = if total > 0 {
+        let with_pad = total + MAX_CHANNEL_CHUNK_PADDING
         if with_pad < MAX_DYNAMIC_MESSAGE { with_pad } else { MAX_DYNAMIC_MESSAGE }
     } else {
         MAX_DYNAMIC_MESSAGE
     }
-    if chunk.len() > buf_limit - st.buf.len() {
-        st.buf = std.bytes.Bytes.new()
-        st.total = 0
-        st.active = false
-        c.static_channels.insert(ch_name.clone(), st)
+    let cur_len = c.static_channels.slots[slot_idx].state.buf.len()
+    if chunk.len() > buf_limit - cur_len {
+        c.static_channels.slots[slot_idx].state = StaticChannelState { buf: std.bytes.Bytes.new() }
+        let ch_name = c.static_channels.slots[slot_idx].name.clone()
         fail Error.ChannelError {
             msg: "channel $ch_name: reassembled PDU exceeds limit $buf_limit bytes",
         }
     }
     if chunk.len() > 0 {
-        st.buf.push_bytes(chunk)
+        c.static_channels.slots[slot_idx].state.buf.push_bytes(chunk)
     }
 
     if last {
-        if st.buf.len() < st.total {
-            let got = st.buf.len()
-            let want = st.total
-            reset_static_channel(mut st)
-            c.static_channels.insert(ch_name.clone(), st)
+        let got = c.static_channels.slots[slot_idx].state.buf.len()
+        let want = c.static_channels.slots[slot_idx].state.total
+        if got < want {
+            reset_static_channel(mut c.static_channels.slots[slot_idx].state)
+            let ch_name = c.static_channels.slots[slot_idx].name.clone()
             fail Error.ChannelError {
                 msg: "channel $ch_name: truncated reassembled PDU (got $got, want $want)",
             }
         }
-        let completed = copy_slice_vec(st.buf.view_range(0, st.total))
-        reset_static_channel(mut st)
-        c.static_channels.insert(ch_name.clone(), st)
-        if ch_name == drdynvc.CHANNEL_NAME {
-            let drd_res = try c.handle_drdynvc(completed)
+        if is_drdynvc {
+            // Move reassembly state out so handle_drdynvc can borrow `c` mutably while
+            // reading the completed PDU directly from the retained buffer (no copy).
+            let st = std.mem.replace(
+                mut c.static_channels.slots[slot_idx].state,
+                StaticChannelState { buf: std.bytes.Bytes.new() },
+            )
+            let completed_total = st.total
+            let drd_res = try c.handle_drdynvc(st.buf.view_range(0, completed_total))
+            c.static_channels.slots[slot_idx].state = st
+            reset_static_channel(mut c.static_channels.slots[slot_idx].state)
             if move drd_res is .Err(err) {
                 log_or_propagate_channel_err("DRDYNVC", move err)?
             }
         } else {
+            let st = std.mem.replace(
+                mut c.static_channels.slots[slot_idx].state,
+                StaticChannelState { buf: std.bytes.Bytes.new() },
+            )
+            let completed_total = st.total
+            let ev_data = copy_slice_vec(st.buf.view_range(0, completed_total))
+            c.static_channels.slots[slot_idx].state = st
+            reset_static_channel(mut c.static_channels.slots[slot_idx].state)
+            let ev_name = c.static_channels.slots[slot_idx].name.clone()
             push_event(mut c, .StaticChannelData {
-                name: ch_name,
-                data: completed,
+                name: ev_name,
+                data: ev_data,
             })
         }
         return true
     }
 
-    c.static_channels.insert(ch_name, st)
     true
 }
 
@@ -349,6 +386,12 @@ priv fn Client.evict_dynamic_channel_id(mut c: Client, channel_id: u32) {
             c.display_control.gfx_reasm = std.bytes.Bytes.new()
         } else {
             c.display_control.gfx_reasm.clear()
+        }
+        // Drop ZGFX history on close; handle_graphics_data lazily reinitializes it if reopened.
+        let gslot = std.mem.replace(mut c.graphics, .None)
+        if move gslot is .Some(g) {
+            g.zgfx = .None
+            c.graphics = .Some(g)
         }
         push_event(mut c, .GraphicsClosed)
     }
@@ -717,10 +760,15 @@ priv fn Client.send_dynamic_raw(mut c: Client, dyn_ch_id: u32, data: [u8])
 }
 
 /// Resets ZGFX history in place when the server reopens the EGFX channel.
+/// A never-initialized lazy decompressor stays `.None` (no allocation).
 pub fn Client.reset_graphics(mut c: Client) {
     let slot = std.mem.replace(mut c.graphics, .None)
     if move slot is .Some(g) {
-        g.zgfx.reset()
+        let zslot = std.mem.replace(mut g.zgfx, .None)
+        if move zslot is .Some(z) {
+            z.reset()
+            g.zgfx = .Some(z)
+        }
         c.graphics = .Some(g)
     }
 }
@@ -754,7 +802,13 @@ pub fn Client.handle_graphics_data(mut c: Client, data: [u8])
         .Err(_) => std.bytes.Bytes.new()
     }
     out.clear()
-    let res = try g.zgfx.decompress_into(data, mut out)
+    let zslot = std.mem.replace(mut g.zgfx, .None)
+    let z = match move zslot {
+        .Some(existing) => existing
+        .None => codec_zgfx.Decompressor.new()
+    }
+    let res = try z.decompress_into(data, mut out)
+    g.zgfx = .Some(z)
     c.graphics = .Some(g)
     match res {
         .Ok(_) => {

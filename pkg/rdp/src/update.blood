@@ -46,9 +46,7 @@ pub fn Client.decompress_fastpath(mut c: Client, data: [u8]) -> Vec<u8> fails { 
 priv fn Client.decompress_fastpath_multi(mut c: Client, data: [u8]) -> Vec<u8> fails { Error } {
     let pos: u64 = 0
     let has_out = false
-    c.fp_out_buf.clear()
-    let fp_dbuf = std.mem.replace(mut c.fp_decomp_buf, std.bytes.Bytes.new())
-    defer { restore_reusable_buf(mut c.fp_decomp_buf, move fp_dbuf, MAX_DECOMPRESS_BUF_RETAIN) }
+    let out = std.bytes.Bytes.new()
 
     while pos < data.len() {
         let rem = data[pos..data.len()]
@@ -58,58 +56,57 @@ priv fn Client.decompress_fastpath_multi(mut c: Client, data: [u8]) -> Vec<u8> f
         }
         if (hdr.compression & fastpath.COMPRESSION_USED) == 0 {
             if has_out {
-                c.fp_out_buf.push_bytes(rem[0..n])
+                out.push_bytes(rem[0..n])
             }
             pos += n
             continue
         }
-        fp_dbuf.clear()
-        if (try c.bulk.decompress_into(rem[p_start..p_end], hdr.compression_flags, mut fp_dbuf)) is .Err(err) {
-            fail Error.Mppc(err)
-        }
-        if fp_dbuf.len() > 0xFFFF {
-            fail Error.FastPath(fastpath.Error.TooBigPacket { length: fp_dbuf.len() })
-        }
         if !has_out {
-            c.fp_out_buf.reserve(data.len() * 2)
+            out.reserve(data.len() * 2)
             if pos > 0 {
-                c.fp_out_buf.push_bytes(data[0..pos])
+                out.push_bytes(data[0..pos])
             }
             has_out = true
         }
-        c.fp_out_buf.push_byte(rem[0] & ~0xC0)
-        c.fp_out_buf.push_u16_le(fp_dbuf.len().to_u16())
-        if fp_dbuf.len() > 0 {
-            c.fp_out_buf.push_bytes(fp_dbuf.view_of())
+        let hdr_pos = out.len()
+        out.push_byte(rem[0] & ~0xC0)
+        out.push_u16_le(0)
+        let decomp_len = match (try c.bulk.decompress_into(rem[p_start..p_end], hdr.compression_flags, mut out)) {
+            .Ok(v) => v
+            .Err(err) => fail Error.Mppc(err)
         }
+        if decomp_len > 0xFFFF {
+            fail Error.FastPath(fastpath.Error.TooBigPacket { length: decomp_len })
+        }
+        out.put_u16_le(hdr_pos + 1, decomp_len.to_u16())
         pos += n
     }
 
     if !has_out {
         return copy_slice_vec(data)
     }
-    let out = copy_slice_vec(c.fp_out_buf.view_of())
-    if c.fp_out_buf.cap() > MAX_DECOMPRESS_BUF_RETAIN {
-        c.fp_out_buf = std.bytes.Bytes.new()
-    } else {
-        c.fp_out_buf.clear()
-    }
-    out
+    std.bytes.Bytes.into_vec(move out)
 }
 
-/// Decompresses a slow-path `PDUTYPE_DATAPDU` body if MPPC-compressed, sharing
-/// `c.bulk` history with fast-path updates.
-pub fn Client.decompress_slowpath(mut c: Client, data: [u8]) -> Vec<u8> fails { Error } {
+priv fn slowpath_needs_decompress(data: [u8]) -> bool {
     if data.len() < SHARE_DATA_HEADER_LEN || (std.bytes.load_u16_le(data, 2) & 0x0F) != 7 {
-        return copy_slice_vec(data)
+        return false
     }
-    let flags = data[15]
-    if flags == 0 {
-        return copy_slice_vec(data)
+    data[15] != 0
+}
+
+priv fn Client.decompress_slowpath_into(
+    mut c: Client,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    out.clear()
+    if !slowpath_needs_decompress(data) {
+        out.push_bytes(data)
+        return
     }
-    let out = std.bytes.Bytes.with_capacity(data.len())
     out.push_bytes(data[0..SHARE_DATA_HEADER_LEN])
-    let decomp_len = match (try c.bulk.decompress_into(data[SHARE_DATA_HEADER_LEN..data.len()], flags, mut out)) {
+    let decomp_len = match (try c.bulk.decompress_into(data[SHARE_DATA_HEADER_LEN..data.len()], data[15], mut out)) {
         .Ok(v) => v
         .Err(err) => fail Error.Mppc(err)
     }
@@ -122,6 +119,16 @@ pub fn Client.decompress_slowpath(mut c: Client, data: [u8]) -> Vec<u8> fails { 
     out.put_u16_le(0, need.to_u16())
     out.set(15, 0)
     out.put_u16_le(16, 0)
+}
+
+/// Decompresses a slow-path `PDUTYPE_DATAPDU` body if MPPC-compressed, sharing
+/// `c.bulk` history with fast-path updates.
+pub fn Client.decompress_slowpath(mut c: Client, data: [u8]) -> Vec<u8> fails { Error } {
+    if !slowpath_needs_decompress(data) {
+        return copy_slice_vec(data)
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    c.decompress_slowpath_into(data, mut out)?
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -160,12 +167,16 @@ pub fn Client.handle_slowpath_data(mut c: Client, channel_id: u16, data: [u8]) -
         fail Error.Pdu(pdu.Error.Truncated { need: 6, got: data.len(), context: "ShareControlHeader" })
     }
     let pdu_type = pdu.Type.from_u16(std.bytes.load_u16_le(data, 2))
-    std.Log.debug("x224 channel=$channel_id pduType=${pdu_type.to_u16()}")
+    if std.Log.enabled(.Debug, "") {
+        std.Log.debug("x224 channel=$channel_id pduType=${pdu_type.to_u16()}")
+    }
     if pdu_type.is_deactivate_all() {
         fail Error.Pdu(pdu.Error.DeactivateAll)
     }
     if !(pdu_type is .Data) {
-        std.Log.debug("Slow-path: ignoring non-data pduType=${pdu_type.to_u16()}")
+        if std.Log.enabled(.Debug, "") {
+            std.Log.debug("Slow-path: ignoring non-data pduType=${pdu_type.to_u16()}")
+        }
         return .None
     }
     if data.len() < SHARE_DATA_HEADER_LEN {
@@ -210,7 +221,9 @@ pub fn Client.handle_slowpath_data(mut c: Client, channel_id: u16, data: [u8]) -
 pub fn Client.process_x224_payload(mut c: Client, channel_id: u16, payload: [u8]) -> Option<Update>
     needs { wire.Transport, std.sys.Clock, std.Log }
     fails { Error } {
-    std.Log.debug("x224 on channel $channel_id")
+    if std.Log.enabled(.Debug, "") {
+        std.Log.debug("x224 on channel $channel_id")
+    }
 
     if c.rdpsnd_ch == 0 && c.audio.is_some() {
         if c.channel_id_map.get_cloned(audio.CHANNEL_RDPSND) is .Some(id) && id != 0 {
@@ -239,8 +252,14 @@ pub fn Client.process_x224_payload(mut c: Client, channel_id: u16, payload: [u8]
         return .None
     }
 
-    let decomp = c.decompress_slowpath(payload)?
-    c.handle_slowpath_data(channel_id, decomp)?
+    if slowpath_needs_decompress(payload) {
+        let decomp = std.mem.replace(mut c.slowpath_decomp_buf, std.bytes.Bytes.new())
+        defer { restore_reusable_buf(mut c.slowpath_decomp_buf, move decomp, MAX_DECOMPRESS_BUF_RETAIN) }
+        c.decompress_slowpath_into(payload, mut decomp)?
+        c.handle_slowpath_data(channel_id, decomp.view_of())?
+    } else {
+        c.handle_slowpath_data(channel_id, payload)?
+    }
 }
 
 // Decode one transport frame. Both public receive APIs share this path, including
@@ -254,9 +273,19 @@ priv fn Client.read_one_update(mut c: Client) -> Option<Update>
     let rx = std.mem.replace(mut c.rx_buf, std.bytes.Bytes.new())
     defer { restore_reusable_buf(mut c.rx_buf, move rx, MAX_DECOMPRESS_BUF_RETAIN) }
     if proto.is_x224() {
-        let ch_id = c.receive_mcs_into(mut rx)?
+        c.receive_tpkt_into(mut rx)?
+        let (x224_off, x224_end) = match (try x224.decode_data_header(rx.view_of())) {
+            .Ok((_, off)) => (off, rx.len())
+            .Err(err) => fail Error.X224(err)
+        }
+        let pkt = rx.view_range(x224_off, x224_end)
+        let (ch_id, p_off, p_len) = match (try mcs.decode_send_data_indication(pkt)) {
+            .Ok(v) => v
+            .Err(err) => fail Error.Mcs(err)
+        }
+        let payload = pkt[p_off..(p_off + p_len)]
         return try {
-            c.process_x224_payload(ch_id, rx.view_of())?
+            c.process_x224_payload(ch_id, payload)?
         } catch {
             Error.Pdu(pdu.Error.DeactivateAll) => {
                 c.reactivate()?
