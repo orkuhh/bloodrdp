@@ -309,3 +309,323 @@ test "audio channel state machine handles wave, confirm, formats, training, and 
         && formats.len() == 1
         && formats[0].format_tag == FORMAT_PCM
 }
+
+priv fn expected_pcm_scalar(data: [u8], bps: u16, channels: u16, vol: u32) -> Vec<u8> {
+    let n = data.len()
+    let stereo = channels >= 2
+    let vol_left = (vol & 0xFFFF).to_u16()
+    let vol_right = (vol >> 16).to_u16()
+    let out = std.bytes.Bytes.with_capacity(n)
+    if bps == 16 {
+        let even_len = n - (n & 1)
+        let idx: u64 = 0
+        while idx < even_len {
+            let gain = if stereo && (idx & 2) != 0 { vol_right } else { vol_left }
+            let s = std.bytes.load_u16_le(data, idx)
+            out.push_u16_le(scale_i16_sample(s, gain))
+            idx += 2
+        }
+        if even_len < n {
+            out.push_byte(data[even_len])
+        }
+    } else {
+        for idx in 0..n {
+            let gain = if stereo && (idx & 1) == 1 { vol_right } else { vol_left }
+            out.push_byte(scale_u8_sample(data[idx], gain))
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "apply_pcm_volume exhaustive 16-bit parity over all 65536 signed values" {
+    let gains: [u16; 9] = [0, 1, 2, 0x4000, 0x7FFF, 0x8000, 0xC000, 0xFFFE, 0xFFFF]
+    let pcm16 = std.bytes.Bytes.with_capacity(65536 * 2)
+    let pcm16_st = std.bytes.Bytes.with_capacity(65536 * 4)
+    for i in 0..65536u64 {
+        let v = i.to_u16()
+        pcm16.push_u16_le(v)
+        pcm16_st.push_u16_le(v)
+        pcm16_st.push_u16_le(v)
+    }
+    let dst = std.bytes.Bytes.with_capacity(pcm16_st.len())
+
+    for gain in gains {
+        // Mono: every i16 value scaled by gain (right channel must be ignored).
+        let mono_vol = gain.to_u32() | (0x1234u32 << 16)
+        let mono_scaled = apply_pcm_volume_into(mut dst, pcm16.view_of(), 16, 1, mono_vol)
+        let mono_got = if mono_scaled { dst.view_of() } else { pcm16.view_of() }
+        assert mono_got.len() == pcm16.len()
+        for i in 0..65536u64 {
+            let want = scale_i16_sample(i.to_u16(), gain)
+            let got = std.bytes.load_u16_le(mono_got, i * 2)
+            assert got == want
+        }
+    }
+
+    // Stereo symmetric and asymmetric gain pairs. Each value appears in both channels.
+    let lefts: [u16; 17] = [
+        0, 1, 2, 0x4000, 0x7FFF, 0x8000, 0xC000, 0xFFFE, 0xFFFF,
+        0xFFFF, 0x8000, 0x8000, 0x0000, 0x0000, 0x8000, 0x4000, 0xC000,
+    ]
+    let rights: [u16; 17] = [
+        0, 1, 2, 0x4000, 0x7FFF, 0x8000, 0xC000, 0xFFFE, 0xFFFF,
+        0x8000, 0xFFFF, 0xC000, 0xFFFF, 0x8000, 0x0000, 0xC000, 0x4000,
+    ]
+    for k in 0..17u64 {
+        let vl = lefts[k]
+        let vr = rights[k]
+        let vol = vl.to_u32() | (vr.to_u32() << 16)
+        let scaled = apply_pcm_volume_into(mut dst, pcm16_st.view_of(), 16, 2, vol)
+        let got = if scaled { dst.view_of() } else { pcm16_st.view_of() }
+        assert got.len() == pcm16_st.len()
+        for i in 0..65536u64 {
+            let want_l = scale_i16_sample(i.to_u16(), vl)
+            let want_r = scale_i16_sample(i.to_u16(), vr)
+            assert std.bytes.load_u16_le(got, i * 4) == want_l
+            assert std.bytes.load_u16_le(got, i * 4 + 2) == want_r
+        }
+    }
+}
+
+test "apply_pcm_volume exhaustive 8-bit parity over all 256 values" {
+    let gains: [u16; 9] = [0, 1, 2, 0x4000, 0x7FFF, 0x8000, 0xC000, 0xFFFE, 0xFFFF]
+    let pcm8 = std.bytes.Bytes.with_capacity(256)
+    let pcm8_st = std.bytes.Bytes.with_capacity(512)
+    for i in 0..256u64 {
+        let v = i.to_u8()
+        pcm8.push_byte(v)
+        pcm8_st.push_byte(v)
+        pcm8_st.push_byte(v)
+    }
+    let dst = std.bytes.Bytes.with_capacity(512)
+
+    for gain in gains {
+        let mono_vol = gain.to_u32() | (0x1234u32 << 16)
+        let mono_scaled = apply_pcm_volume_into(mut dst, pcm8.view_of(), 8, 1, mono_vol)
+        let mono_got = if mono_scaled { dst.view_of() } else { pcm8.view_of() }
+        assert mono_got.len() == pcm8.len()
+        for i in 0..256u64 {
+            assert mono_got[i] == scale_u8_sample(i.to_u8(), gain)
+        }
+    }
+
+    let lefts: [u16; 17] = [
+        0, 1, 2, 0x4000, 0x7FFF, 0x8000, 0xC000, 0xFFFE, 0xFFFF,
+        0xFFFF, 0x8000, 0x8000, 0x0000, 0x0000, 0x8000, 0x4000, 0xC000,
+    ]
+    let rights: [u16; 17] = [
+        0, 1, 2, 0x4000, 0x7FFF, 0x8000, 0xC000, 0xFFFE, 0xFFFF,
+        0x8000, 0xFFFF, 0xC000, 0xFFFF, 0x8000, 0x0000, 0xC000, 0x4000,
+    ]
+    for k in 0..17u64 {
+        let vl = lefts[k]
+        let vr = rights[k]
+        let vol = vl.to_u32() | (vr.to_u32() << 16)
+        let scaled = apply_pcm_volume_into(mut dst, pcm8_st.view_of(), 8, 2, vol)
+        let got = if scaled { dst.view_of() } else { pcm8_st.view_of() }
+        assert got.len() == pcm8_st.len()
+        for i in 0..256u64 {
+            let v = i.to_u8()
+            assert got[i * 2] == scale_u8_sample(v, vl)
+            assert got[i * 2 + 1] == scale_u8_sample(v, vr)
+        }
+    }
+}
+
+test "apply_pcm_volume handles odd, unaligned, and tail lengths byte-exactly" {
+    let lens: [u64; 15] = [0, 1, 2, 3, 4, 5, 15, 16, 17, 31, 32, 33, 63, 64, 65]
+    let bps_list: [u16; 2] = [8, 16]
+    let ch_list: [u16; 2] = [1, 2]
+    let vols: [u32; 5] = [
+        0x8000u32 | (0xC000u32 << 16),
+        0x0000u32 | (0x0000u32 << 16),
+        0xFFFFu32 | (0x8000u32 << 16),
+        0x8000u32 | (0xFFFFu32 << 16),
+        0x4000u32 | (0xFFFEu32 << 16),
+    ]
+    let src = std.bytes.Bytes.with_capacity(65)
+    for i in 0..65u64 {
+        src.push_byte(((i * 37 + 11) & 0xFF).to_u8())
+    }
+    let dst = std.bytes.Bytes.with_capacity(1024)
+    for len in lens {
+        let data = src.view_of()[0..len]
+        for bps in bps_list {
+            for ch in ch_list {
+                for vol in vols {
+                    let want = expected_pcm_scalar(data, bps, ch, vol)
+                    let scaled = apply_pcm_volume_into(mut dst, data, bps, ch, vol)
+                    if scaled {
+                        assert dst.len() == want.len()
+                        assert dst.view_of().eq(want.view_of())
+                    } else {
+                        assert data.eq(want.view_of())
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "channel defragmenter reserves bounded capacity and reassembles 20 chunks" {
+    let d = ChannelDefragmenter.new()
+    let msg = std.bytes.Bytes.with_capacity(20 * 37)
+    for i in 0..(20 * 37) {
+        msg.push_byte((i % 251).to_u8())
+    }
+    let total = msg.len().to_u32()
+    let chunk_size: u64 = 37
+    let pos: u64 = 0
+    for c in 0..20u64 {
+        let flags = (if c == 0 { CHANNEL_FLAG_FIRST } else { 0u32 })
+            | (if c == 19 { CHANNEL_FLAG_LAST } else { 0u32 })
+        let hdr = ChannelPduHeader { length: total, flags }
+        let res = d.process(hdr, msg.view_of()[pos..pos + chunk_size])
+        if c == 19 {
+            assert res is .Some(out) && out.view_of().eq(msg.view_of())
+            assert !d.is_receiving()
+            assert d.buffered_len() == 0
+        } else {
+            assert res.is_none()
+            assert d.is_receiving()
+            assert d.buffered_len() == pos + chunk_size
+        }
+        pos += chunk_size
+    }
+
+    // Malicious huge declared length must not preallocate more than the cap.
+    let huge = ChannelPduHeader {
+        length: MAX_CHANNEL_MESSAGE_SIZE.to_u32(),
+        flags: CHANNEL_FLAG_FIRST,
+    }
+    let small: [u8; 32] = [0x5A; 32]
+    assert d.process(huge, small).is_none()
+    assert d.is_receiving()
+    assert d.buffered_len() == 32
+    assert d.buf.cap() <= MAX_DEFRAG_PREALLOC
+    // Completing with a mismatched total drops the partial message.
+    let huge_last = ChannelPduHeader {
+        length: MAX_CHANNEL_MESSAGE_SIZE.to_u32(),
+        flags: CHANNEL_FLAG_LAST,
+    }
+    assert d.process(huge_last, small).is_none()
+    assert !d.is_receiving()
+    assert d.buffered_len() == 0
+
+    // Subsequent fragmented message still reassembles correctly.
+    assert d.process(
+        ChannelPduHeader { length: 6, flags: CHANNEL_FLAG_FIRST },
+        b"abc",
+    ).is_none()
+    let out = d.process(
+        ChannelPduHeader { length: 6, flags: CHANNEL_FLAG_LAST },
+        b"def",
+    )
+    assert out is .Some(v) && v.view_of().eq(b"abcdef")
+}
+
+priv fn make_wave2_test_channel(fmt: Format) -> Channel {
+    let c = Channel.new()
+    c.set_client_formats([fmt.clone()])
+    c.volume_left = 0x8000
+    c.volume_right = 0xC000
+    c
+}
+
+test "fragmented wave2 channel packets match complete path byte-for-byte" {
+    let payload = std.bytes.Bytes.with_capacity(4096)
+    for i in 0..4096u64 {
+        payload.push_byte(((i * 37 + 11) & 0xFF).to_u8())
+    }
+    let body = std.bytes.Bytes.with_capacity(12 + payload.len())
+    body.push_u16_le(0x4321)
+    body.push_u16_le(0)
+    body.push_byte(9)
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_u32_le(0)
+    body.push_bytes(payload.view_of())
+
+    let complete_pdu = build_channel_pdu(MSG_WAVE2, body.view_of())?
+    let channel_payload = std.bytes.Bytes.with_capacity(4 + body.len())
+    channel_payload.push_byte(MSG_WAVE2)
+    channel_payload.push_byte(0)
+    channel_payload.push_u16_le(body.len().to_u16())
+    channel_payload.push_bytes(body.view_of())
+
+    let fmt = Format {
+        format_tag: FORMAT_PCM,
+        channels: 2,
+        samples_per_sec: 44100,
+        avg_bytes_per_sec: 176400,
+        block_align: 4,
+        bits_per_sample: 16,
+        extra_data: [],
+    }
+    let ch_complete = make_wave2_test_channel(fmt)
+    let step_complete = ch_complete.handle_channel_data(complete_pdu)?
+    let data_complete = match step_complete.event {
+        .WaveData { data, .. } => data
+        _ => []
+    }
+    assert data_complete.len() == 4096
+
+    let split_sizes: [u64; 2] = [channel_payload.len() / 2, (channel_payload.len() + 19) / 20]
+    for split_idx in 0..2u64 {
+        let chunk_size = split_sizes[split_idx]
+        let ch = make_wave2_test_channel(fmt)
+        let pos: u64 = 0
+        while pos < channel_payload.len() {
+            let end = if pos + chunk_size < channel_payload.len() {
+                pos + chunk_size
+            } else {
+                channel_payload.len()
+            }
+            let flags = (if pos == 0 { CHANNEL_FLAG_FIRST } else { 0u32 })
+                | (if end == channel_payload.len() { CHANNEL_FLAG_LAST } else { 0u32 })
+            let pkt = std.bytes.Bytes.with_capacity(8 + (end - pos))
+            pkt.push_u32_le(channel_payload.len().to_u32())
+            pkt.push_u32_le(flags)
+            pkt.push_bytes(channel_payload.view_of()[pos..end])
+            let step = ch.handle_channel_data(pkt.view_of())?
+            if end == channel_payload.len() {
+                assert step.event is .WaveData { data, format, timestamp, block_no }
+                    && data.view_of().eq(data_complete.view_of())
+                    && format.channels == 2
+                    && timestamp == 0x4321
+                    && block_no == 9
+                assert step.outgoing.len() == 1
+            } else {
+                assert step.event is .Pending
+            }
+            pos = end
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_apply_pcm_volume(
+    mut dst: std.bytes.Bytes,
+    data: [u8],
+    bps: u16,
+    ch: u16,
+    vol: u32,
+) -> bool {
+    apply_pcm_volume_into(mut dst, data, bps, ch, vol)
+}
+
+test "steady-state apply_pcm_volume_into allocates zero heap bytes on pre-sized dst" {
+    let src = std.bytes.Bytes.with_capacity(4096)
+    for i in 0..4096u64 {
+        src.push_byte(((i * 53 + 7) & 0xFF).to_u8())
+    }
+    let dst = std.bytes.Bytes.with_capacity(4096)
+    assert zero_alloc_apply_pcm_volume(mut dst, src.view_of(), 16, 2, 0x8000u32 | (0xC000u32 << 16))
+    assert zero_alloc_apply_pcm_volume(mut dst, src.view_of(), 16, 1, 0x8000u32 | (0xC000u32 << 16))
+    assert zero_alloc_apply_pcm_volume(mut dst, src.view_of(), 8, 2, 0x8000u32 | (0xC000u32 << 16))
+    assert zero_alloc_apply_pcm_volume(mut dst, src.view_of(), 8, 1, 0x8000u32 | (0xC000u32 << 16))
+    assert zero_alloc_apply_pcm_volume(mut dst, src.view_of(), 16, 2, 0)
+    assert zero_alloc_apply_pcm_volume(mut dst, src.view_of(), 8, 2, 0)
+    assert !zero_alloc_apply_pcm_volume(mut dst, src.view_of(), 16, 2, 0xFFFFFFFF)
+}

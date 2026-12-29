@@ -13,7 +13,8 @@ pub const CHANNEL_FLAG_PACKET_FLUSHED: u32 = 0x00800000
 /// Maximum allowed size of a reassembled static virtual channel message (16 MiB).
 pub const MAX_CHANNEL_MESSAGE_SIZE: u64 = 16 * 1024 * 1024
 
-priv const MAX_REUSED_BUF_BYTES: u64 = 64 * 1024
+/// Upper bound on capacity preallocated from an untrusted `FIRST` declared length.
+priv const MAX_DEFRAG_PREALLOC: u64 = 256 * 1024
 
 /// 8-byte static virtual channel PDU header (MS-RDPBCGR 2.2.6.1).
 @derive(Copy, Eq, Show)
@@ -132,6 +133,10 @@ pub fn ChannelDefragmenter.process(
             d.receiving = false
             return .None
         }
+        let prealloc = if declared < MAX_DEFRAG_PREALLOC { declared } else { MAX_DEFRAG_PREALLOC }
+        if prealloc > 0 {
+            d.buf.reserve(prealloc)
+        }
         d.total_len = declared
         d.receiving = true
     }
@@ -157,16 +162,68 @@ pub fn ChannelDefragmenter.process(
             d.buf.clear()
             return .None
         }
-        let out = std.bytes.Bytes.with_capacity(d.buf.len())
-        if d.buf.len() > 0 {
-            out.push_bytes(d.buf.view_of())
+        let taken = std.mem.replace(mut d.buf, std.bytes.Bytes.new())
+        return .Some(std.bytes.Bytes.into_vec(move taken))
+    }
+    .None
+}
+
+/// Internal reassembly path that keeps the completed message in `d.buf` for zero-copy use.
+/// Returns the completed message length when `d.buf[0..len]` is ready.
+priv fn ChannelDefragmenter.process_into_buffer(
+    mut d: ChannelDefragmenter,
+    hdr: ChannelPduHeader,
+    data: [u8],
+) -> Option<u64> {
+    let declared = hdr.length.to_u64()
+    if hdr.is_complete() {
+        d.buf.clear()
+        if declared > data.len() {
+            return .None
         }
-        if d.buf.cap() > MAX_REUSED_BUF_BYTES {
-            d.buf = std.bytes.Bytes.new()
-        } else {
+        let take = if declared > 0 && declared < data.len() { declared } else { data.len() }
+        if take > 0 {
+            d.buf.push_bytes(data[0..take])
+        }
+        return .Some(d.buf.len())
+    }
+    if hdr.is_first() {
+        d.buf.clear()
+        if declared > MAX_CHANNEL_MESSAGE_SIZE {
+            d.total_len = 0
+            d.receiving = false
+            return .None
+        }
+        let prealloc = if declared < MAX_DEFRAG_PREALLOC { declared } else { MAX_DEFRAG_PREALLOC }
+        if prealloc > 0 {
+            d.buf.reserve(prealloc)
+        }
+        d.total_len = declared
+        d.receiving = true
+    }
+    if !d.receiving {
+        return .None
+    }
+    let limit = if d.total_len > 0 && d.total_len < MAX_CHANNEL_MESSAGE_SIZE {
+        d.total_len
+    } else {
+        MAX_CHANNEL_MESSAGE_SIZE
+    }
+    let cur = d.buf.len()
+    if data.len() > limit - cur {
+        d.reset()
+        return .None
+    }
+    d.buf.push_bytes(data)
+    if hdr.is_last() {
+        let total = d.total_len
+        d.total_len = 0
+        d.receiving = false
+        if total > 0 && d.buf.len() != total {
             d.buf.clear()
+            return .None
         }
-        return .Some(std.bytes.Bytes.into_vec(move out))
+        return .Some(d.buf.len())
     }
     .None
 }
@@ -281,11 +338,16 @@ priv fn same_format_key(a: Format, b: Format) -> bool {
 }
 
 priv fn build_wave_confirm_pdu(timestamp: u16, block_no: u8) -> Vec<u8> {
-    let body = encode_wave_confirm(timestamp, block_no)
-    match (try build_channel_pdu(MSG_WAVE_CONFIRM, body.view_of())) {
-        .Ok(v) => v
-        .Err(_) => []
-    }
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u32_le(8)
+    out.push_u32_le(CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST)
+    out.push_byte(MSG_WAVE_CONFIRM)
+    out.push_byte(0)
+    out.push_u16_le(4)
+    out.push_u16_le(timestamp)
+    out.push_byte(block_no)
+    out.push_byte(0)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn lookup_format(c: Channel, format_no: u16) -> Option<Format> {
@@ -432,19 +494,7 @@ priv fn handle_server_formats(mut c: Channel, body: [u8]) -> Step fails { Error 
     }
 }
 
-/// Processes one raw RDPSND static virtual channel packet and returns the resulting
-/// typed `Event` alongside any outbound RDPSND replies to transmit.
-pub fn Channel.handle_channel_data(
-    mut c: Channel,
-    data: [u8],
-) -> Step fails { Error } {
-    if !c.enabled {
-        return Step { event: .Disabled, outgoing: [] }
-    }
-    let (hdr, payload) = parse_channel_data(data)?
-    let .Some(complete) = c.defragmenter.process(hdr, payload) else {
-        return Step { event: .Pending, outgoing: [] }
-    }
+priv fn handle_channel_payload(mut c: Channel, complete: [u8]) -> Step fails { Error } {
     if c.pending_wave is .Some(w) {
         c.pending_wave = .None
         if complete.len() < 4 {
@@ -453,7 +503,7 @@ pub fn Channel.handle_channel_data(
         let pcm = std.bytes.Bytes.with_capacity(complete.len())
         pcm.push_bytes(w.initial_data[..])
         if complete.len() > 4 {
-            pcm.push_bytes(complete.view_of()[4..complete.len()])
+            pcm.push_bytes(complete[4..complete.len()])
         }
         let event = build_wave_event(mut c, pcm.view_of(), w.format_no, w.timestamp, w.block_no)
         let outgoing: Vec<Vec<u8>> = if event is .Ignored {
@@ -466,7 +516,7 @@ pub fn Channel.handle_channel_data(
     if complete.len() < 4 {
         return Step { event: .Ignored, outgoing: [] }
     }
-    let (pdu_hdr, body) = parse_pdu(complete.view_of())?
+    let (pdu_hdr, body) = parse_pdu(complete)?
     let mt = pdu_hdr.msg_type
     if mt == MSG_FORMATS {
         handle_server_formats(mut c, body)?
@@ -506,4 +556,37 @@ pub fn Channel.handle_channel_data(
     } else {
         Step { event: .Unknown { msg_type: mt }, outgoing: [] }
     }
+}
+
+/// Processes one raw RDPSND static virtual channel packet and returns the resulting
+/// typed `Event` alongside any outbound RDPSND replies to transmit.
+pub fn Channel.handle_channel_data(
+    mut c: Channel,
+    data: [u8],
+) -> Step fails { Error } {
+    if !c.enabled {
+        return Step { event: .Disabled, outgoing: [] }
+    }
+    let (hdr, payload) = parse_channel_data(data)?
+    if hdr.is_complete() {
+        c.defragmenter.reset()
+        let declared = hdr.length.to_u64()
+        if declared > payload.len() {
+            return Step { event: .Pending, outgoing: [] }
+        }
+        let take = if declared > 0 && declared < payload.len() { declared } else { payload.len() }
+        return handle_channel_payload(mut c, payload[0..take])?
+    }
+    let .Some(msg_len) = c.defragmenter.process_into_buffer(hdr, payload) else {
+        return Step { event: .Pending, outgoing: [] }
+    }
+    let msg = std.mem.replace(mut c.defragmenter.buf, std.bytes.Bytes.new())
+    let step = handle_channel_payload(mut c, msg.view_of()[0..msg_len])?
+    if msg.cap() > MAX_DEFRAG_PREALLOC {
+        c.defragmenter.buf = std.bytes.Bytes.new()
+    } else {
+        c.defragmenter.buf = msg
+        c.defragmenter.buf.clear()
+    }
+    step
 }

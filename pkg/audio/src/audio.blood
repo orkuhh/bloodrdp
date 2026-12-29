@@ -27,10 +27,156 @@ priv fn scale_u8_sample(sample: u8, gain: u16) -> u8 {
     (((q ^ mask) - mask) + 128).to_u8()
 }
 
+/// Vectorized 16-bit signed sample scaling across 8 lanes, bit-exact with `scale_i16_sample`.
+@inline(always)
+@overflow(wrap)
+priv fn scale_i16x8_vec(s: simd<i32, 8>, gainv: simd<i32, 8>) -> simd<i32, 8> {
+    let s31 = std.simd.i32x8.splat(31)
+    let s16 = std.simd.i32x8.splat(16)
+    let one = std.simd.i32x8.splat(1)
+    let mask = s >> s31
+    let abs_s = (s ^ mask) - mask
+    let p = abs_s * gainv
+    let q = (p + one + (p >> s16)) >> s16
+    (q ^ mask) - mask
+}
+
+/// Vectorized 8-bit centered sample scaling across 8 lanes, bit-exact with `scale_u8_sample`.
+@inline(always)
+@overflow(wrap)
+priv fn scale_u8x8_vec(centered: simd<i32, 8>, gainv: simd<i32, 8>) -> simd<i32, 8> {
+    let s31 = std.simd.i32x8.splat(31)
+    let s16 = std.simd.i32x8.splat(16)
+    let one = std.simd.i32x8.splat(1)
+    let mask = centered >> s31
+    let abs_c = (centered ^ mask) - mask
+    let p = abs_c * gainv
+    let q = (p + one + (p >> s16)) >> s16
+    (q ^ mask) - mask
+}
+
+/// Loads 8 little-endian `i16` samples and scales them in 32-bit lanes.
+@inline(always)
+priv fn scale_i16x8_at(data: [u8], at: u64, gainv: simd<i32, 8>) -> simd<i32, 8> {
+    let raw = std.simd.i16x8.load(data, at)
+    let s = std.simd.i32x8.widen_i16(raw)
+    scale_i16x8_vec(s, gainv)
+}
+
+/// Packs the low 16 bits of 8 scaled 32-bit lanes into 16 little-endian bytes.
+@inline(always)
+priv fn store_packed_i16x8(v: simd<i32, 8>, mut dst: [u8], at: u64) {
+    let a = std.simd.i32x8.to_array(v)
+    let vals: [i16; 8] = [
+        a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(),
+        a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16(),
+    ]
+    std.simd.i16x8.store(std.simd.i16x8.from_array(vals), mut dst, at)
+}
+
+/// Loads 16 unsigned 8-bit samples and widens them to two centered 8-lane `i32` vectors.
+@inline(always)
+@overflow(wrap)
+priv fn load_centered_u8x16_at(data: [u8], at: u64) -> (simd<i32, 8>, simd<i32, 8>) {
+    let raw = std.simd.u8x16.load(data, at)
+    let wide = std.simd.i16x16.widen_u8(raw) - std.simd.i16x16.splat(128)
+    let tmp: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(wide, mut tmp, 0)
+    let lo = std.simd.i32x8.widen_i16(std.simd.i16x8.load(tmp, 0))
+    let hi = std.simd.i32x8.widen_i16(std.simd.i16x8.load(tmp, 16))
+    (lo, hi)
+}
+
+/// Packs the low byte of 16 scaled 32-bit lanes into 16 centered output bytes.
+@inline(always)
+priv fn store_packed_u8x16(v0: simd<i32, 8>, v1: simd<i32, 8>, mut dst: [u8], at: u64) {
+    let a0 = std.simd.i32x8.to_array(v0)
+    let a1 = std.simd.i32x8.to_array(v1)
+    let bytes: [u8; 16] = [
+        (a0[0] + 128).to_u8(), (a0[1] + 128).to_u8(),
+        (a0[2] + 128).to_u8(), (a0[3] + 128).to_u8(),
+        (a0[4] + 128).to_u8(), (a0[5] + 128).to_u8(),
+        (a0[6] + 128).to_u8(), (a0[7] + 128).to_u8(),
+        (a1[0] + 128).to_u8(), (a1[1] + 128).to_u8(),
+        (a1[2] + 128).to_u8(), (a1[3] + 128).to_u8(),
+        (a1[4] + 128).to_u8(), (a1[5] + 128).to_u8(),
+        (a1[6] + 128).to_u8(), (a1[7] + 128).to_u8(),
+    ]
+    std.simd.u8x16.store(std.simd.u8x16.from_array(bytes), mut dst, at)
+}
+
+@inline(always)
+priv fn scale_i16_block16(data: [u8], at: u64, gainv: simd<i32, 8>, mut out: [u8]) {
+    let v = scale_i16x8_at(data, at, gainv)
+    store_packed_i16x8(v, mut out, at)
+}
+
+priv const SHUF_LOW_BYTES_LO: [u8; 16] = [
+    0, 2, 4, 6, 8, 10, 12, 14, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+priv const SHUF_LOW_BYTES_HI: [u8; 16] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 0, 2, 4, 6, 8, 10, 12, 14,
+]
+
+/// Scales 16 unsigned 8-bit samples for gains that are exact multiples of `0x4000`.
+@inline(always)
+@overflow(wrap)
+priv fn scale_u8_quant_block16(
+    data: [u8],
+    at: u64,
+    mv: simd<i16, 16>,
+    mut out: [u8],
+) {
+    let raw = std.simd.u8x16.load(data, at)
+    let w = std.simd.i16x16.widen_u8(raw) - std.simd.i16x16.splat(128)
+    let mask = w >> std.simd.i16x16.splat(15)
+    let absv = std.simd.i16x16.max(w, std.simd.i16x16.splat(0) - w)
+    let q = (absv * mv) >> std.simd.i16x16.splat(2)
+    let out16 = ((q ^ mask) - mask) + std.simd.i16x16.splat(128)
+    let tmp: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(out16, mut tmp, 0)
+    let lo = std.simd.u8x16.swizzle(
+        std.simd.u8x16.load(tmp, 0),
+        std.simd.u8x16.from_array(SHUF_LOW_BYTES_LO),
+    )
+    let hi = std.simd.u8x16.swizzle(
+        std.simd.u8x16.load(tmp, 16),
+        std.simd.u8x16.from_array(SHUF_LOW_BYTES_HI),
+    )
+    std.simd.u8x16.store(lo | hi, mut out, at)
+}
+
+/// Scales 8 little-endian `i16` samples for gains that are exact shifts of `0xFFFF / 2` or `/ 4`.
+@inline(always)
+@overflow(wrap)
+priv fn scale_i16_shift_block16(
+    data: [u8],
+    at: u64,
+    shiftv: simd<i32, 8>,
+    mut out: [u8],
+) {
+    let raw = std.simd.i16x8.load(data, at)
+    let s = std.simd.i32x8.widen_i16(raw)
+    let mask = s >> std.simd.i32x8.splat(31)
+    let abs_s = (s ^ mask) - mask
+    let q = abs_s >> shiftv
+    let res = (q ^ mask) - mask
+    store_packed_i16x8(res, mut out, at)
+}
+
+@inline(always)
+priv fn scale_u8_block16(data: [u8], at: u64, gainv: simd<i32, 8>, mut out: [u8]) {
+    let (c0, c1) = load_centered_u8x16_at(data, at)
+    let s0 = scale_u8x8_vec(c0, gainv)
+    let s1 = scale_u8x8_vec(c1, gainv)
+    store_packed_u8x16(s0, s1, mut out, at)
+}
+
 /// Applies RDPSND per-channel linear gain (`vol` packs left gain in low 16 bits and
 /// right gain in high 16 bits; `0x0000` muted .. `0xFFFF` unity) into `dst`, reusing
 /// `dst`'s capacity. Returns `true` when scaled output was written into `dst`, or `false`
 /// when no scaling is needed (empty data, unsupported `bits_per_sample`, or unity gain).
+@overflow(wrap)
 pub fn apply_pcm_volume_into(
     mut dst: std.bytes.Bytes,
     data: [u8],
@@ -63,41 +209,113 @@ pub fn apply_pcm_volume_into(
         }
         return true
     }
+    let muted_all_8 = bits_per_sample == 8 && vol_left == 0 && (!stereo || vol_right == 0)
+    if muted_all_8 {
+        dst.clear()
+        dst.resize(n, 128)
+        return true
+    }
 
     dst.clear()
     if dst.cap() < n {
         dst.reserve(n)
     }
-    dst.push_bytes(data)
+    dst.resize(n, 0)
     let out = dst.slice_mut(0, n)
 
     if bits_per_sample == 16 {
-        if stereo {
-            let idx: u64 = 0
-            while idx < even_len {
-                let gain = if (idx & 2) != 0 { vol_right } else { vol_left }
-                if gain != 0xFFFF {
-                    let s = std.bytes.load_u16_le(data, idx)
-                    let scaled = scale_i16_sample(s, gain)
-                    std.bytes.store_u16_le_slice(mut out, idx, scaled)
-                }
-                idx += 2
+        let shift_fast = (!stereo || vol_right == vol_left)
+            && (vol_left == 0x4000 || vol_left == 0x8000)
+        let idx: u64 = 0
+        if shift_fast {
+            let shift: i32 = if vol_left == 0x8000 { 1 } else { 2 }
+            let shiftv = std.simd.i32x8.splat(shift)
+            while idx + 16 <= n {
+                scale_i16_shift_block16(data, idx, shiftv, mut out)
+                idx += 16
             }
         } else {
-            let idx: u64 = 0
-            while idx < even_len {
-                let s = std.bytes.load_u16_le(data, idx)
-                let scaled = scale_i16_sample(s, vol_left)
-                std.bytes.store_u16_le_slice(mut out, idx, scaled)
-                idx += 2
+            let gainv = if stereo {
+                std.simd.i32x8.from_array([
+                    vol_left.to_i32(),
+                    vol_right.to_i32(),
+                    vol_left.to_i32(),
+                    vol_right.to_i32(),
+                    vol_left.to_i32(),
+                    vol_right.to_i32(),
+                    vol_left.to_i32(),
+                    vol_right.to_i32(),
+                ])
+            } else {
+                std.simd.i32x8.splat(vol_left.to_i32())
+            }
+            while idx + 16 <= n {
+                scale_i16_block16(data, idx, gainv, mut out)
+                idx += 16
             }
         }
+        while idx < even_len {
+            let gain = if stereo && (idx & 2) != 0 { vol_right } else { vol_left }
+            let s = std.bytes.load_u16_le(data, idx)
+            let scaled = scale_i16_sample(s, gain)
+            std.bytes.store_u16_le_slice(mut out, idx, scaled)
+            idx += 2
+        }
+        if even_len < n {
+            out[even_len] = data[even_len]
+        }
     } else {
-        for idx in 0..n {
-            let gain = if stereo && (idx & 1) == 1 { vol_right } else { vol_left }
-            if gain != 0xFFFF {
-                out[idx] = scale_u8_sample(data[idx], gain)
+        let quant_fast = (vol_left & 0x3FFF) == 0 && (!stereo || (vol_right & 0x3FFF) == 0)
+        let idx: u64 = 0
+        if quant_fast {
+            let ml = (vol_left >> 14).to_i16()
+            let mr = (vol_right >> 14).to_i16()
+            let mv = if stereo {
+                std.simd.i16x16.from_array([
+                    ml, mr, ml, mr, ml, mr, ml, mr,
+                    ml, mr, ml, mr, ml, mr, ml, mr,
+                ])
+            } else {
+                std.simd.i16x16.splat(ml)
             }
+            while idx + 32 <= n {
+                scale_u8_quant_block16(data, idx, mv, mut out)
+                scale_u8_quant_block16(data, idx + 16, mv, mut out)
+                idx += 32
+            }
+            while idx + 16 <= n {
+                scale_u8_quant_block16(data, idx, mv, mut out)
+                idx += 16
+            }
+        } else {
+            let gainv = if stereo {
+                std.simd.i32x8.from_array([
+                    vol_left.to_i32(),
+                    vol_right.to_i32(),
+                    vol_left.to_i32(),
+                    vol_right.to_i32(),
+                    vol_left.to_i32(),
+                    vol_right.to_i32(),
+                    vol_left.to_i32(),
+                    vol_right.to_i32(),
+                ])
+            } else {
+                std.simd.i32x8.splat(vol_left.to_i32())
+            }
+            while idx + 32 <= n {
+                scale_u8_block16(data, idx, gainv, mut out)
+                scale_u8_block16(data, idx + 16, gainv, mut out)
+                idx += 32
+            }
+            while idx + 16 <= n {
+                scale_u8_block16(data, idx, gainv, mut out)
+                idx += 16
+            }
+        }
+        while idx < n {
+            let gain = if stereo && (idx & 1) == 1 { vol_right } else { vol_left }
+            out[idx] = scale_u8_sample(data[idx], gain)
+            idx += 1
         }
     }
     true
