@@ -107,3 +107,136 @@ pub fn bench_graphics_zgfx_recycle(mut b: std.perf.Bencher) -> u64 {
     }
     checksum
 }
+
+/// Benchmarks cold `Client.new` with graphics enabled (including any eager ZGFX history allocation).
+pub fn bench_client_new_graphics(mut b: std.perf.Bencher) -> u64 {
+    let checksum: u64 = 0
+    while b.step() {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32).with_graphics(true))
+        checksum += c.desktop_width.to_u64()
+        Client.abort(move c)
+    }
+    checksum
+}
+
+/// Benchmarks single-chunk `FIRST|LAST` DRDYNVC dispatch through `process_x224_payload`.
+pub fn bench_svc_single_chunk_1600b(mut b: std.perf.Bencher) -> u64 {
+    let checksum: u64 = 0
+    let pkt = std.bytes.Bytes.with_capacity(8 + 1600)
+    pkt.push_u32_le(1600)
+    pkt.push_u32_le(CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST)
+    let dyn_hdr = drdynvc.Header { cb_ch_id: 0, sp: 0, cmd: drdynvc.CMD_DATA }
+    pkt.push_byte(dyn_hdr.encode())
+    pkt.push_byte(0)
+    for i in 2..1600 {
+        pkt.push_byte((i & 0xFF).to_u8())
+    }
+    provide { NoopTransport, std.sys.Clock.Fixed, std.Log.Null } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32).with_static_channel("drdynvc"))
+        defer Client.close(move c)
+        c.channel_id_map.insert("drdynvc", 1005)
+        c.rebuild_static_by_id()
+        b.set_bytes_per_iter(1600)
+        while b.step() {
+            assert (try c.process_x224_payload(1005, pkt.view_of())) is .Ok(.None)
+            checksum += 1600
+        }
+    }
+    checksum
+}
+
+/// Benchmarks 40x1600-byte multi-chunk static-channel reassembly into DRDYNVC.
+pub fn bench_svc_multichunk_64k(mut b: std.perf.Bencher) -> u64 {
+    let checksum: u64 = 0
+    let total_chunks: u64 = 40
+    let chunk_wire_len: u64 = 1600
+    let chunk_data_len: u64 = chunk_wire_len - 8
+    let raw_total: u32 = (total_chunks * chunk_data_len).to_u32()
+    let chunks = std.bytes.Bytes.with_capacity(total_chunks * chunk_wire_len)
+    for i in 0..total_chunks {
+        chunks.push_u32_le(raw_total)
+        let flags: u32 = if i == 0 {
+            CHANNEL_FLAG_FIRST
+        } else if i + 1 == total_chunks {
+            CHANNEL_FLAG_LAST
+        } else {
+            0
+        }
+        chunks.push_u32_le(flags)
+        if i == 0 {
+            let dyn_hdr = drdynvc.Header { cb_ch_id: 0, sp: 0, cmd: drdynvc.CMD_DATA }
+            chunks.push_byte(dyn_hdr.encode())
+            chunks.push_byte(0)
+            for j in 2..chunk_data_len {
+                chunks.push_byte((j & 0xFF).to_u8())
+            }
+        } else {
+            for j in 0..chunk_data_len {
+                chunks.push_byte((j & 0xFF).to_u8())
+            }
+        }
+    }
+    provide { NoopTransport, std.sys.Clock.Fixed, std.Log.Null } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32).with_static_channel("drdynvc"))
+        defer Client.close(move c)
+        c.channel_id_map.insert("drdynvc", 1005)
+        c.rebuild_static_by_id()
+        b.set_bytes_per_iter(total_chunks * chunk_wire_len)
+        while b.step() {
+            for i in 0..total_chunks {
+                let from = i * chunk_wire_len
+                let pkt = chunks.view_range(from, from + chunk_wire_len)
+                assert (try c.process_x224_payload(1005, pkt)) is .Ok(.None)
+            }
+            checksum += total_chunks * chunk_data_len
+        }
+    }
+    checksum
+}
+
+/// Benchmarks inbound TPKT -> X.224 -> MCS -> static-channel DRDYNVC dispatch over `wire.Transport.Memory`.
+pub fn bench_x224_mcs_receive_4k(mut b: std.perf.Bencher) -> u64 {
+    let checksum: u64 = 0
+    let svc = std.bytes.Bytes.with_capacity(4096)
+    svc.push_u32_le(4096 - 8)
+    svc.push_u32_le(CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST)
+    let dyn_hdr = drdynvc.Header { cb_ch_id: 0, sp: 0, cmd: drdynvc.CMD_DATA }
+    svc.push_byte(dyn_hdr.encode())
+    svc.push_byte(0)
+    for i in 0..(4096 - 8 - 2) {
+        svc.push_byte((i & 0xFF).to_u8())
+    }
+    let mcs_len = svc.len()
+    let mcs_hdr_len: u64 = if mcs_len > 0x7F { 8 } else { 7 }
+    let total_tpkt = 4 + 3 + mcs_hdr_len + mcs_len
+    let frame = std.bytes.Bytes.with_capacity(total_tpkt)
+    frame.push_byte(0x03)
+    frame.push_byte(0x00)
+    frame.push_u16_be(total_tpkt.to_u16())
+    frame.push_bytes(x224.DATA_HEADER_BYTES)
+    frame.push_byte(mcs.APP_SEND_DATA_INDICATION << 2)
+    frame.push_u16_be(0)
+    frame.push_u16_be(1005)
+    frame.push_byte(0x70)
+    if mcs_len > 0x7F {
+        frame.push_u16_be(mcs_len.to_u16() | 0x8000)
+    } else {
+        frame.push_byte(mcs_len.to_u8())
+    }
+    frame.push_bytes(svc.view_of())
+    let pipe = Shared.new(Mutex.new(wire.MemPipe.new()))
+    defer Shared.release_mutex(move pipe)
+    provide { wire.Transport.Memory(pipe.share()), std.sys.Clock.Fixed, std.Log.Null } {
+        let c = Client.new(ClientConfig.new("example.com", "u", "p", 1280, 720, 32).with_static_channel("drdynvc"))
+        defer Client.close(move c)
+        c.channel_id_map.insert("drdynvc", 1005)
+        c.rebuild_static_by_id()
+        b.set_bytes_per_iter(4096)
+        while b.step() {
+            Shared.with_mutex(pipe) { mut p => p.push_rx(frame.view_of()) }
+            assert (try c.read_event_once()) is .Ok(.None)
+            checksum += 4096
+        }
+    }
+    checksum
+}

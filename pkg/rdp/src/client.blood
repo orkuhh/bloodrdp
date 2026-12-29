@@ -14,6 +14,68 @@ pub struct StaticChannelState {
     pub active: bool = false
 }
 
+/// One registered static virtual channel: negotiated MCS channel ID (0 until bound),
+/// name, and inline reassembly state.
+pub struct StaticChannelSlot {
+    pub id: u16 = 0
+    pub name: str
+    pub state: StaticChannelState
+}
+
+/// Compact table of registered static virtual channels (at most 31 on the wire,
+/// typically 2-6) with allocation-free lookup by negotiated channel ID or name.
+pub struct StaticChannelTable {
+    priv slots: Vec<StaticChannelSlot> = []
+    priv mapped: u64 = 0
+}
+
+pub fn StaticChannelTable.new() -> StaticChannelTable {
+    StaticChannelTable {
+        slots: [],
+        mapped: 0,
+    }
+}
+
+/// Registers or resets the reassembly state for `name` without churning the slot's channel ID.
+pub fn StaticChannelTable.insert(mut t: StaticChannelTable, name: str) {
+    for slot in mut t.slots {
+        if slot.name == name {
+            slot.state = StaticChannelState { buf: std.bytes.Bytes.new() }
+            return
+        }
+    }
+    t.slots.push(StaticChannelSlot {
+        id: 0,
+        name: name.clone(),
+        state: StaticChannelState { buf: std.bytes.Bytes.new() },
+    })
+}
+
+/// Reports whether a static virtual channel named `name` is registered.
+pub fn StaticChannelTable.contains(t: StaticChannelTable, name: str) -> bool {
+    for slot in t.slots {
+        if slot.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Borrows the reassembly state for `name` without cloning or allocating.
+pub fn StaticChannelTable.get_view(t: StaticChannelTable, name: str) -> Option<view StaticChannelState> {
+    for slot in t.slots {
+        if slot.name == name {
+            return .Some(slot.state)
+        }
+    }
+    .None
+}
+
+/// Returns the number of registered static virtual channels.
+pub fn StaticChannelTable.len(t: StaticChannelTable) -> u64 {
+    t.slots.len()
+}
+
 /// State for DRDYNVC dynamic virtual channels (MS-RDPEDISP, MS-RDPEGFX, and custom channels).
 pub struct DisplayControlState {
     pub enabled: bool = false
@@ -45,9 +107,9 @@ pub fn DisplayControlState.new() -> DisplayControlState {
     }
 }
 
-/// State for the MS-RDPEGFX graphics pipeline and its ZGFX decompression history.
+/// State for the MS-RDPEGFX graphics pipeline and its lazily initialized ZGFX history.
 pub struct GraphicsState {
-    pub zgfx: codec_zgfx.Decompressor
+    pub zgfx: Option<codec_zgfx.Decompressor> = .None
     pub buf_pool: Vec<Vec<u8>>
 }
 
@@ -109,12 +171,11 @@ pub struct Client {
     pub bulk: mppc.Decompressor
     pub channel_bulk: mppc.Decompressor
     pub fp_out_buf: std.bytes.Bytes
-    priv fp_decomp_buf: std.bytes.Bytes
     priv svc_decomp_buf: std.bytes.Bytes
+    priv slowpath_decomp_buf: std.bytes.Bytes
 
     // Static virtual channels, RDPSND audio, DRDYNVC display control, and EGFX graphics.
-    pub static_channels: Map<str, StaticChannelState>
-    pub static_by_id: Map<u16, str>
+    pub static_channels: StaticChannelTable
     pub rdpsnd_ch: u16 = 0
     pub audio: Option<audio.Channel> = .None
     pub display_control: DisplayControlState
@@ -154,12 +215,10 @@ pub fn Client.new(move config: ClientConfig) -> Client {
     }
 
     let channels: Vec<str> = []
-    let static_channels: Map<str, StaticChannelState> = Map.new()
+    let static_channels = StaticChannelTable.new()
     for ch in config.static_channels {
         push_unique_str(mut channels, ch)
-        static_channels.insert(ch.clone(), StaticChannelState {
-            buf: std.bytes.Bytes.new(),
-        })
+        static_channels.insert(ch)
     }
 
     let dc = DisplayControlState.new()
@@ -181,9 +240,7 @@ pub fn Client.new(move config: ClientConfig) -> Client {
         dc.enabled = true
         push_unique_str(mut channels, drdynvc.CHANNEL_NAME)
         if !static_channels.contains(drdynvc.CHANNEL_NAME) {
-            static_channels.insert(drdynvc.CHANNEL_NAME.clone(), StaticChannelState {
-                buf: std.bytes.Bytes.new(),
-            })
+            static_channels.insert(drdynvc.CHANNEL_NAME)
         }
     }
 
@@ -198,7 +255,7 @@ pub fn Client.new(move config: ClientConfig) -> Client {
 
     let graphics_slot: Option<GraphicsState> = if config.enable_graphics {
         .Some(GraphicsState {
-            zgfx: codec_zgfx.Decompressor.new(),
+            zgfx: .None,
             buf_pool: [],
         })
     } else {
@@ -234,10 +291,9 @@ pub fn Client.new(move config: ClientConfig) -> Client {
         bulk: mppc.Decompressor.new(),
         channel_bulk: mppc.Decompressor.new(),
         fp_out_buf: std.bytes.Bytes.new(),
-        fp_decomp_buf: std.bytes.Bytes.new(),
         svc_decomp_buf: std.bytes.Bytes.new(),
+        slowpath_decomp_buf: std.bytes.Bytes.new(),
         static_channels,
-        static_by_id: Map.new(),
         audio: audio_slot,
         display_control: dc,
         graphics: graphics_slot,
