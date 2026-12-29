@@ -198,3 +198,312 @@ test "channel table rejects id 0 and handles id and name collisions cleanly" {
         assert t.open(MAX_OPEN_CHANNELS.to_u32() + 1, "ch-overflow")
     }
 }
+
+priv fn make_test_pattern(len: u64) -> Vec<u8> {
+    let v = std.Vec.zeroed_u8(len)
+    for i in 0..len {
+        v[i] = ((i * 37 + 11) & 0xFF).to_u8()
+    }
+    v
+}
+
+priv fn feed_fragmented(
+    mut r: Reassembler,
+    channel_id: u32,
+    src: [u8],
+    frag_len: u64,
+) -> Option<Vec<u8>> fails { Error } {
+    let total = src.len()
+    let first = std.bytes.Bytes.with_capacity(4 + frag_len)
+    first.push_u32_le(total.to_u32())
+    first.push_bytes(src[0..frag_len])
+    assert r.push_first(channel_id, 2, first)?.is_none()
+    let off = frag_len
+    while off + frag_len < total {
+        let end = off + frag_len
+        assert r.push_data(channel_id, src[off..end])?.is_none()
+        off = end
+    }
+    r.push_data(channel_id, src[off..total])?
+}
+
+test "reassembler exact byte parity for heavy fragmentation and interleaved channels" {
+    // 1 MB in 1000 x 1 KiB fragments.
+    {
+        let src = make_test_pattern(1000 * 1024)
+        let r = Reassembler.new(MAX_DYNAMIC_MESSAGE)
+        let got = feed_fragmented(mut r, 1, src, 1024)?
+        assert got is .Some(msg) && msg.view_of().eq(src.view_of())
+        assert !r.is_active(1)
+    }
+
+    // 1 MiB in 64 x 16 KiB fragments.
+    {
+        let src = make_test_pattern(64 * 16 * 1024)
+        let r = Reassembler.new(MAX_DYNAMIC_MESSAGE)
+        let got = feed_fragmented(mut r, 2, src, 16 * 1024)?
+        assert got is .Some(msg) && msg.view_of().eq(src.view_of())
+        assert !r.is_active(2)
+    }
+
+    // 4 interleaved channels each receiving 64 x 4 KiB fragments.
+    {
+        let frag_len: u64 = 4 * 1024
+        let frag_count: u64 = 64
+        let msg_len = frag_len * frag_count
+        let src = make_test_pattern(msg_len)
+        let first = std.bytes.Bytes.with_capacity(4 + frag_len)
+        first.push_u32_le(msg_len.to_u32())
+        first.push_bytes(src[0..frag_len])
+        let r = Reassembler.new(MAX_DYNAMIC_MESSAGE)
+        for ch in 1u32..=4 {
+            assert r.push_first(ch, 2, first)?.is_none()
+        }
+        let completed: u64 = 0
+        for i in 1..frag_count {
+            let off = i * frag_len
+            for ch in 1u32..=4 {
+                let res = r.push_data(ch, src[off..off + frag_len])?
+                if i == frag_count - 1 {
+                    match res {
+                        .Some(msg) => {
+                            assert msg.view_of().eq(src.view_of())
+                            completed += 1
+                        }
+                        .None => { assert false }
+                    }
+                } else {
+                    assert res.is_none()
+                }
+            }
+        }
+        assert completed == 4
+        assert !r.is_active(1) && !r.is_active(2) && !r.is_active(3) && !r.is_active(4)
+    }
+}
+
+test "reassembler duplicate and out-of-order DATA_FIRST resets partial state cleanly" {
+    let r = Reassembler.new(MAX_DYNAMIC_MESSAGE)
+
+    // Start channel 1 with a 20-byte message, then restart it with an 8-byte message.
+    let first1 = std.bytes.Bytes.with_capacity(2 + 4)
+    first1.push_u16_le(20)
+    first1.push_bytes(b"aaaa")
+    assert r.push_first(1, 1, first1)?.is_none()
+    assert r.is_active(1)
+
+    let first2 = std.bytes.Bytes.with_capacity(1 + 2)
+    first2.push_byte(8)
+    first2.push_bytes(b"xy")
+    assert r.push_first(1, 0, first2)?.is_none()
+    assert r.is_active(1)
+    let done = r.push_data(1, b"zwuvwx")?
+    assert done is .Some(msg) && msg.view_of().eq(b"xyzwuvwx")
+    assert !r.is_active(1)
+
+    // Starting a duplicate partial on channel 2 resets it before a single-chunk completion.
+    let first3 = std.bytes.Bytes.with_capacity(1 + 2)
+    first3.push_byte(10)
+    first3.push_bytes(b"ab")
+    assert r.push_first(2, 0, first3)?.is_none()
+    let single = std.bytes.Bytes.with_capacity(1 + 3)
+    single.push_byte(3)
+    single.push_bytes(b"XYZ")
+    let done2 = r.push_first(2, 0, single)?
+    assert done2 is .Some(msg) && msg.view_of().eq(b"XYZ")
+    assert !r.is_active(2)
+    let direct = r.push_data(2, b"q")?
+    assert direct is .Some(msg) && msg.view_of().eq(b"q")
+
+    // Out-of-order channels: start 3 and 4, complete 4 first, then 3.
+    let f3 = std.bytes.Bytes.with_capacity(1 + 2)
+    f3.push_byte(5)
+    f3.push_bytes(b"ab")
+    let f4 = std.bytes.Bytes.with_capacity(1 + 2)
+    f4.push_byte(6)
+    f4.push_bytes(b"cd")
+    assert r.push_first(3, 0, f3)?.is_none()
+    assert r.push_first(4, 0, f4)?.is_none()
+    let done4 = r.push_data(4, b"efgh")?
+    assert done4 is .Some(msg) && msg.view_of().eq(b"cdefgh")
+    assert !r.is_active(4) && r.is_active(3)
+    let done3 = r.push_data(3, b"cde")?
+    assert done3 is .Some(msg) && msg.view_of().eq(b"abcde")
+    assert !r.is_active(3)
+}
+
+test "reassembler evict and ChannelTable.close discard partial state without disturbing others" {
+    let r = Reassembler.new(MAX_DYNAMIC_MESSAGE)
+    let partial = std.bytes.Bytes.with_capacity(1 + 2)
+    partial.push_byte(10)
+    partial.push_bytes(b"ab")
+    for ch in 1u32..=3 {
+        assert r.push_first(ch, 0, partial)?.is_none()
+    }
+    // Evicting the middle slot keeps the other two intact.
+    r.evict(2)
+    assert !r.is_active(2)
+    assert r.is_active(1) && r.is_active(3)
+    let d2 = r.push_data(2, b"raw")?
+    assert d2 is .Some(msg) && msg.view_of().eq(b"raw")
+    let d1 = r.push_data(1, b"cdefghij")?
+    assert d1 is .Some(msg) && msg.view_of().eq(b"abcdefghij")
+    let d3 = r.push_data(3, b"01234567")?
+    assert d3 is .Some(msg) && msg.view_of().eq(b"ab01234567")
+    // Evicting a missing channel is a no-op.
+    r.evict(99)
+    assert r.partial.is_empty()
+
+    let t = ChannelTable.new(1024)
+    assert t.open(5, "custom::a")
+    assert t.receive_data(5, true, 0, partial)?.is_none()
+    assert t.reassembler.is_active(5)
+    assert t.close(5) == .Some("custom::a")
+    assert !t.reassembler.is_active(5)
+    assert t.open(5, "custom::a")
+    let fresh = t.receive_data(5, false, 0, b"fresh")?
+    assert fresh is .Some(msg) && msg.view_of().eq(b"fresh")
+}
+
+test "reassembler bounds untrusted preallocation and enforces max_message_size" {
+    let r = Reassembler.new(MAX_DYNAMIC_MESSAGE)
+    // Malicious DATA_FIRST: total = 64 MiB, payload = 1 byte.
+    let malicious = std.bytes.Bytes.with_capacity(5)
+    malicious.push_u32_le(MAX_DYNAMIC_MESSAGE.to_u32())
+    malicious.push_byte(0xAA)
+    assert r.push_first(9, 2, malicious)?.is_none()
+    assert r.is_active(9)
+    assert r.partial.len() == 1
+    assert r.partial[0].channel_id == 9
+    assert r.partial[0].buf.len() == 1
+    assert r.partial[0].total == MAX_DYNAMIC_MESSAGE
+    // Buffer capacity stays capped at MAX_PREALLOC (2 MiB), never 64 MiB.
+    assert r.partial[0].buf.cap() <= MAX_PREALLOC
+    assert MAX_PREALLOC < MAX_DYNAMIC_MESSAGE
+
+    // Declared total above max_message_size is rejected and evicts the partial.
+    let too_big = std.bytes.Bytes.with_capacity(5)
+    too_big.push_u32_le((MAX_DYNAMIC_MESSAGE + 1).to_u32())
+    too_big.push_byte(0xBB)
+    assert (try r.push_first(9, 2, too_big)) == .Err(.MessageTooLarge {
+        size: MAX_DYNAMIC_MESSAGE + 1,
+        limit: MAX_DYNAMIC_MESSAGE,
+    })
+    assert !r.is_active(9)
+
+    // A smaller configured limit still bounds preallocation to min(total, MAX_PREALLOC).
+    let small = Reassembler.new(1024)
+    let fits = std.bytes.Bytes.with_capacity(3 + 1)
+    fits.push_u16_le(1024)
+    fits.push_byte(0xCC)
+    assert small.push_first(4, 1, fits)?.is_none()
+    assert small.partial[0].buf.cap() == 1024
+    let over = std.bytes.Bytes.with_capacity(3 + 1)
+    over.push_u16_le(1025)
+    over.push_byte(0xCC)
+    assert (try small.push_first(4, 1, over)) == .Err(.MessageTooLarge {
+        size: 1025,
+        limit: 1024,
+    })
+    assert !small.is_active(4)
+}
+
+test "reassembler caps aggregate preallocation across MAX_PARTIAL_MESSAGES adversarial channels" {
+    // 256 channels each claiming a 2 MiB DATA_FIRST with only 1 payload byte.
+    {
+        let r = Reassembler.new(MAX_DYNAMIC_MESSAGE)
+        let claim = std.bytes.Bytes.with_capacity(5)
+        claim.push_u32_le(MAX_PREALLOC.to_u32())
+        claim.push_byte(0xAA)
+        for ch in 1u32..=MAX_PARTIAL_MESSAGES.to_u32() {
+            assert r.push_first(ch, 2, claim)?.is_none()
+        }
+        assert r.partial.len() == MAX_PARTIAL_MESSAGES
+        let total_cap: u64 = 0
+        for i in 0..r.partial.len() {
+            assert r.partial[i].buf.len() == 1
+            total_cap += r.partial[i].buf.cap()
+        }
+        assert total_cap <= MAX_TOTAL_PREALLOC + MAX_PARTIAL_MESSAGES * 16
+    }
+
+    // 256 channels each claiming a 64 MiB DATA_FIRST with only 1 payload byte.
+    {
+        let r = Reassembler.new(MAX_DYNAMIC_MESSAGE)
+        let claim = std.bytes.Bytes.with_capacity(5)
+        claim.push_u32_le(MAX_DYNAMIC_MESSAGE.to_u32())
+        claim.push_byte(0xBB)
+        for ch in 1u32..=MAX_PARTIAL_MESSAGES.to_u32() {
+            assert r.push_first(ch, 2, claim)?.is_none()
+        }
+        assert r.partial.len() == MAX_PARTIAL_MESSAGES
+        let total_cap: u64 = 0
+        for i in 0..r.partial.len() {
+            assert r.partial[i].buf.len() == 1
+            total_cap += r.partial[i].buf.cap()
+        }
+        assert total_cap <= MAX_TOTAL_PREALLOC + MAX_PARTIAL_MESSAGES * 16
+    }
+}
+
+test "reassembler preserves truncated and oversized trailing push_data error handling" {
+    let r = Reassembler.new(64)
+
+    // Truncated length header fails TooShort without creating partial state.
+    let truncated: [u8; 1] = [0x40]
+    assert (try r.push_first(3, 1, truncated)) == .Err(.TooShort)
+    assert !r.is_active(3)
+
+    // An existing partial survives a malformed truncated DATA_FIRST (read_length fails first).
+    let start = std.bytes.Bytes.with_capacity(1 + 3)
+    start.push_byte(10)
+    start.push_bytes(b"abc")
+    assert r.push_first(4, 0, start)?.is_none()
+    assert (try r.push_first(4, 1, truncated)) == .Err(.TooShort)
+    assert r.is_active(4)
+
+    // Empty continuation keeps the partial active and does not allocate completion.
+    assert r.push_data(4, b"")?.is_none()
+    assert r.is_active(4)
+
+    // Oversized trailing chunk fails with the exact size and evicts partial state.
+    let big = std.bytes.Bytes.with_capacity(1 + 40)
+    big.push_byte(60)
+    big.push_bytes([0xAAu8; 40])
+    assert r.push_first(5, 0, big)?.is_none()
+    assert (try r.push_data(5, [0xBBu8; 30])) == .Err(.MessageTooLarge { size: 70, limit: 64 })
+    assert !r.is_active(5)
+    let direct = r.push_data(5, b"direct")?
+    assert direct is .Some(msg) && msg.view_of().eq(b"direct")
+
+    // Trailing padding past declared total is trimmed on multi-chunk completion.
+    assert r.push_data(4, b"defghijkl")? is .Some(msg) && msg.view_of().eq(b"abcdefghij")
+    assert !r.is_active(4)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn push_continuations_zero_alloc(mut r: Reassembler, chunk: [u8]) -> bool {
+    for _ in 0..1022 {
+        match (try r.push_data(9, chunk)) {
+            .Ok(.None) => {}
+            _ => { return false }
+        }
+    }
+    true
+}
+
+test "reassembler push_data continuation fragments allocate zero heap blocks under @budget(max_heap_allocs: 0)" {
+    let r = Reassembler.new(MAX_DYNAMIC_MESSAGE)
+    let total: u64 = 1024 * 1024
+    let chunk: [u8; 1024] = [0x5Au8; 1024]
+    let first = std.bytes.Bytes.with_capacity(4 + 1024)
+    first.push_u32_le(total.to_u32())
+    first.push_bytes(chunk)
+    assert r.push_first(9, 2, first)?.is_none()
+    assert r.partial[0].buf.cap() == total
+    assert push_continuations_zero_alloc(mut r, chunk)
+    assert r.is_active(9)
+    let last = r.push_data(9, chunk)?
+    assert last is .Some(msg) && msg.len() == total
+    assert !r.is_active(9)
+}

@@ -24,6 +24,15 @@ pub const MAX_DYNAMIC_MESSAGE: u64 = 64 * 1024 * 1024
 /// Maximum number of concurrent in-progress fragmented DRDYNVC messages tracked at once.
 pub const MAX_PARTIAL_MESSAGES: u64 = 256
 
+/// Upper bound on eager buffer preallocation for a fragmented message (2 MiB).
+/// Prevents an untrusted `DATA_FIRST` total length from forcing a large allocation
+/// up front; buffers larger than this grow incrementally as fragments arrive.
+pub const MAX_PREALLOC: u64 = 2 * 1024 * 1024
+
+/// Upper bound on aggregate eager preallocation across all active partial messages
+/// (16 MiB, matching the prior `MAX_PARTIAL_MESSAGES * 64 KiB` worst case).
+pub const MAX_TOTAL_PREALLOC: u64 = 16 * 1024 * 1024
+
 /// Maximum number of simultaneously open dynamic virtual channels tracked by `ChannelTable`.
 pub const MAX_OPEN_CHANNELS: u64 = 256
 
@@ -271,7 +280,8 @@ pub fn read_length(data: [u8], len_sel: u8) -> (u64, [u8]) fails { Error } {
     }
 }
 
-priv struct PartialMessage {
+priv struct PartialSlot {
+    priv channel_id: u32
     priv buf: std.bytes.Bytes
     priv total: u64
 }
@@ -280,25 +290,41 @@ priv struct PartialMessage {
 /// collision eviction invariants.
 pub struct Reassembler {
     priv max_message_size: u64
-    priv partial: Map<u32, PartialMessage>
+    priv partial: Vec<PartialSlot>
+}
+
+priv fn find_partial_index(r: Reassembler, channel_id: u32) -> Option<u64> {
+    let n = r.partial.len()
+    for i in 0..n {
+        if r.partial[i].channel_id == channel_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_partial(mut r: Reassembler, index: u64) -> Option<PartialSlot> {
+    (try r.partial.remove(index)).ok()
 }
 
 /// Creates a new `Reassembler` enforcing `max_message_size` bytes per reassembled message.
 pub fn Reassembler.new(max_message_size: u64) -> Reassembler {
     Reassembler {
         max_message_size,
-        partial: Map.new(),
+        partial: Vec.new<PartialSlot>(),
     }
 }
 
 /// Discards any in-progress partial message for `channel_id`.
 pub fn Reassembler.evict(mut r: Reassembler, channel_id: u32) {
-    let _ = r.partial.remove(channel_id)
+    if find_partial_index(r, channel_id) is .Some(i) {
+        let _ = remove_partial(mut r, i)
+    }
 }
 
 /// Reports whether `channel_id` currently has an incomplete fragmented message buffered.
 pub fn Reassembler.is_active(r: Reassembler, channel_id: u32) -> bool {
-    r.partial.contains(channel_id)
+    find_partial_index(r, channel_id).is_some()
 }
 
 /// Processes a `DYNVC_DATA_FIRST` payload (after the channel ID).
@@ -312,23 +338,41 @@ pub fn Reassembler.push_first(
 ) -> Option<Vec<u8>> fails { Error } {
     let (total, payload) = read_length(remaining, len_sel)?
     if total > r.max_message_size {
-        let _ = r.partial.remove(channel_id)
+        r.evict(channel_id)
         fail .MessageTooLarge { size: total, limit: r.max_message_size }
     }
     if total <= payload.len() {
-        let _ = r.partial.remove(channel_id)
+        r.evict(channel_id)
         let out = std.bytes.Bytes.with_capacity(total)
         out.push_bytes(payload[0..total])
         return .Some(std.bytes.Bytes.into_vec(move out))
     }
-    if !r.partial.contains(channel_id) && r.partial.len() >= MAX_PARTIAL_MESSAGES {
+    let existing = find_partial_index(r, channel_id)
+    if existing.is_none() && r.partial.len() >= MAX_PARTIAL_MESSAGES {
         fail .TooManyPartialMessages { count: r.partial.len(), limit: MAX_PARTIAL_MESSAGES }
     }
-    let init_cap = if total < 65536 { total } else { 65536 }
+    let skip_i: u64 = match existing {
+        .Some(i) => i
+        .None => MAX_PARTIAL_MESSAGES
+    }
+    let used_cap: u64 = 0
+    for i in 0..r.partial.len() {
+        if i != skip_i {
+            used_cap += r.partial[i].buf.cap()
+        }
+    }
+    let budget = if used_cap < MAX_TOTAL_PREALLOC { MAX_TOTAL_PREALLOC - used_cap } else { 0 }
+    let cap_limit = if MAX_PREALLOC < budget { MAX_PREALLOC } else { budget }
+    let init_cap = if total < cap_limit { total } else { cap_limit }
     let cap = if init_cap < payload.len() { payload.len() } else { init_cap }
     let buf = std.bytes.Bytes.with_capacity(cap)
     buf.push_bytes(payload)
-    r.partial.insert(channel_id, PartialMessage { buf, total })
+    if skip_i < MAX_PARTIAL_MESSAGES {
+        r.partial[skip_i].buf = buf
+        r.partial[skip_i].total = total
+    } else {
+        r.partial.push(PartialSlot { channel_id, buf, total })
+    }
     .None
 }
 
@@ -340,13 +384,14 @@ pub fn Reassembler.push_data(
     channel_id: u32,
     remaining: [u8],
 ) -> Option<Vec<u8>> fails { Error } {
-    let .Some(p) = r.partial.remove(channel_id) else {
+    let .Some(slot_i) = find_partial_index(r, channel_id) else {
         let out = std.bytes.Bytes.with_capacity(remaining.len())
         out.push_bytes(remaining)
         return .Some(std.bytes.Bytes.into_vec(move out))
     }
-    let cur = p.buf.len()
+    let cur = r.partial[slot_i].buf.len()
     if remaining.len() > r.max_message_size - cur {
+        let _ = remove_partial(mut r, slot_i)
         let size = if remaining.len() > std.u64.MAX - cur {
             std.u64.MAX
         } else {
@@ -357,13 +402,16 @@ pub fn Reassembler.push_data(
             limit: r.max_message_size,
         }
     }
-    p.buf.push_bytes(remaining)
-    if p.buf.len() < p.total {
-        r.partial.insert(channel_id, p)
+    r.partial[slot_i].buf.push_bytes(remaining)
+    let total = r.partial[slot_i].total
+    if r.partial[slot_i].buf.len() < total {
         return .None
     }
-    p.buf.truncate(p.total)
-    .Some(std.bytes.Bytes.into_vec(move p.buf))
+    r.partial[slot_i].buf.truncate(total)
+    match remove_partial(mut r, slot_i) {
+        .Some(p) => .Some(std.bytes.Bytes.into_vec(move p.buf))
+        .None => .None
+    }
 }
 
 /// Tracks open dynamic virtual channel ID <-> name bindings and prevents ID collisions
