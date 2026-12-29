@@ -101,3 +101,302 @@ pub fn bench_zgfx_decompress_into_ring_wraparound(mut b: std.perf.Bencher) -> u6
 pub fn bench_zgfx_fox(mut b: std.perf.Bencher) -> u64 {
     run_zgfx_bench(mut b, FOX_MULTIPART, 64, 43)
 }
+
+priv const BENCH_COMPRESSED_BYTES: u64 = 60 * 1024
+
+priv const BENCH_FIXED_LITERALS: [u8; 25] = [
+    0x00, 0x01, 0x02, 0x03, 0xFF, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+    0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x80, 0x0C, 0x38, 0x39, 0x66,
+]
+
+priv fn bench_finish_compressed(
+    move out: std.bytes.Bytes,
+    acc: u64,
+    nacc: u64,
+) -> Vec<u8> {
+    let pad: u8 = 0
+    if nacc > 0 {
+        pad = (8 - nacc).to_u8()
+        out.push_byte((acc << (8 - nacc).to_u32()).to_u8())
+    }
+    out.push_byte(pad)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bench_wrap_single(seg: [u8]) -> Vec<u8> {
+    let msg = std.bytes.Bytes.with_capacity(1 + seg.len())
+    msg.push_byte(SEGMENTED_SINGLE)
+    msg.push_bytes(seg)
+    std.bytes.Bytes.into_vec(move msg)
+}
+
+priv fn bench_put_literal(
+    mut out: std.bytes.Bytes,
+    mut acc: u64,
+    mut nacc: u64,
+    c: u8,
+) {
+    bit_put(mut out, mut acc, mut nacc, 0, 1)
+    bit_put(mut out, mut acc, mut nacc, c.to_u32(), 8)
+}
+
+priv fn bench_put_prefix_literal(
+    mut out: std.bytes.Bytes,
+    mut acc: u64,
+    mut nacc: u64,
+    c: u8,
+) {
+    let found = false
+    for t in REF_TOKENS {
+        if !t.is_match && t.value_bits == 0 && t.value_base == c.to_u32() {
+            bit_put(mut out, mut acc, mut nacc, t.prefix_code, t.prefix_len)
+            found = true
+            break
+        }
+    }
+    if !found {
+        bench_put_literal(mut out, mut acc, mut nacc, c)
+    }
+}
+
+priv fn bench_put_match_len(
+    mut out: std.bytes.Bytes,
+    mut acc: u64,
+    mut nacc: u64,
+    n: u64,
+) {
+    if n == 3 {
+        bit_put(mut out, mut acc, mut nacc, 0, 1)
+    } else {
+        let m: u64 = 0
+        while (8u64 << m) <= n {
+            m += 1
+        }
+        for _ in 0..m + 1 {
+            bit_put(mut out, mut acc, mut nacc, 1, 1)
+        }
+        bit_put(mut out, mut acc, mut nacc, 0, 1)
+        bit_put(mut out, mut acc, mut nacc, (n - (4u64 << m)).to_u32(), m + 2)
+    }
+}
+
+priv fn bench_put_match(
+    mut out: std.bytes.Bytes,
+    mut acc: u64,
+    mut nacc: u64,
+    distance: u64,
+    n: u64,
+) {
+    for t in REF_TOKENS {
+        if t.is_match {
+            let base = t.value_base.to_u64()
+            let span = 1u64 << t.value_bits
+            if distance >= base && distance - base < span {
+                bit_put(mut out, mut acc, mut nacc, t.prefix_code, t.prefix_len)
+                bit_put(mut out, mut acc, mut nacc, (distance - base).to_u32(), t.value_bits)
+                break
+            }
+        }
+    }
+    bench_put_match_len(mut out, mut acc, mut nacc, n)
+}
+
+priv fn bench_build_compressed_literals(total: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(PACKET_COMPRESSED | 0x04)
+    let acc: u64 = 0
+    let nacc: u64 = 0
+    let s = 41u64
+    let produced: u64 = 0
+    while produced < total {
+        let c = (rng_next(mut s) >> 32).to_u8()
+        bench_put_literal(mut out, mut acc, mut nacc, c)
+        produced += 1
+    }
+    bench_finish_compressed(move out, acc, nacc)
+}
+
+priv fn bench_build_compressed_short(total: u64, len: u64, distance: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(PACKET_COMPRESSED | 0x04)
+    let acc: u64 = 0
+    let nacc: u64 = 0
+    let count = total / len
+    for _ in 0..count {
+        bench_put_match(mut out, mut acc, mut nacc, distance, len)
+    }
+    bench_finish_compressed(move out, acc, nacc)
+}
+
+priv fn bench_build_compressed_mixed(total: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(PACKET_COMPRESSED | 0x04)
+    let acc: u64 = 0
+    let nacc: u64 = 0
+    let s = 73u64
+    let produced: u64 = 0
+    while produced < total {
+        let rem = total - produced
+        let r = rng_next(mut s) >> 32
+        let pick = r % 10
+        if pick < 4 || rem < 3 {
+            let c = (rng_next(mut s) >> 32).to_u8()
+            bench_put_literal(mut out, mut acc, mut nacc, c)
+            produced += 1
+        } else if pick < 6 {
+            let idx = (rng_next(mut s) >> 32) % BENCH_FIXED_LITERALS.len
+            bench_put_prefix_literal(mut out, mut acc, mut nacc, BENCH_FIXED_LITERALS[idx])
+            produced += 1
+        } else if pick < 9 {
+            let want = 3 + ((rng_next(mut s) >> 32) % 14)
+            let n = if want > rem { rem } else { want }
+            let distance = 1 + ((rng_next(mut s) >> 32) % 96)
+            bench_put_match(mut out, mut acc, mut nacc, distance, n)
+            produced += n
+        } else {
+            let want = 17 + ((rng_next(mut s) >> 32) % 112)
+            let n = if want > rem { rem } else { want }
+            let distance = 1 + ((rng_next(mut s) >> 32) % 2048)
+            bench_put_match(mut out, mut acc, mut nacc, distance, n)
+            produced += n
+        }
+    }
+    bench_finish_compressed(move out, acc, nacc)
+}
+
+priv fn bench_build_compressed_ring_wrap(total: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(PACKET_COMPRESSED | 0x04)
+    let acc: u64 = 0
+    let nacc: u64 = 0
+    let s = 211u64
+    let produced: u64 = 0
+    while produced < total {
+        let rem = total - produced
+        if rem >= 27 {
+            let i: u64 = 0
+            while i < 14 {
+                let c = (rng_next(mut s) >> 32).to_u8()
+                bench_put_literal(mut out, mut acc, mut nacc, c)
+                i += 1
+            }
+            bench_put_match(mut out, mut acc, mut nacc, 16, 8)
+            bench_put_match(mut out, mut acc, mut nacc, 5, 4)
+            bench_put_prefix_literal(mut out, mut acc, mut nacc, BENCH_FIXED_LITERALS[0])
+            produced += 27
+        } else {
+            let c = (rng_next(mut s) >> 32).to_u8()
+            bench_put_literal(mut out, mut acc, mut nacc, c)
+            produced += 1
+        }
+    }
+    bench_finish_compressed(move out, acc, nacc)
+}
+
+/// Runs a decompression benchmark that forces `z.pos` near the ring end on every
+/// iteration so tokens cross the `HISTORY_SIZE` wrap boundary.
+priv fn run_zgfx_bench_ring_wrap(
+    mut b: std.perf.Bencher,
+    msg: [u8],
+    dst_cap: u64,
+    bytes_per_iter: u64,
+    start_a: u64,
+    start_b: u64,
+) -> u64 {
+    let z = Decompressor.new()
+    let dst = std.bytes.Bytes.with_capacity(dst_cap)
+    b.set_bytes_per_iter(bytes_per_iter)
+    let total: u64 = 0
+    let iter: u64 = 0
+    while b.step() {
+        if (iter & 1) == 0 {
+            z.pos = start_a
+        } else {
+            z.pos = start_b
+        }
+        dst.clear()
+        let res = try z.decompress_into(msg, mut dst)
+        assert res is .Ok(_)
+        if res is .Ok(n) {
+            total = total.wrapping_add(n)
+        }
+        iter += 1
+    }
+    total
+}
+
+/// Benchmarks decompressing a 60 KiB segment of compressed 9-bit generic literals.
+pub fn bench_zgfx_compressed_literals_60k(mut b: std.perf.Bencher) -> u64 {
+    let seg = bench_build_compressed_literals(BENCH_COMPRESSED_BYTES)
+    let msg = bench_wrap_single(seg)
+    run_zgfx_bench(
+        mut b,
+        msg,
+        BENCH_COMPRESSED_BYTES,
+        BENCH_COMPRESSED_BYTES,
+    )
+}
+
+/// Benchmarks a 60 KiB compressed segment of length-3 / distance-5 matches.
+pub fn bench_zgfx_compressed_short_len3_60k(mut b: std.perf.Bencher) -> u64 {
+    let seg = bench_build_compressed_short(BENCH_COMPRESSED_BYTES, 3, 5)
+    let msg = bench_wrap_single(seg)
+    run_zgfx_bench(
+        mut b,
+        msg,
+        BENCH_COMPRESSED_BYTES,
+        BENCH_COMPRESSED_BYTES,
+    )
+}
+
+/// Benchmarks a 60 KiB compressed segment of length-4 / distance-5 matches.
+pub fn bench_zgfx_compressed_short_len4_60k(mut b: std.perf.Bencher) -> u64 {
+    let seg = bench_build_compressed_short(BENCH_COMPRESSED_BYTES, 4, 5)
+    let msg = bench_wrap_single(seg)
+    run_zgfx_bench(
+        mut b,
+        msg,
+        BENCH_COMPRESSED_BYTES,
+        BENCH_COMPRESSED_BYTES,
+    )
+}
+
+/// Benchmarks a 60 KiB compressed segment of length-8 / distance-16 matches.
+pub fn bench_zgfx_compressed_short_len8_60k(mut b: std.perf.Bencher) -> u64 {
+    let seg = bench_build_compressed_short(BENCH_COMPRESSED_BYTES, 8, 16)
+    let msg = bench_wrap_single(seg)
+    run_zgfx_bench(
+        mut b,
+        msg,
+        BENCH_COMPRESSED_BYTES,
+        BENCH_COMPRESSED_BYTES,
+    )
+}
+
+/// Benchmarks a 60 KiB compressed segment mixing generic/prefix literals, short
+/// matches (length 3..16), and long matches.
+pub fn bench_zgfx_compressed_mixed_60k(mut b: std.perf.Bencher) -> u64 {
+    let seg = bench_build_compressed_mixed(BENCH_COMPRESSED_BYTES)
+    let msg = bench_wrap_single(seg)
+    run_zgfx_bench(
+        mut b,
+        msg,
+        BENCH_COMPRESSED_BYTES,
+        BENCH_COMPRESSED_BYTES,
+    )
+}
+
+/// Benchmarks 60 KiB compressed literals/matches crossing the 2.5 MiB ring wrap
+/// boundary (alternating between a wrapped short match and wrapped literal batch).
+pub fn bench_zgfx_compressed_ring_wrap_60k(mut b: std.perf.Bencher) -> u64 {
+    let seg = bench_build_compressed_ring_wrap(BENCH_COMPRESSED_BYTES)
+    let msg = bench_wrap_single(seg)
+    run_zgfx_bench_ring_wrap(
+        mut b,
+        msg,
+        BENCH_COMPRESSED_BYTES,
+        BENCH_COMPRESSED_BYTES,
+        HISTORY_SIZE - 32768,
+        HISTORY_SIZE - 32781,
+    )
+}
