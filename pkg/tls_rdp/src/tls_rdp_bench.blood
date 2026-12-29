@@ -1,0 +1,232 @@
+namespace tls_rdp
+
+priv const BENCH_CLIENT_KEY: [u8; 16] = [
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+]
+
+priv const BENCH_SERVER_KEY: [u8; 16] = [
+    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+    0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f,
+]
+
+priv const BENCH_CLIENT_IV: [u8; 4] = [0x30, 0x31, 0x32, 0x33]
+priv const BENCH_SERVER_IV: [u8; 4] = [0x40, 0x41, 0x42, 0x43]
+
+priv fn bench_new_key(key: [u8; 16]) -> std.crypto.AesGcmKey fails { Error } {
+    let k = try {
+        std.crypto.AesGcmKey.new(key)?
+    } catch {
+        err => fail Error.HandshakeFailed { msg: "bench key init failed: ${std.text.show(err)}" }
+    }
+    k
+}
+
+priv fn bench_make_v12() -> Tls12Session fails { Error } {
+    let client_key = bench_new_key(BENCH_CLIENT_KEY)?
+    let server_key = bench_new_key(BENCH_SERVER_KEY)?
+    Tls12Session {
+        client_key,
+        server_key,
+        client_iv: BENCH_CLIENT_IV,
+        server_iv: BENCH_SERVER_IV,
+        tx_seq: 0,
+        rx_seq: 0,
+        peer_closed: false,
+        sent_close_notify: false,
+        failed: false,
+    }
+}
+
+priv fn bench_make_session() -> TlsSession fails { Error } {
+    let v12 = bench_make_v12()?
+    TlsSession {
+        v12,
+        v13: .None,
+        is_tls13: false,
+        info: ConnectionInfo {
+            version: .Tls12,
+            cipher_suite: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            cipher_name: "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            server_name: "bench.test",
+            peer_cert_der: [],
+            peer_public_key: [],
+        },
+        rx_cipher: std.bytes.Bytes.with_capacity(TLS_CIPHERTEXT_READ_BUF_SIZE),
+        tx_cipher: std.bytes.Bytes.with_capacity(4096),
+        rx_plain: std.bytes.Bytes.with_capacity(TLS_CIPHERTEXT_READ_BUF_SIZE),
+        plain_pos: 0,
+        peer_closed: false,
+    }
+}
+
+priv fn bench_seal_records(k: u64, plain_len: u64) -> std.bytes.Bytes fails { Error } {
+    let server_key = bench_new_key(BENCH_SERVER_KEY)?
+    let record_total = 5 + 8 + plain_len + 16
+    let out = std.bytes.Bytes.with_capacity(k * record_total)
+    let plain = std.bytes.Bytes.with_capacity(plain_len)
+    for i in 0..plain_len {
+        plain.push_byte(((i * 37 + 13) & 0xff).to_u8())
+    }
+    for r in 0..k {
+        let seq = tls12_u64_be(r)
+        let nonce = tls12_build_nonce(BENCH_SERVER_IV, seq)
+        let aad = tls12_build_aad(r, TLS12_REC_APP_DATA, plain_len)
+        out.push_byte(TLS12_REC_APP_DATA)
+        out.push_u16_be(TLS12_VERSION_12)
+        out.push_u16_be((8 + plain_len + 16).to_u16())
+        out.push_bytes(seq)
+        try {
+            server_key.seal(nonce, aad, plain.view_of(), mut out)?
+        } catch {
+            err => fail Error.HandshakeFailed { msg: "bench seal failed: ${std.text.show(err)}" }
+        }
+    }
+    out
+}
+
+priv fn bench_reset_v12(mut s: Tls12Session) {
+    s.tx_seq = 0
+    s.rx_seq = 0
+    s.peer_closed = false
+    s.sent_close_notify = false
+    s.failed = false
+}
+
+priv fn bench_reset_session(mut s: TlsSession) {
+    bench_reset_v12(mut s.v12)
+    s.rx_cipher.clear()
+    s.tx_cipher.clear()
+    s.rx_plain.clear()
+    s.plain_pos = 0
+    s.peer_closed = false
+}
+
+priv fn bench_drain_open(mut s: Tls12Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes) -> u64 fails { Error } {
+    let before = plain.len()
+    loop {
+        match s.open(mut rx, mut plain)? {
+            Tls12OpenStatus.Data => continue
+            Tls12OpenStatus.Handled => continue
+            Tls12OpenStatus.NeedMore => break
+            Tls12OpenStatus.PeerClosed => break
+        }
+    }
+    plain.len() - before
+}
+
+priv fn bench_drain_recv(mut s: TlsSession, mut out: std.bytes.Bytes, expected: u64) -> u64 needs { wire.Transport } fails { Error } {
+    let got: u64 = 0
+    while got < expected {
+        let n = s.recv_upto(mut out, TLS_CIPHERTEXT_READ_BUF_SIZE)?
+        if n == 0 {
+            fail Error.BadRecord { msg: "bench recv reached EOF before expected plaintext" }
+        }
+        got += n
+    }
+    got
+}
+
+priv fn bench_open_case(mut b: std.perf.Bencher, k: u64, plain_len: u64) -> u64 {
+    let sealed = match (try bench_seal_records(k, plain_len)) {
+        Result.Ok(v) => v
+        Result.Err(_) => return 0
+    }
+    let s = match (try bench_make_v12()) {
+        Result.Ok(v) => v
+        Result.Err(_) => return 0
+    }
+    let rx = std.bytes.Bytes.with_capacity(sealed.len())
+    let plain = std.bytes.Bytes.with_capacity(k * plain_len)
+    b.set_bytes_per_iter(k * plain_len)
+    let acc: u64 = 0
+    while b.step() {
+        bench_reset_v12(mut s)
+        rx.clear()
+        rx.push_bytes(sealed.view_of())
+        plain.clear()
+        let res = try bench_drain_open(mut s, mut rx, mut plain)
+        assert res.is_ok()
+        if res is .Ok(n) {
+            acc = acc.wrapping_add(n)
+        }
+    }
+    s.wipe()
+    acc
+}
+
+priv fn bench_recv_case(mut b: std.perf.Bencher, k: u64, plain_len: u64, max_chunk: u64) -> u64 {
+    let sealed = match (try bench_seal_records(k, plain_len)) {
+        Result.Ok(v) => v
+        Result.Err(_) => return 0
+    }
+    let s = match (try bench_make_session()) {
+        Result.Ok(v) => v
+        Result.Err(_) => return 0
+    }
+    let pipe = Shared.new_mutex(wire.MemPipe.from_rx(sealed.view_of()))
+    Shared.with_mutex(pipe) { mut p => p.max_chunk = max_chunk }
+    let out = std.bytes.Bytes.with_capacity(k * plain_len)
+    b.set_bytes_per_iter(k * plain_len)
+    let acc: u64 = 0
+    provide { wire.Transport.Memory(pipe.share()) } {
+        while b.step() {
+            bench_reset_session(mut s)
+            Shared.with_mutex(pipe) { mut p =>
+                p.rx.clear()
+                p.rx.push_bytes(sealed.view_of())
+                p.rx_pos = 0
+                p.closed = false
+            }
+            out.clear()
+            let res = try bench_drain_recv(mut s, mut out, k * plain_len)
+            assert res.is_ok()
+            if res is .Ok(n) {
+                acc = acc.wrapping_add(n)
+            }
+        }
+    }
+    Shared.release_mutex(move pipe)
+    s.abort()
+    acc
+}
+
+/// Benchmarks direct `Tls12Session.open` over 4 x 16 KiB pre-sealed records.
+pub fn bench_tls12_open_4x16k(mut b: std.perf.Bencher) -> u64 {
+    bench_open_case(mut b, 4, 16384)
+}
+
+/// Benchmarks direct `Tls12Session.open` over 64 x 1 KiB pre-sealed records.
+pub fn bench_tls12_open_64x1k(mut b: std.perf.Bencher) -> u64 {
+    bench_open_case(mut b, 64, 1024)
+}
+
+/// Benchmarks direct `Tls12Session.open` over 512 x 128 B pre-sealed records.
+pub fn bench_tls12_open_512x128b(mut b: std.perf.Bencher) -> u64 {
+    bench_open_case(mut b, 512, 128)
+}
+
+/// Benchmarks `TlsSession.recv_upto` over 4 x 16 KiB pre-sealed records.
+pub fn bench_tls12_recv_upto_4x16k(mut b: std.perf.Bencher) -> u64 {
+    bench_recv_case(mut b, 4, 16384, 0)
+}
+
+/// Benchmarks `TlsSession.recv_upto` over 64 x 1 KiB pre-sealed records.
+pub fn bench_tls12_recv_upto_64x1k(mut b: std.perf.Bencher) -> u64 {
+    bench_recv_case(mut b, 64, 1024, 0)
+}
+
+/// Benchmarks `TlsSession.recv_upto` over 512 x 128 B pre-sealed records.
+pub fn bench_tls12_recv_upto_512x128b(mut b: std.perf.Bencher) -> u64 {
+    bench_recv_case(mut b, 512, 128, 0)
+}
+
+/// Benchmarks `TlsSession.recv_upto` with 1-byte fragmented `MemPipe` arrival (64 x 1 KiB records).
+pub fn bench_tls12_recv_upto_frag_1b(mut b: std.perf.Bencher) -> u64 {
+    bench_recv_case(mut b, 64, 1024, 1)
+}
+
+/// Benchmarks `TlsSession.recv_upto` with 17-byte fragmented `MemPipe` arrival (64 x 1 KiB records).
+pub fn bench_tls12_recv_upto_frag_17b(mut b: std.perf.Bencher) -> u64 {
+    bench_recv_case(mut b, 64, 1024, 17)
+}
