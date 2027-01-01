@@ -9,7 +9,7 @@
 </div>
 
 > [!WARNING]
-> **BloodRDP is early pre-alpha and targets [Blood v0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). APIs can change before 1.0.**
+> **BloodRDP is early pre-alpha and targets [Blood v0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30). APIs can change before 1.0.**
 > The cryptography, NTLMv2/CredSSP, and TLS implementations are unaudited. **Do not use them in production.**
 
 BloodRDP is a Remote Desktop Protocol client library and native desktop viewer. Its 22 protocol packages are written in Blood. The viewer uses Blood's native `ui` bindings for windows, input and rendering.
@@ -23,9 +23,9 @@ BloodRDP is a Remote Desktop Protocol client library and native desktop viewer. 
 
 ## Get started
 
-Install [Blood v0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and the tools for your platform. The [workspace](workspace.blood) pins the compiler version and the [lockfile](package.lock) pins all 12 dependencies.
+Install [Blood v0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and the tools for your platform. The [workspace](workspace.blood) pins the compiler version and the [lockfile](package.lock) pins all 12 dependencies.
 
-If you're upgrading from 0.0.25, macOS and Linux can fetch the pinned compiler automatically. On Windows, rerun the [Blood installer](https://github.com/anomalyco/blood/blob/v0.0.26/docs/windows-bootstrap.md#install-it) with `-Version 0.0.26`. In an existing checkout, start with `blood pkg fetch`.
+In an existing checkout, run `blood version` to confirm the workspace selects 0.0.30, then run `blood pkg fetch`. If Windows still selects an older compiler, rerun the [Blood installer](https://github.com/anomalyco/blood/blob/v0.0.30/docs/windows-bootstrap.md#install-it) with `-Version 0.0.30`.
 
 ```sh
 git clone https://github.com/orkuhh/bloodrdp && cd bloodrdp
@@ -46,11 +46,11 @@ Enter credentials in the connection form, or supply `RDP_PASSWORD` through your 
 
 | Platform | Needs |
 |---|---|
-| macOS 15+ on Apple Silicon | Xcode Command Line Tools 16.3+ for the viewer |
-| Linux x86-64 or arm64 | glibc 2.27+ and Clang 16+. Check the [compiler's CPU requirements](https://github.com/anomalyco/blood/blob/v0.0.26/README.md#get-started) and the desktop renderer requirements below. |
-| Windows 10/11 x86-64 | Experimental. Use Clang 16+, `lld-link`, Visual Studio C++ Build Tools and a Windows SDK. See the [Windows guide](https://github.com/anomalyco/blood/blob/v0.0.26/docs/windows-bootstrap.md). |
+| macOS 15+ on Apple Silicon | Apple Clang 17+ or upstream Clang 18+, with Xcode Command Line Tools 16.3+ for the viewer |
+| Linux x86-64 or arm64 | glibc 2.27+ and Clang 16+ on x86-64 or Clang 18+ on arm64. Check the [compiler's CPU requirements](https://github.com/anomalyco/blood/blob/v0.0.30/README.md#get-started) and the desktop renderer requirements below. |
+| Windows 10/11 x86-64 | Experimental. Use Clang 16+, `lld-link`, Visual Studio C++ Build Tools and a Windows SDK. See the [Windows guide](https://github.com/anomalyco/blood/blob/v0.0.30/docs/windows-bootstrap.md). |
 
-The [Linux desktop renderer](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/README.md) needs Clang 19+, Vulkan, `wgpu-native` v29, and development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. Headless UI tests and PPM capture work without a desktop renderer.
+The [Linux desktop renderer](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/ui/README.md) needs Clang 19+, Vulkan, `wgpu-native` v29, and development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. Headless UI tests and PPM capture work without a desktop renderer.
 
 Set `BLOOD_CPU=generic` when building for older CPUs.
 
@@ -146,7 +146,7 @@ fn decode_frame(
 
 ## Testing
 
-The default suite includes 256 native tests and 9 VM fuzz targets. It covers state machines, SIMD comparisons with scalar implementations, headless UI and input, protocol exchanges over in-memory transports, and steady-state heap allocation budgets.
+The default suite runs native tests and VM fuzz targets. It covers state machines, SIMD comparisons with scalar implementations, headless UI and input, protocol exchanges over in-memory transports, and steady-state heap allocation budgets.
 
 ```sh
 # Default suite (dev native + VM fuzz roots) and lint gate

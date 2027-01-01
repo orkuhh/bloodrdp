@@ -409,6 +409,12 @@ test "reassembler bounds untrusted preallocation and enforces max_message_size" 
 }
 
 test "reassembler caps aggregate preallocation across MAX_PARTIAL_MESSAGES adversarial channels" {
+    // Once the budget is spent, each remaining channel only needs its one-byte payload.
+    // Bytes may round that capacity up, depending on the Blood runtime.
+    let payload_cap = std.bytes.Bytes.with_capacity(1).cap()
+    let remaining = MAX_PARTIAL_MESSAGES - MAX_TOTAL_PREALLOC / MAX_PREALLOC
+    let expected_cap = MAX_TOTAL_PREALLOC + remaining * payload_cap
+
     // 256 channels each claiming a 2 MiB DATA_FIRST with only 1 payload byte.
     {
         let r = Reassembler.new(MAX_DYNAMIC_MESSAGE)
@@ -424,7 +430,7 @@ test "reassembler caps aggregate preallocation across MAX_PARTIAL_MESSAGES adver
             assert r.partial[i].buf.len() == 1
             total_cap += r.partial[i].buf.cap()
         }
-        assert total_cap <= MAX_TOTAL_PREALLOC + MAX_PARTIAL_MESSAGES * 16
+        assert total_cap == expected_cap
     }
 
     // 256 channels each claiming a 64 MiB DATA_FIRST with only 1 payload byte.
@@ -442,7 +448,7 @@ test "reassembler caps aggregate preallocation across MAX_PARTIAL_MESSAGES adver
             assert r.partial[i].buf.len() == 1
             total_cap += r.partial[i].buf.cap()
         }
-        assert total_cap <= MAX_TOTAL_PREALLOC + MAX_PARTIAL_MESSAGES * 16
+        assert total_cap == expected_cap
     }
 }
 

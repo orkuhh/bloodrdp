@@ -196,21 +196,25 @@ priv fn read_u16_le_slice(src: [u8], at: u64) -> u16 requires src.len() >= at + 
 }
 
 @inline(always)
+@overflow(trap)
 priv fn read_u32_le_slice(src: [u8], at: u64) -> u32 requires src.len() >= at + 4 {
     std.bytes.load_u32_le(src, at)
 }
 
 @inline(always)
+@overflow(trap)
 priv fn read_u64_le_slice(src: [u8], at: u64) -> u64 requires src.len() >= at + 8 {
     std.bytes.load_u64_le(src, at)
 }
 
 @inline(always)
+@overflow(trap)
 priv fn write_u32_le_slice(mut dst: [u8], at: u64, v: u32) requires dst.len() >= at + 4 {
     std.bytes.store_u32_le_slice(mut dst, at, v)
 }
 
 @inline(always)
+@overflow(trap)
 priv fn write_u64_le_slice(mut dst: [u8], at: u64, v: u64) requires dst.len() >= at + 8 {
     std.bytes.store_u64_le_slice(mut dst, at, v)
 }

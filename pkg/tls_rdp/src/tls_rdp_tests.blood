@@ -65,6 +65,10 @@ priv fn make_test_store(ca_der: [u8]) -> tls.TrustStore {
     store
 }
 
+test "a disabled TLS provider is a configuration error" {
+    assert map_tls13_error(tls.Error.Disabled) is .ConfigInvalid { .. }
+}
+
 test "private CA bundle accepts a PEM anchor, validates options, and restricts TLS 1.3 verify modes" {
     let (ca, leaf) = make_test_certs("rdp.test", TEST_CA_KEY, TEST_LEAF_KEY)?
     let encoded = std.Vec.zeroed_u8(std.enc.base64_encoded_len(ca.len(), .Standard))

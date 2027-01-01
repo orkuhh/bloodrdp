@@ -103,6 +103,7 @@ priv fn load_roots_for_mode(move mode: VerifyMode) -> tls.TrustStore needs { std
 
 priv fn map_tls13_error(err: tls.Error) -> Error {
     match err {
+        tls.Error.Disabled => Error.ConfigInvalid { msg: "TLS provider is disabled" }
         tls.Error.Cert { fault, depth } => Error.CertVerifyFailed { msg: "${std.text.show(fault)} at depth $depth" }
         tls.Error.Alert { code, .. } => Error.AlertReceived { level: 2, code }
         tls.Error.Protocol { rule: tls.Rule.BadRecordMac, .. } => Error.BadMac
