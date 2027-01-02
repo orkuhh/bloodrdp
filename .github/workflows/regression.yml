@@ -1,0 +1,69 @@
+name: Regression
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 1'
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_TOOLCHAIN: local
+  BLOOD_NO_VERDICT_CACHE: '1'
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - run: blood --frozen lint pkg/ examples/ apps/ tear_hunt/
+      - run: blood --frozen test
+      - run: blood --frozen test --release --skip-tag vm
+      - run: blood --frozen build viewer.main --release -o ./bloodrdp
+      - run: ./bloodrdp --help
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - run: blood --frozen test --release --skip-tag vm
+      - run: blood --frozen build viewer.main --release -o .\bloodrdp.exe
+      - run: .\bloodrdp.exe --help
+
+  sanitizer:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/ci/regression-'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [asan, ubsan, tsan]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - run: blood --frozen test --release --skip-tag vm --${{ matrix.mode }}
+
+  interoperability:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/ci/regression-'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - run: blood --frozen build viewer.main --release -o ./bloodrdp
+      - run: sudo apt-get install -y nasm libssl-dev libpam0g-dev libx11-dev libxfixes-dev libxrandr-dev
+      - run: bash ci/xrdp.sh
